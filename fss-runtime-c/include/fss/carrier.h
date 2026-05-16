@@ -1,21 +1,23 @@
 /*
- * fss/carrier.h — the standard wire shape, point-to-point.
+ * fss/carrier.h — the FSS carrier mechanism (the unit of FSS communication).
  *
- * A carrier is a layout-described byte payload.  It is the only thing
- * FSS sends.  It carries:
+ * A carrier is a 5-word header pointing at two byte regions: the data
+ * (transmitted content) and the meta (CBOR-encoded layout description).
  *
- *   layout_id  — first 64-bit word, content hash of the layout.  A
- *                receiver can dispatch on this without decoding anything
- *                else: "if (layout_id == TLM_GP) { native dispatch; }".
- *   layout     — pointer to the layout descriptor.  Always present.
- *                Slow-path receivers walk this to make sense of payload.
- *   payload    — the bytes themselves.  Slot k lives at offset
- *                layout->fields[k].byte_offset for byte_size bytes.
+ *   id        : u64 at offset 0 — content hash of the canonical CBOR meta.
+ *               A receiver dispatches on this with one load instruction;
+ *               no parsing required.
+ *   data_ptr  : pointer to the data bytes (in-memory) or u64 offset
+ *               from carrier start (on wire).
+ *   data_size : u64 — size of the data region in bytes.
+ *   meta_ptr  : pointer to the CBOR-encoded layout descriptor
+ *               (in-memory) or u64 offset (on wire).
+ *   meta_size : u64 — size of the CBOR meta in bytes.
  *
- * A receiver that statically knows the layout (e.g. compiled-in
- * constants) treats the payload as a struct: O(1) field access.  A
- * receiver that doesn't recognise the layout_id can still read every
- * field via the layout's offsets — slower but always works.
+ * The byte layout is identical in-memory and on-wire; only the
+ * interpretation of meta_ptr and data_ptr shifts (pointers vs offsets).
+ *
+ * See design/10-carrier-redesign.md for the full specification.
  */
 
 #ifndef FSS_CARRIER_H
@@ -28,41 +30,38 @@ extern "C" {
 #endif
 
 typedef struct fss_carrier {
-    /* layout_id MUST be at offset 0 — receivers may dispatch on it
-     * without dereferencing anything else. */
-    uint64_t            layout_id;
-    const fss_layout_t *layout;
-    uint8_t            *payload;
-    uint32_t            payload_len;
-    bool                payload_heap;   /* true => free in fss_carrier_free */
+    uint64_t  id;          /* offset 0 — FNV-1a-64 of canonical CBOR meta */
+    void     *data_ptr;    /* in-memory: pointer; on wire: u64 offset */
+    uint64_t  data_size;
+    void     *meta_ptr;    /* in-memory: pointer; on wire: u64 offset */
+    uint64_t  meta_size;
 } fss_carrier_t;
 
-/* Initialise with caller-owned payload.  No allocation. */
+_Static_assert(sizeof(fss_carrier_t) == 40, "fss_carrier_t must be 5 u64 words");
+
+/* Initialise a carrier from a layout, with caller-owned data buffer.
+ * The meta_ptr/meta_size point at the layout's cached CBOR bytes.
+ * No allocation. */
 static inline void
 fss_carrier_init(fss_carrier_t      *c,
                  const fss_layout_t *layout,
-                 uint8_t            *payload,
-                 uint32_t            payload_len)
+                 void               *data_ptr,
+                 uint64_t            data_size)
 {
-    c->layout_id    = layout->id;
-    c->layout       = layout;
-    c->payload      = payload;
-    c->payload_len  = payload_len;
-    c->payload_heap = false;
+    c->id        = layout->id;
+    c->data_ptr  = data_ptr;
+    c->data_size = data_size;
+    c->meta_ptr  = (void *)layout->meta_bytes;
+    c->meta_size = layout->meta_bytes_len;
 }
 
-/* Allocate a heap-backed payload sized to layout->payload_size. */
+/* Allocate a heap-backed data buffer sized to layout->data_size,
+ * zero-initialised.  meta_ptr points at layout's cached CBOR bytes. */
 int  fss_carrier_alloc(fss_carrier_t *c, const fss_layout_t *layout);
-void fss_carrier_free (fss_carrier_t *c);
 
-/* Field access by slot — O(1).  Caller is expected to know the slot
- * index from layout build time, or look it up once via
- * fss_layout_slot_of(). */
-static inline void *
-fss_carrier_at(const fss_carrier_t *c, int slot)
-{
-    return c->payload + c->layout->fields[slot].byte_offset;
-}
+/* Free the data buffer (only if allocated by fss_carrier_alloc).
+ * The meta is owned by the layout and is never freed by the carrier. */
+void fss_carrier_free (fss_carrier_t *c);
 
 #ifdef __cplusplus
 }

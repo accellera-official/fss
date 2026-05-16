@@ -165,7 +165,7 @@ main(int argc, char **argv)
         fss_carrier_alloc(&req,  layout);
         fss_carrier_alloc(&resp, layout);
 
-        bench_tlm_payload_t *p = (bench_tlm_payload_t *)req.payload;
+        bench_tlm_payload_t *p = (bench_tlm_payload_t *)req.data_ptr;
         p->size      = 1;
         p->direction = BENCH_TLM_DIR_WRITE;
         p->data[0]   = data[0];

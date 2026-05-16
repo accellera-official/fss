@@ -85,8 +85,8 @@ private:
 
         /* ---- carrier path (preferred) -------------------------------- */
         if (carrier_handler_) {
-            bench_tlm_payload_t *in  = (bench_tlm_payload_t *)carrier_req_.payload;
-            bench_tlm_payload_t *out = (bench_tlm_payload_t *)carrier_resp_.payload;
+            bench_tlm_payload_t *in  = (bench_tlm_payload_t *)carrier_req_.data_ptr;
+            bench_tlm_payload_t *out = (bench_tlm_payload_t *)carrier_resp_.data_ptr;
 
             in->address   = (uint64_t)gp.get_address();
             in->size      = (uint32_t)gp.get_data_length();

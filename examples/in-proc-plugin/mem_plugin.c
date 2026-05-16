@@ -134,11 +134,11 @@ plugin_handler(fss_plugin_node_t *self,
 /* ----------------------------------------------------------------------- */
 /* Carrier handler — the new path.                                         */
 /*                                                                         */
-/* Receivers branch on req->layout_id.  If it matches the canonical        */
-/* bench-tlm layout, the payload is a bench_tlm_payload_t struct and we    */
-/* can access fields by compile-time slot offsets.  No string lookups,     */
-/* no bag walking, just: read the struct, do the work, write status.       */
-/* ----------------------------------------------------------------------- */
+/* Receivers branch on req->id.  If it matches the canonical bench-tlm  */
+/* layout, the data IS a bench_tlm_payload_t struct and we can access   */
+/* fields by compile-time slot offsets.  No CBOR parsing on the hot     */
+/* path: just read the struct, do the work, write the response.        */
+/* ---------------------------------------------------------------------*/
 
 static int
 on_tlm_carrier(fss_plugin_node_t *n,
@@ -147,10 +147,10 @@ on_tlm_carrier(fss_plugin_node_t *n,
 {
     const fss_layout_t *bench_tlm = fss_plugin_bench_tlm_layout();
 
-    if (req->layout_id == bench_tlm->id) {
-        /* Native fast path — payload IS bench_tlm_payload_t. */
-        const bench_tlm_payload_t *in = (const bench_tlm_payload_t *)req->payload;
-        bench_tlm_payload_t       *out = (bench_tlm_payload_t       *)resp->payload;
+    if (req->id == bench_tlm->id) {
+        /* Layout match: data IS bench_tlm_payload_t. */
+        const bench_tlm_payload_t *in  = (const bench_tlm_payload_t *)req->data_ptr;
+        bench_tlm_payload_t       *out = (bench_tlm_payload_t       *)resp->data_ptr;
 
         if (in->address + in->size > MEM_BYTES) {
             out->status = (uint32_t)FSS_BASICS_STATUS_SLAVE_ERROR;
@@ -165,11 +165,11 @@ on_tlm_carrier(fss_plugin_node_t *n,
         return 0;
     }
 
-    /* Slow path: unknown layout.  A real implementation would walk
-     * req->layout to extract fields by qname.  For the benchmark we
+    /* Slow path: unknown layout.  A real implementation would parse
+     * req->meta_ptr (CBOR) to extract fields.  For the benchmark we
      * simply error. */
-    if (resp->payload && resp->payload_len >= sizeof(uint32_t)) {
-        *(uint32_t *)resp->payload = (uint32_t)FSS_BASICS_STATUS_UNSUPPORTED;
+    if (resp->data_ptr && resp->data_size >= sizeof(uint32_t)) {
+        *(uint32_t *)resp->data_ptr = (uint32_t)FSS_BASICS_STATUS_UNSUPPORTED;
     }
     return -1;
 }

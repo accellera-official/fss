@@ -1,5 +1,9 @@
 /*
  * carrier.c — heap-backed carrier helpers.
+ *
+ * The carrier struct itself is fully described by its inline static
+ * functions in fss/carrier.h.  This file implements the heap-backing
+ * helpers (alloc / free).
  */
 
 #include "fss/carrier.h"
@@ -10,20 +14,22 @@
 int
 fss_carrier_alloc(fss_carrier_t *c, const fss_layout_t *layout)
 {
-    c->layout_id    = layout->id;
-    c->layout       = layout;
-    c->payload      = calloc(1, layout->payload_size);
-    if (!c->payload) return -1;
-    c->payload_len  = layout->payload_size;
-    c->payload_heap = true;
+    void *data = calloc(1, layout->data_size);
+    if (!data) return -1;
+    c->id        = layout->id;
+    c->data_ptr  = data;
+    c->data_size = layout->data_size;
+    c->meta_ptr  = (void *)layout->meta_bytes;
+    c->meta_size = layout->meta_bytes_len;
     return 0;
 }
 
 void
 fss_carrier_free(fss_carrier_t *c)
 {
-    if (c->payload_heap) free(c->payload);
-    c->payload      = NULL;
-    c->payload_len  = 0;
-    c->payload_heap = false;
+    free(c->data_ptr);
+    c->data_ptr  = NULL;
+    c->data_size = 0;
+    c->meta_ptr  = NULL;
+    c->meta_size = 0;
 }
