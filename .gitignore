@@ -1,0 +1,17 @@
+# CMake build tree
+build/
+
+# macOS
+.DS_Store
+
+# Editor
+.idea/
+*.swp
+*.swo
+
+# Rust build artefacts (fss-gen-typed-c)
+fss-gen-typed-c/target/
+
+# Generated docs/slides (reproducible from source)
+docs/*.pdf
+docs/*.html

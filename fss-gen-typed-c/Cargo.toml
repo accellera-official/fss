@@ -1,0 +1,19 @@
+[package]
+name        = "fss-gen-typed-c"
+version     = "0.1.0"
+edition     = "2021"
+description = "CDDL → C typed-accessor codegen for FSS"
+license     = "Apache-2.0"
+
+[dependencies]
+cddl  = "0.9"           # CDDL parser/AST (RFC 8610 + 9165)
+clap  = { version = "4", features = ["derive"] }
+anyhow = "1"
+
+[[bin]]
+name = "fss-gen-typed-c"
+path = "src/main.rs"
+
+[profile.release]
+strip = true
+lto   = true
