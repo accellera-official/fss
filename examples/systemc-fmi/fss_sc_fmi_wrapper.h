@@ -30,7 +30,6 @@
 #include <fss/bag.h>
 #include <fss/basics.h>
 #include <fss/cbor.h>
-#include <fss/fast-path-tlm.h>
 #include <fss/tlm-fields.h>
 
 #include <systemc>
@@ -63,8 +62,6 @@ public:
         load_fmu(fmu_path);
         einit_(fmu_, fmi3False, 0.0, 0.0, fmi3False, 0.0);
         xinit_(fmu_);
-
-        probe_fast_path();
     }
 
     ~fss_sc_fmi_wrapper() override
@@ -88,27 +85,14 @@ private:
 
     void b_transport(tlm::tlm_generic_payload &gp, sc_core::sc_time &)
     {
-        /* Fast path: if the plugin (through the FMU) gave us a direct
-         * handler, dispatch to it without touching FMI on the hot path. */
-        if (fast_path_) {
-            fss_fastpath_tlm_txn_t txn = {
-                .address   = (uint64_t)gp.get_address(),
-                .size      = (uint64_t)gp.get_data_length(),
-                .direction = gp.is_write()
-                    ? FSS_FASTPATH_TLM_WRITE
-                    : FSS_FASTPATH_TLM_READ,
-                .data      = gp.get_data_ptr(),
-                .status    = 0,
-            };
-            fast_path_(fast_path_ctx_, &txn);
-            gp.set_response_status(txn.status == 0
-                ? tlm::TLM_OK_RESPONSE
-                : tlm::TLM_GENERIC_ERROR_RESPONSE);
-            return;
-        }
-
-        /* Slow path: build a bag, encode CBOR, fmi3SetBinary, then
-         * fmi3GetBinary the response, decode CBOR. */
+        /* Build a bag, encode CBOR, fmi3SetBinary, then
+         * fmi3GetBinary the response, decode CBOR.
+         *
+         * NOTE: this path predates the carrier mechanism.  Migrating
+         * to carriers would replace the bag CBOR encoding with the
+         * carrier wire form (40-byte header + meta + data) and use
+         * fss_carrier_to_wire / fss_carrier_from_wire from the
+         * runtime.  See design/10-carrier-redesign.md §12.2 Phase B.2. */
         FSS_BAG_STACK_DEFINE(req,  8, 256);
 
         fss_tlm_address_t a { /*.space=*/ "system",
@@ -161,55 +145,6 @@ private:
         fss_bag_clear(&resp);
     }
 
-    /* ------- Probe: ask the plugin (through the FMU) for fast path --- */
-
-    void probe_fast_path()
-    {
-        if (std::getenv("FSS_DISABLE_FAST_PATH")) {
-            std::fprintf(stderr,
-                "[fss_sc_fmi_wrapper] FSS_DISABLE_FAST_PATH set; "
-                "using bag/CBOR through FMI\n");
-            return;
-        }
-
-        FSS_BAG_STACK_DEFINE(probe, 4, 64);
-        fss_bag_add(&probe, FSS_FASTPATH_TLM_PROBE_QNAME,
-                    FSS_FASTPATH_TLM_VERSION, "raw", nullptr, 0);
-
-        uint8_t cbor_in[256]; size_t cbor_in_len;
-        fss_bag_encode_cbor(&probe, cbor_in, sizeof cbor_in, &cbor_in_len);
-
-        const fmi3ValueReference vr_in[]  = { 0 };
-        const fmi3ValueReference vr_out[] = { 1 };
-        const size_t             sz_in[]  = { cbor_in_len };
-        const fmi3Binary         val_in[] = { cbor_in };
-        setb_(fmu_, vr_in, 1, sz_in, val_in, 1);
-
-        size_t       sz_out[1];
-        fmi3Binary   val_out[1];
-        getb_(fmu_, vr_out, 1, sz_out, val_out, 1);
-
-        fss_bag_t reply = {0};
-        fss_bag_decode_cbor(val_out[0], sz_out[0], &reply);
-
-        fss_fastpath_tlm_handle_t h;
-        if (fss_bag_get_fastpath_tlm_handle(&reply, &h)) {
-            fast_path_     = (fss_fastpath_tlm_handler_t)h.handler;
-            fast_path_ctx_ = (void *)h.ctx;
-            std::fprintf(stderr,
-                "[fss_sc_fmi_wrapper] fast path enabled "
-                "(handler=%p ctx=%p)\n",
-                (void *)h.handler, (void *)h.ctx);
-        } else {
-            std::fprintf(stderr,
-                "[fss_sc_fmi_wrapper] FMU/plugin does not offer fast path; "
-                "using FMI Binary-variable bag dispatch\n");
-        }
-
-        fss_bag_clear(&probe);
-        fss_bag_clear(&reply);
-    }
-
     /* ------- FMU loading boilerplate ---------------------------------- */
 
     void load_fmu(const std::string &path)
@@ -248,6 +183,4 @@ private:
     fmi3SetBinaryTYPE               *setb_  = nullptr;
     fmi3GetBinaryTYPE               *getb_  = nullptr;
 
-    fss_fastpath_tlm_handler_t  fast_path_     = nullptr;
-    void                       *fast_path_ctx_ = nullptr;
 };

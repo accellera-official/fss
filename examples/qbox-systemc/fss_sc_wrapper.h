@@ -20,7 +20,6 @@
 #include <fss/bag.h>
 #include <fss/basics.h>
 #include <fss/carrier.h>
-#include <fss/fast-path-tlm.h>
 #include <fss/intern.h>
 #include <fss/layout.h>
 #include <fss/orchestration.h>
@@ -48,8 +47,7 @@ public:
         target_socket.register_b_transport(this, &fss_sc_wrapper::b_transport);
         load_plugin(plugin_path);
         send_lifecycle("fss-community:lifecycle/initialise");
-        find_carrier_handler(); /* preferred path if peer supports it */
-        probe_fast_path();      /* legacy fallback */
+        find_carrier_handler(); /* preferred path */
         prefill_bag();          /* legacy bag fallback */
         send_lifecycle("fss-community:lifecycle/start");
     }
@@ -75,10 +73,11 @@ private:
      *
      * Carrier path: fill bench_tlm_payload_t fields in the pre-allocated
      * carrier and call the peer's carrier handler.  The peer dispatches
-     * on layout_id; if it matches the bench-tlm canonical layout it
+     * on layout id; if it matches the bench-tlm canonical layout it
      * casts directly to bench_tlm_payload_t — full FSS, near-native cost.
      *
-     * Fast-path / bag-path retained as legacy fallbacks. */
+     * Bag path retained as legacy fallback for plugins that don't yet
+     * expose fss_plugin_carrier_handler. */
     void b_transport(tlm::tlm_generic_payload &gp, sc_core::sc_time &delay)
     {
         (void)delay;
@@ -102,24 +101,6 @@ private:
             }
             gp.set_response_status(
                 out->status == (uint32_t)FSS_BASICS_STATUS_OK
-                    ? tlm::TLM_OK_RESPONSE
-                    : tlm::TLM_GENERIC_ERROR_RESPONSE);
-            return;
-        }
-
-        /* ---- fast path (legacy) -------------------------------------- */
-        if (fast_path_) {
-            fss_fastpath_tlm_txn_t txn = {
-                .address   = (uint64_t)gp.get_address(),
-                .size      = (uint64_t)gp.get_data_length(),
-                .direction = gp.is_write() ? FSS_FASTPATH_TLM_WRITE
-                                           : FSS_FASTPATH_TLM_READ,
-                .data      = gp.get_data_ptr(),
-                .status    = 0,
-            };
-            fast_path_(fast_path_ctx_, &txn);
-            gp.set_response_status(
-                txn.status == 0
                     ? tlm::TLM_OK_RESPONSE
                     : tlm::TLM_GENERIC_ERROR_RESPONSE);
             return;
@@ -205,42 +186,6 @@ private:
         fss_bag_clear(&ack);
     }
 
-    /* Send a fast-path probe to the peer.  If the peer answers with
-     * a (handler, ctx) pair, install it and the b_transport hot path
-     * goes direct.  If not, we keep the bag-based path. */
-    void probe_fast_path()
-    {
-        if (std::getenv("FSS_DISABLE_FAST_PATH")) {
-            std::fprintf(stderr,
-                "[fss_sc_wrapper] FSS_DISABLE_FAST_PATH set; using bag path\n");
-            return;
-        }
-
-        FSS_BAG_STACK_DEFINE(probe, 4, 64);
-        FSS_BAG_STACK_DEFINE(reply, 4, 64);
-        fss_bag_add(&probe, FSS_FASTPATH_TLM_PROBE_QNAME,
-                    FSS_FASTPATH_TLM_VERSION, "raw", nullptr, 0);
-
-        plugin_handler_(plugin_node_, "tlm-in", &probe, &reply);
-
-        fss_fastpath_tlm_handle_t h;
-        if (fss_bag_get_fastpath_tlm_handle(&reply, &h)) {
-            fast_path_     = (fss_fastpath_tlm_handler_t)h.handler;
-            fast_path_ctx_ = (void *)h.ctx;
-            std::fprintf(stderr,
-                "[fss_sc_wrapper] fast path enabled "
-                "(handler=%p ctx=%p)\n",
-                (void *)h.handler, (void *)h.ctx);
-        } else {
-            std::fprintf(stderr,
-                "[fss_sc_wrapper] peer does not support fast path; "
-                "using bag dispatch\n");
-        }
-
-        fss_bag_clear(&probe);
-        fss_bag_clear(&reply);
-    }
-
     void load_plugin(const std::string &path)
     {
         dl_ = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
@@ -276,11 +221,6 @@ private:
     fss_bag_t resp_ = {};
     size_t    addr_idx_    = 0;
     size_t    payload_idx_ = 0;
-
-    /* Fast-path delegate, populated by probe_fast_path() if the peer
-     * supports it. */
-    fss_fastpath_tlm_handler_t  fast_path_      = nullptr;
-    void                       *fast_path_ctx_  = nullptr;
 
     /* Carrier path — preferred when the peer exposes
      * fss_plugin_carrier_handler. */

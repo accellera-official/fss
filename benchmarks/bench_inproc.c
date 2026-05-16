@@ -22,7 +22,6 @@
 #include <fss/bag.h>
 #include <fss/basics.h>
 #include <fss/carrier.h>
-#include <fss/fast-path-tlm.h>
 #include <fss/intern.h>
 #include <fss/layout.h>
 #include <fss/tlm-fields.h>
@@ -183,42 +182,6 @@ main(int argc, char **argv)
 
         fss_carrier_free(&req);
         fss_carrier_free(&resp);
-    }
-
-    /* ---------- Variant C: capability-negotiated fast path --------------- */
-    {
-        FSS_BAG_STACK_DEFINE(probe, 4, 64);
-        FSS_BAG_STACK_DEFINE(reply, 4, 64);
-        fss_bag_add(&probe, FSS_FASTPATH_TLM_PROBE_QNAME,
-                    FSS_FASTPATH_TLM_VERSION, "raw", NULL, 0);
-        handler(node, "tlm-in", &probe, &reply);
-
-        fss_fastpath_tlm_handle_t h;
-        if (fss_bag_get_fastpath_tlm_handle(&reply, &h)) {
-            fss_fastpath_tlm_handler_t fast =
-                (fss_fastpath_tlm_handler_t)h.handler;
-            void *fast_ctx = (void *)h.ctx;
-
-            for (uint64_t i = 0; i < 1000; i++) {
-                fss_fastpath_tlm_txn_t t = {
-                    .address = i & 0x3fff, .size = 1,
-                    .direction = FSS_FASTPATH_TLM_WRITE,
-                    .data = data, .status = 0,
-                };
-                fast(fast_ctx, &t);
-            }
-            uint64_t start = now_ns();
-            for (uint64_t i = 0; i < N; i++) {
-                fss_fastpath_tlm_txn_t t = {
-                    .address = i & 0x3fff, .size = 1,
-                    .direction = FSS_FASTPATH_TLM_WRITE,
-                    .data = data, .status = 0,
-                };
-                fast(fast_ctx, &t);
-            }
-            report("in-proc (fast path direct)", N, now_ns() - start);
-        }
-        fss_bag_clear(&probe); fss_bag_clear(&reply);
     }
 
     destroy(node);

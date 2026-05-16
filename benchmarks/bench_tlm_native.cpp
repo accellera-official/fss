@@ -26,7 +26,6 @@
 #include "bench_common.h"
 
 #include <fss/bag.h>
-#include <fss/fast-path-tlm.h>
 
 #include <systemc>
 #include <tlm>

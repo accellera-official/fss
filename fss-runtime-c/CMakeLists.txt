@@ -5,7 +5,6 @@ add_library(fss-runtime-c STATIC
     src/basics.c
     src/carrier.c
     src/discovery.c
-    src/fast-path-tlm.c
     src/intern.c
     src/layout.c
     src/orchestration.c

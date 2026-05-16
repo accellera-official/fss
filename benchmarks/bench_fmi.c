@@ -16,7 +16,6 @@
 #include <fss/bag.h>
 #include <fss/basics.h>
 #include <fss/cbor.h>
-#include <fss/fast-path-tlm.h>
 #include <fss/tlm-fields.h>
 
 #include <dlfcn.h>
@@ -64,72 +63,15 @@ main(int argc, char **argv)
     const uint64_t N = 100 * 1000;
     uint8_t  data[1] = { 0xa5 };
 
-    /* ---- FAST-PATH PROBE -----------------------------------------------
-     * Send a probe bag through FMI Set/Get Binary.  The FMU shell
-     * forwards it to the plugin; the plugin replies with its direct
-     * handler.  Master decodes and uses it for the hot loop, bypassing
-     * FMI entirely.  This works because in our setup the FMU+plugin
-     * live in the same process as the master. */
-    fss_fastpath_tlm_handler_t fast = NULL;
-    void                      *fast_ctx = NULL;
-    if (!getenv("FSS_DISABLE_FAST_PATH"))
-    {
-        fss_bag_t probe = {0};
-        fss_bag_add(&probe, FSS_FASTPATH_TLM_PROBE_QNAME,
-                    FSS_FASTPATH_TLM_VERSION, "raw", NULL, 0);
-        uint8_t pbuf[256]; size_t plen;
-        fss_bag_encode_cbor(&probe, pbuf, sizeof pbuf, &plen);
-        const fmi3ValueReference vr_in[]  = { VR_TLM_IN  };
-        const fmi3ValueReference vr_out[] = { VR_TLM_OUT };
-        const size_t             sz_in[]  = { plen };
-        const fmi3Binary         val_in[] = { pbuf };
-        setb(fmu, vr_in, 1, sz_in, val_in, 1);
-
-        size_t       sz_out[1]; fmi3Binary val_out[1];
-        getb(fmu, vr_out, 1, sz_out, val_out, 1);
-
-        fss_bag_t reply = {0};
-        fss_bag_decode_cbor(val_out[0], sz_out[0], &reply);
-        fss_fastpath_tlm_handle_t h;
-        if (fss_bag_get_fastpath_tlm_handle(&reply, &h)) {
-            fast     = (fss_fastpath_tlm_handler_t)h.handler;
-            fast_ctx = (void *)h.ctx;
-            fprintf(stderr, "[bench-fmi] fast path enabled "
-                            "(handler=%p ctx=%p)\n",
-                            (void *)h.handler, (void *)h.ctx);
-        }
-        fss_bag_clear(&probe); fss_bag_clear(&reply);
-    }
-
-    if (fast) {
-        /* Warm */
-        for (uint64_t i = 0; i < 1000; i++) {
-            fss_fastpath_tlm_txn_t t = {
-                .address = i & 0x3fff, .size = 1,
-                .direction = FSS_FASTPATH_TLM_WRITE,
-                .data = data, .status = 0,
-            };
-            fast(fast_ctx, &t);
-        }
-        uint64_t start = now_ns();
-        for (uint64_t i = 0; i < N; i++) {
-            fss_fastpath_tlm_txn_t t = {
-                .address = i & 0x3fff, .size = 1,
-                .direction = FSS_FASTPATH_TLM_WRITE,
-                .data = data, .status = 0,
-            };
-            fast(fast_ctx, &t);
-        }
-        report("FMI 3.0 (fast path direct)", N, now_ns() - start);
-
-        term(fmu);
-        freei(fmu);
-        dlclose(dl);
-        return 0;
-    }
-
-    /* No fast path — fall through to the original CBOR-via-Binary loop. */
-    fprintf(stderr, "[bench-fmi] using CBOR slow path\n");
+    /* CBOR-via-FMI Binary slow path.
+     *
+     * NOTE: previously this benchmark also probed for an in-proc fast
+     * path delegate.  That mechanism has been removed in favour of the
+     * carrier model (design/10-carrier-redesign.md).  Migrating this
+     * bench to send a carrier through fmi3SetBinary/GetBinary is
+     * Phase B.2 in the design doc — deferred.  This benchmark currently
+     * measures only the CBOR-bag-via-FMI path. */
+    fprintf(stderr, "[bench-fmi] using CBOR-bag slow path through FMI\n");
 
     /* Warm */
     for (uint64_t i = 0; i < 1000; i++) {
