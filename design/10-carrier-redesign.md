@@ -754,42 +754,68 @@ behaviour.  No domain knowledge required.
 
 ### 12.1 Current state
 
-Already implemented (`bf103b4` and `f2600be`):
+**Phase A complete** (`096afc5`):
+- `fss-runtime-c/include/fss/intern.h`, `intern.c` — qname interning,
+  thread-safe open-addressed hash table.
+- `fss-runtime-c/include/fss/layout.h`, `layout.c` — layout type
+  with content-addressable id (FNV-1a-64 of canonical CBOR meta
+  bytes), in-memory field array AND cached CBOR bytes, builder API,
+  CBOR encode/decode using existing tinycbor.
+- `fss-runtime-c/include/fss/carrier.h`, `carrier.c` — 5-word header
+  (id, data_ptr, data_size, meta_ptr, meta_size).  `_Static_assert`
+  verifies sizeof == 40.
+- The in-proc benchmark Variant D measures **5.6 ns/call** with the
+  full carrier mechanism — 16× faster than the pre-filled bag.
 
-- `fss-runtime-c/include/fss/intern.h`, `intern.c` — qname interning
-- `fss-runtime-c/include/fss/layout.h`, `layout.c` — early prototype:
-  layout type with `fields_len`, `payload_size`, `id` (FNV-1a-64).
-  **Does NOT yet use CBOR for meta encoding** — uses an in-memory
-  field array directly.  Needs to be migrated.
-- `fss-runtime-c/include/fss/carrier.h`, `carrier.c` — early
-  prototype: carrier struct.  Currently has 4 fields (`layout_id`,
-  `layout`, `payload`, `payload_len`); **needs to become the 5-word
-  shape** with explicit `meta_size` and using the `id`/`data`/`meta`
-  naming.
-- `examples/in-proc-plugin/include/fss_plugin.h` — extended with
-  `fss_plugin_carrier_handler_t` and a `fss_plugin_bench_tlm_layout()`
-  helper.
-- `examples/in-proc-plugin/mem_plugin.c` — has `mem_carrier_handler`
-  that dispatches on `layout_id`.
-- `benchmarks/bench_inproc.c` — Variant D measures the carrier
-  mechanism (5.6 ns/call).
-- `examples/qbox-systemc/fss_sc_wrapper.h` — has `find_carrier_handler()`
-  + carrier-path b_transport (33 ns/call measured).
+**Phase A.2 complete** (`5287ba6`):
+- `mutable` flag added to layout-field struct and CBOR encode/decode.
+- Closed set of standard encoding tags as `FSS_ENC_*` constants.
+- `fss:local-ptr` encoding tag and `fss_layout_builder_add_local_ptr()`
+  with `length_at` companion field reference.
+- `attrs` map encoded in canonical CBOR.
 
-The legacy bag mechanism and fast-path-delegate machinery still exist
-alongside.  This is intentional during migration so tests keep passing.
+**Phase B.1 complete** (`5287ba6`):
+- `fss_carrier_to_wire()` / `fss_carrier_from_wire()` bridge translator.
+- Wire layout: 40-byte header, then data bytes (with pointer fields
+  patched to wire-offsets), then inlined `fss:local-ptr` regions,
+  then meta bytes.
+- Pointer fields are followed during serialisation; their pointed-to
+  bytes are inlined at the end of the wire blob.
+- Reconstruction reverses this on receive.
 
-**The prototype does not yet implement:**
+**Phase E complete** (`ff29c01`):
+- `cddl/fss-carrier.cddl` — normative grammar.
+- `spec/02-carrier-mechanism.md` — full normative spec (carrier
+  mechanism, encoding catalogue, mutation, directionality, limitations).
+- `README.md` — model paragraph rewritten around carriers.
+- `slides/fss-overview.md` — carrier mechanism throughout, new
+  topology slide, new mutation/bidirectionality slide, perf table
+  simplified to show the 5.6 ns carrier number.
 
-- The 5-word header (currently 4 fields, no `meta_size`)
-- CBOR meta encoding (currently uses an in-memory field array)
-- The `mutable` flag in meta-fields
-- The `fss:local-ptr` encoding and bridge translation
-- Mutation-preserving bridge round-trip
-- Universality (carriers used for orchestration / config / lifecycle —
-  these still flow through the bag mechanism)
+**Phases B.2, B.3, C, D — DEFERRED.**
 
-Phases A and B of the implementation plan address all of this.
+These phases are mechanical migration of existing code:
+
+- **B.2** — FMI shell migration: replace bag-CBOR in
+  `fmi3SetBinary`/`fmi3GetBinary` with carrier wire form.
+- **B.3** — Zenoh peer migration: send/receive carriers via Zenoh
+  with mutation round-trip.
+- **C** — Orchestration migration: lifecycle, connect-port, peer-ref
+  become carriers (each command = a layout with a known id).
+- **D** — Cleanup: delete `fss/bag.{h,c}` and `fss/fast-path-tlm.{h,c}`
+  once all examples are migrated.
+
+The existing examples and benchmarks (including
+`examples/in-proc-plugin/orchestrator.c`, the FMI shell, the Zenoh
+peer, the SystemC wrappers) continue to use the legacy bag and
+fast-path machinery.  This is technical debt that doesn't block the
+spec — the standard now describes carriers as canonical, and the
+runtime supports them — but it does mean the examples will need
+updating when someone picks this work up.
+
+A reasonable next session would tackle Phase B.2 first (FMI is
+architecturally clearest), then B.3 (Zenoh), then C (orchestration),
+then D (deletion of the legacy code paths).
 
 ### 12.2 Migration tasks (in dependency order)
 
