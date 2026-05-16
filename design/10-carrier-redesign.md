@@ -783,6 +783,17 @@ behaviour.  No domain knowledge required.
   bytes are inlined at the end of the wire blob.
 - Reconstruction reverses this on receive.
 
+**Phase D-partial complete** (`ca19a20`):
+- `fss-runtime-c/include/fss/fast-path-tlm.h` and `src/fast-path-tlm.c`
+  deleted — carriers fully subsume them.
+- `mem_plugin.c`, `fss_sc_wrapper.h`, `fss_sc_fmi_wrapper.h`,
+  `bench_inproc.c`, `bench_fmi.c`, `bench_tlm_native.cpp` all cleaned
+  up to remove fast-path-delegate code paths and probes.
+- All examples and benchmarks still build and run; the carrier path
+  remains the preferred hot path in the SystemC wrapper.
+- The bag mechanism (`fss/bag.{h,c}`) is retained — still used by
+  legacy code paths pending Phase B.2/B.3/C migration.
+
 **Phase E complete** (`ff29c01`):
 - `cddl/fss-carrier.cddl` — normative grammar.
 - `spec/02-carrier-mechanism.md` — full normative spec (carrier
@@ -792,18 +803,25 @@ behaviour.  No domain knowledge required.
   topology slide, new mutation/bidirectionality slide, perf table
   simplified to show the 5.6 ns carrier number.
 
-**Phases B.2, B.3, C, D — DEFERRED.**
+**Phases B.2, B.3, C, D-full — DEFERRED.**
 
 These phases are mechanical migration of existing code:
 
 - **B.2** — FMI shell migration: replace bag-CBOR in
-  `fmi3SetBinary`/`fmi3GetBinary` with carrier wire form.
-- **B.3** — Zenoh peer migration: send/receive carriers via Zenoh
-  with mutation round-trip.
+  `fmi3SetBinary`/`fmi3GetBinary` with the carrier wire form.  The
+  bridge translator (`fss_carrier_to_wire` / `fss_carrier_from_wire`)
+  already exists; FMI shell + master need to use it instead of
+  `fss_bag_encode_cbor`.
+- **B.3** — Zenoh peer migration: same idea but Zenoh's queryable
+  mechanism instead of FMI.  `examples/tlm-pingpong/` and
+  `examples/systemc-fmi-zenoh/` would change.
 - **C** — Orchestration migration: lifecycle, connect-port, peer-ref
   become carriers (each command = a layout with a known id).
-- **D** — Cleanup: delete `fss/bag.{h,c}` and `fss/fast-path-tlm.{h,c}`
-  once all examples are migrated.
+  Affects `examples/in-proc-plugin/orchestrator.c` and the plugin
+  C ABI in `fss_plugin.h`.
+- **D-full** — Cleanup: delete `fss/bag.{h,c}` once all examples are
+  migrated.  `fss/fast-path-tlm.{h,c}` already deleted (Phase
+  D-partial, see above).
 
 The existing examples and benchmarks (including
 `examples/in-proc-plugin/orchestrator.c`, the FMI shell, the Zenoh
