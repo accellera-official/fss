@@ -1,16 +1,18 @@
 /*
  * cpu_plugin.c — initiator plugin (runnable PoC).
  *
- * Builds against fss-runtime-c.  Issues a few TLM transactions to
- * its peer when it receives a lifecycle/start command.
+ * Carrier path (Phase C): control stream dispatches on layout id;
+ * TLM issues use bench_tlm_payload_t directly.
  */
 
 #include "include/fss_plugin.h"
 #include <fss/bag.h>
 #include <fss/basics.h>
+#include <fss/carrier.h>
 #include <fss/discovery.h>
+#include <fss/layout.h>
+#include <fss/orch_layouts.h>
 #include <fss/orchestration.h>
-#include <fss/tlm-fields.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,10 +25,10 @@ struct fss_plugin_node {
     char       *name;
     fss_bag_t   manifest;
 
-    /* Peer wired to our tlm-out, set by a connect-port command. */
-    fss_plugin_stream_handler_t peer_handler;
-    fss_plugin_node_t          *peer_node;
-    char                       *peer_stream;
+    /* Peer wired to our tlm-out, set by a connect-port carrier. */
+    fss_plugin_carrier_handler_t peer_carrier_handler;
+    fss_plugin_node_t           *peer_node;
+    char                        *peer_stream;
 };
 
 /* ----------------------------------------------------------------------- */
@@ -56,113 +58,107 @@ build_manifest(fss_plugin_node_t *n)
 static void
 issue_one_tlm(fss_plugin_node_t *n, uint64_t addr, uint8_t value)
 {
-    fss_bag_t req = {0}, resp = {0};
+    const fss_layout_t *layout = fss_plugin_bench_tlm_layout();
 
-    fss_tlm_address_t a = { .space = "system", .offset = addr };
-    fss_tlm_size_t    z = { .bytes = 1 };
-    uint8_t           data[1] = { value };
+    fss_carrier_t req, resp;
+    fss_carrier_alloc(&req,  layout);
+    fss_carrier_alloc(&resp, layout);
 
-    fss_bag_set_tlm_address  (&req, &a);
-    fss_bag_set_tlm_size     (&req, &z);
-    fss_bag_set_tlm_direction(&req, FSS_TLM_DIRECTION_WRITE);
-    fss_bag_set_tlm_payload  (&req, data, 1);
+    bench_tlm_payload_t *p = (bench_tlm_payload_t *)req.data_ptr;
+    p->address   = addr;
+    p->size      = 1;
+    p->direction = BENCH_TLM_DIR_WRITE;
+    p->data[0]   = value;
 
-    /* THE HOT PATH — one indirect call. */
-    n->peer_handler(n->peer_node, n->peer_stream, &req, &resp);
+    n->peer_carrier_handler(n->peer_node, n->peer_stream, &req, &resp);
 
-    fss_basics_status_t st;
-    if (fss_bag_get_basics_status(&resp, &st)) {
-        printf("  [cpu0] write @0x%llx = 0x%02x → %s\n",
-               (unsigned long long)addr, value, fss_basics_status_str(st));
-    }
+    const bench_tlm_payload_t *r = (const bench_tlm_payload_t *)resp.data_ptr;
+    printf("  [cpu0] write @0x%llx = 0x%02x → status=%u\n",
+           (unsigned long long)addr, value, r->status);
 
-    fss_bag_clear(&req);
-    fss_bag_clear(&resp);
+    fss_carrier_free(&req);
+    fss_carrier_free(&resp);
 }
 
 static void
 issue_one_read(fss_plugin_node_t *n, uint64_t addr)
 {
-    fss_bag_t req = {0}, resp = {0};
+    const fss_layout_t *layout = fss_plugin_bench_tlm_layout();
 
-    fss_tlm_address_t a = { .space = "system", .offset = addr };
-    fss_tlm_size_t    z = { .bytes = 1 };
+    fss_carrier_t req, resp;
+    fss_carrier_alloc(&req,  layout);
+    fss_carrier_alloc(&resp, layout);
 
-    fss_bag_set_tlm_address  (&req, &a);
-    fss_bag_set_tlm_size     (&req, &z);
-    fss_bag_set_tlm_direction(&req, FSS_TLM_DIRECTION_READ);
+    bench_tlm_payload_t *p = (bench_tlm_payload_t *)req.data_ptr;
+    p->address   = addr;
+    p->size      = 1;
+    p->direction = BENCH_TLM_DIR_READ;
 
-    n->peer_handler(n->peer_node, n->peer_stream, &req, &resp);
+    n->peer_carrier_handler(n->peer_node, n->peer_stream, &req, &resp);
 
-    fss_basics_status_t st = FSS_BASICS_STATUS_OTHER;
-    fss_bag_get_basics_status(&resp, &st);
-    const uint8_t *d = NULL; size_t dl = 0;
-    if (fss_bag_get_tlm_payload(&resp, &d, &dl) && dl >= 1) {
-        printf("  [cpu0] read  @0x%llx       → %s, value=0x%02x\n",
-               (unsigned long long)addr, fss_basics_status_str(st), d[0]);
-    } else {
-        printf("  [cpu0] read  @0x%llx       → %s (no payload)\n",
-               (unsigned long long)addr, fss_basics_status_str(st));
-    }
+    const bench_tlm_payload_t *r = (const bench_tlm_payload_t *)resp.data_ptr;
+    printf("  [cpu0] read  @0x%llx       → status=%u, value=0x%02x\n",
+           (unsigned long long)addr, r->status, r->data[0]);
 
-    fss_bag_clear(&req);
-    fss_bag_clear(&resp);
+    fss_carrier_free(&req);
+    fss_carrier_free(&resp);
 }
 
 /* ----------------------------------------------------------------------- */
 
 static int
-on_control(fss_plugin_node_t *n,
-           const fss_bag_t   *req,
-           fss_bag_t         *resp)
+on_control_carrier(fss_plugin_node_t   *n,
+                   const fss_carrier_t *req,
+                   fss_carrier_t       *resp)
 {
-    /* connect-port wires our tlm-out to a peer. */
-    fss_orch_connect_port_t cp;
-    if (fss_bag_get_orch_connect_port(req, &cp)) {
+    const fss_layout_t *status_layout = fss_orch_layout_status();
+    fss_orch_status_payload_t *out = (fss_orch_status_payload_t *)resp->data_ptr;
+    out->status = (uint32_t)FSS_BASICS_STATUS_OK;
+
+    if (req->id == fss_orch_layout_connect_port()->id) {
+        const fss_orch_connect_port_t *cp =
+            (const fss_orch_connect_port_t *)req->data_ptr;
         const fss_inproc_endpoint_t *ep = NULL;
-        sscanf(cp.peer.endpoint, "%p", (void **)&ep);
-        n->peer_node    = ep ? ep->node    : NULL;
-        n->peer_handler = ep ? ep->handler : NULL;
-        n->peer_stream  = strdup(cp.peer_port);
+        sscanf(cp->peer.endpoint, "%p", (void **)&ep);
+        n->peer_node           = ep ? ep->node            : NULL;
+        n->peer_carrier_handler = ep ? ep->carrier_handler : NULL;
+        free(n->peer_stream);
+        n->peer_stream = strdup(cp->peer_port);
         printf("  [cpu0] connected tlm-out → %s.%s\n",
-               cp.peer.name, cp.peer_port);
-        fss_bag_set_basics_status(resp, FSS_BASICS_STATUS_OK);
+               cp->peer.name, cp->peer_port);
         return 0;
     }
 
-    if (fss_bag_lookup(req, "fss-community:lifecycle/start")) {
+    if (req->id == fss_orch_layout_start()->id) {
         printf("  [cpu0] running\n");
-        if (n->peer_handler) {
-            for (int i = 0; i < 4; i++) {
+        if (n->peer_carrier_handler) {
+            for (int i = 0; i < 4; i++)
                 issue_one_tlm(n, 0x1000 + i, (uint8_t)(0xa0 + i));
-            }
-            for (int i = 0; i < 4; i++) {
+            for (int i = 0; i < 4; i++)
                 issue_one_read(n, 0x1000 + i);
-            }
         }
-        fss_bag_set_basics_status(resp, FSS_BASICS_STATUS_OK);
         return 0;
     }
 
-    if (fss_bag_lookup(req, "fss-community:lifecycle/initialise") ||
-        fss_bag_lookup(req, "fss-community:lifecycle/stop")       ||
-        fss_bag_lookup(req, "fss-community:lifecycle/finalise")) {
-        fss_bag_set_basics_status(resp, FSS_BASICS_STATUS_OK);
+    /* initialise / stop / finalise: ack OK */
+    if (req->id == fss_orch_layout_initialise()->id ||
+        req->id == fss_orch_layout_stop()->id       ||
+        req->id == fss_orch_layout_finalise()->id) {
         return 0;
     }
 
-    fss_bag_set_basics_status(resp, FSS_BASICS_STATUS_UNSUPPORTED);
-    return 0;
+    out->status = (uint32_t)FSS_BASICS_STATUS_UNSUPPORTED;
+    return -1;
 }
 
 static int
-plugin_handler(fss_plugin_node_t *self,
-               const char        *stream_name,
-               const fss_bag_t   *req,
-               fss_bag_t         *resp)
+plugin_carrier_handler(fss_plugin_node_t   *self,
+                       const char          *stream_name,
+                       const fss_carrier_t *req,
+                       fss_carrier_t       *resp)
 {
     if (strcmp(stream_name, "control") == 0)
-        return on_control(self, req, resp);
+        return on_control_carrier(self, req, resp);
     return -1;
 }
 
@@ -171,7 +167,7 @@ plugin_handler(fss_plugin_node_t *self,
 fss_plugin_node_t *
 fss_plugin_create(const char *name, const fss_bag_t *bootstrap)
 {
-    (void)bootstrap;  /* cpu0 doesn't need parent ref for this demo */
+    (void)bootstrap;
     fss_plugin_node_t *n = calloc(1, sizeof *n);
     if (!n) return NULL;
     n->name = strdup(name);
@@ -183,7 +179,11 @@ const fss_bag_t *
 fss_plugin_manifest(fss_plugin_node_t *n) { return &n->manifest; }
 
 fss_plugin_stream_handler_t
-fss_plugin_handler(fss_plugin_node_t *n) { (void)n; return plugin_handler; }
+fss_plugin_handler(fss_plugin_node_t *n) { (void)n; return NULL; }
+
+fss_plugin_carrier_handler_t
+fss_plugin_carrier_handler(fss_plugin_node_t *n)
+    { (void)n; return plugin_carrier_handler; }
 
 void
 fss_plugin_destroy(fss_plugin_node_t *n)

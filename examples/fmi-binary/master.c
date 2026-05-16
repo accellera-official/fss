@@ -5,8 +5,8 @@
  *   - Load the FMU shared library.
  *   - Instantiate (the FMU loads the FSS plugin via FSS_PLUGIN_PATH).
  *   - Drive lifecycle.
- *   - Issue 4 TLM writes and 4 reads via Set/Get Binary on the
- *     FSS-bag-shaped Binary variables.
+ *   - Issue 4 TLM writes and 4 reads via fmi3SetBinary/fmi3GetBinary
+ *     using carrier wire form (Phase C).
  *   - Tear down.
  *
  * Invocation:
@@ -14,10 +14,10 @@
  */
 
 #include <fmi3Functions.h>
-#include <fss/bag.h>
-#include <fss/basics.h>
-#include <fss/cbor.h>
-#include <fss/tlm-fields.h>
+#include "../in-proc-plugin/include/fss_plugin.h"
+
+#include <fss/carrier.h>
+#include <fss/layout.h>
 
 #include <dlfcn.h>
 #include <stdio.h>
@@ -40,77 +40,61 @@ log_cb(fmi3InstanceEnvironment env, fmi3Status status,
 /* ---- helpers ----------------------------------------------------------- */
 
 static int
-do_tlm_write(void *fmu, fmi3SetBinaryTYPE *set_bin, fmi3GetBinaryTYPE *get_bin,
-             uint64_t addr, uint8_t value)
+do_tlm(void *fmu, fmi3SetBinaryTYPE *set_bin, fmi3GetBinaryTYPE *get_bin,
+       uint64_t addr, uint8_t value, int is_write)
 {
-    fss_bag_t req = {0};
-    fss_tlm_address_t a = { .space="system", .offset=addr };
-    fss_tlm_size_t    z = { .bytes=1 };
-    uint8_t           data[1] = { value };
-    fss_bag_set_tlm_address(&req, &a);
-    fss_bag_set_tlm_size(&req, &z);
-    fss_bag_set_tlm_direction(&req, FSS_TLM_DIRECTION_WRITE);
-    fss_bag_set_tlm_payload(&req, data, 1);
+    const fss_layout_t *layout = fss_plugin_bench_tlm_layout();
 
-    uint8_t buf[2048]; size_t buf_len;
-    fss_bag_encode_cbor(&req, buf, sizeof buf, &buf_len);
-    const fmi3ValueReference vr_in[] = { VR_TLM_IN };
-    const size_t             sz_in[] = { buf_len };
-    const fmi3Binary         val_in[] = { buf };
-    fmi3Status st = set_bin(fmu, vr_in, 1, sz_in, val_in, 1);
+    fss_carrier_t req, resp;
+    fss_carrier_alloc(&req,  layout);
+    fss_carrier_alloc(&resp, layout);
 
-    /* Drain the response */
-    const fmi3ValueReference vr_out[] = { VR_TLM_OUT };
-    size_t       sz_out[1];
-    fmi3Binary   val_out[1];
-    get_bin(fmu, vr_out, 1, sz_out, val_out, 1);
-    fss_bag_t resp = {0};
-    fss_bag_decode_cbor(val_out[0], sz_out[0], &resp);
-    fss_basics_status_t rst = FSS_BASICS_STATUS_OTHER;
-    fss_bag_get_basics_status(&resp, &rst);
-    printf("[fmi-master] write @0x%llx = 0x%02x → %s\n",
-           (unsigned long long)addr, value, fss_basics_status_str(rst));
-    fss_bag_clear(&req); fss_bag_clear(&resp);
-    (void)st;
-    return 0;
-}
+    bench_tlm_payload_t *p = (bench_tlm_payload_t *)req.data_ptr;
+    p->address   = addr;
+    p->size      = 1;
+    p->direction = is_write ? BENCH_TLM_DIR_WRITE : BENCH_TLM_DIR_READ;
+    if (is_write) p->data[0] = value;
 
-static int
-do_tlm_read(void *fmu, fmi3SetBinaryTYPE *set_bin, fmi3GetBinaryTYPE *get_bin,
-            uint64_t addr)
-{
-    fss_bag_t req = {0};
-    fss_tlm_address_t a = { .space="system", .offset=addr };
-    fss_tlm_size_t    z = { .bytes=1 };
-    fss_bag_set_tlm_address(&req, &a);
-    fss_bag_set_tlm_size(&req, &z);
-    fss_bag_set_tlm_direction(&req, FSS_TLM_DIRECTION_READ);
+    uint64_t wire_cap = fss_carrier_wire_size(&req, layout);
+    uint8_t *wire     = malloc(wire_cap);
+    uint64_t wire_len = 0;
+    fss_carrier_to_wire(&req, layout, wire, wire_cap, &wire_len);
 
-    uint8_t buf[2048]; size_t buf_len;
-    fss_bag_encode_cbor(&req, buf, sizeof buf, &buf_len);
-    const fmi3ValueReference vr_in[] = { VR_TLM_IN };
-    const size_t             sz_in[] = { buf_len };
-    const fmi3Binary         val_in[] = { buf };
+    const fmi3ValueReference vr_in[]  = { VR_TLM_IN };
+    const size_t             sz_in[]  = { (size_t)wire_len };
+    const fmi3Binary         val_in[] = { wire };
     set_bin(fmu, vr_in, 1, sz_in, val_in, 1);
+    free(wire);
 
     const fmi3ValueReference vr_out[] = { VR_TLM_OUT };
-    size_t       sz_out[1];
-    fmi3Binary   val_out[1];
+    size_t     sz_out[1];
+    fmi3Binary val_out[1];
     get_bin(fmu, vr_out, 1, sz_out, val_out, 1);
-    fss_bag_t resp = {0};
-    fss_bag_decode_cbor(val_out[0], sz_out[0], &resp);
-    fss_basics_status_t rst = FSS_BASICS_STATUS_OTHER;
-    fss_bag_get_basics_status(&resp, &rst);
-    const uint8_t *d = NULL; size_t dl = 0;
-    fss_bag_get_tlm_payload(&resp, &d, &dl);
-    if (d && dl >= 1) {
-        printf("[fmi-master] read  @0x%llx       → %s, value=0x%02x\n",
-               (unsigned long long)addr, fss_basics_status_str(rst), d[0]);
-    } else {
-        printf("[fmi-master] read  @0x%llx       → %s (no payload)\n",
-               (unsigned long long)addr, fss_basics_status_str(rst));
+
+    if (val_out[0] && sz_out[0] >= 40) {
+        uint64_t meta_off, meta_size;
+        memcpy(&meta_off,  (uint8_t *)val_out[0] + 24, 8);
+        memcpy(&meta_size, (uint8_t *)val_out[0] + 32, 8);
+        fss_layout_t *resp_layout = fss_layout_decode_cbor(
+            (uint8_t *)val_out[0] + meta_off, meta_size);
+        if (resp_layout) {
+            fss_carrier_from_wire(val_out[0], sz_out[0], resp_layout, &resp);
+            fss_layout_destroy(resp_layout);
+        }
     }
-    fss_bag_clear(&req); fss_bag_clear(&resp);
+
+    const bench_tlm_payload_t *r = (const bench_tlm_payload_t *)resp.data_ptr;
+    if (is_write) {
+        printf("[fmi-master] write @0x%llx = 0x%02x → status=%u\n",
+               (unsigned long long)addr, value, r ? r->status : 0xffffffff);
+    } else {
+        printf("[fmi-master] read  @0x%llx       → status=%u, value=0x%02x\n",
+               (unsigned long long)addr, r ? r->status : 0xffffffff,
+               r ? r->data[0] : 0);
+    }
+
+    fss_carrier_free(&req);
+    fss_carrier_free(&resp);
     return 0;
 }
 
@@ -124,19 +108,18 @@ main(int argc, char **argv)
         return 2;
     }
 
-    /* Tell the FMU which plugin to load. */
     setenv("FSS_PLUGIN_PATH", argv[2], 1);
 
     void *dl = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!dl) { fprintf(stderr, "%s\n", dlerror()); return 1; }
 
-    fmi3InstantiateCoSimulationTYPE *inst = dlsym(dl, "fmi3InstantiateCoSimulation");
-    fmi3FreeInstanceTYPE             *freei = dlsym(dl, "fmi3FreeInstance");
-    fmi3EnterInitializationModeTYPE  *einit = dlsym(dl, "fmi3EnterInitializationMode");
-    fmi3ExitInitializationModeTYPE   *xinit = dlsym(dl, "fmi3ExitInitializationMode");
-    fmi3TerminateTYPE                *term  = dlsym(dl, "fmi3Terminate");
-    fmi3SetBinaryTYPE                *setb  = dlsym(dl, "fmi3SetBinary");
-    fmi3GetBinaryTYPE                *getb  = dlsym(dl, "fmi3GetBinary");
+    fmi3InstantiateCoSimulationTYPE *inst  = dlsym(dl, "fmi3InstantiateCoSimulation");
+    fmi3FreeInstanceTYPE            *freei = dlsym(dl, "fmi3FreeInstance");
+    fmi3EnterInitializationModeTYPE *einit = dlsym(dl, "fmi3EnterInitializationMode");
+    fmi3ExitInitializationModeTYPE  *xinit = dlsym(dl, "fmi3ExitInitializationMode");
+    fmi3TerminateTYPE               *term  = dlsym(dl, "fmi3Terminate");
+    fmi3SetBinaryTYPE               *setb  = dlsym(dl, "fmi3SetBinary");
+    fmi3GetBinaryTYPE               *getb  = dlsym(dl, "fmi3GetBinary");
 
     if (!inst || !freei || !einit || !xinit || !term || !setb || !getb) {
         fprintf(stderr, "FMU missing required entry points\n");
@@ -153,8 +136,8 @@ main(int argc, char **argv)
     xinit(fmu);
 
     printf("[fmi-master] running\n");
-    for (int i = 0; i < 4; i++) do_tlm_write(fmu, setb, getb, 0x1000+i, 0xa0+i);
-    for (int i = 0; i < 4; i++) do_tlm_read (fmu, setb, getb, 0x1000+i);
+    for (int i = 0; i < 4; i++) do_tlm(fmu, setb, getb, 0x1000+i, 0xa0+i, 1);
+    for (int i = 0; i < 4; i++) do_tlm(fmu, setb, getb, 0x1000+i, 0,      0);
 
     printf("[fmi-master] terminate\n");
     term(fmu);

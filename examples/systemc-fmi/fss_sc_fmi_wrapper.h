@@ -8,35 +8,28 @@
  *          ▼  TLM-2.0 b_transport
  *      fss_sc_fmi_wrapper            (this class)
  *          │
- *          ▼  fmi3SetBinary / fmi3GetBinary  (CBOR-encoded FSS bag)
+ *          ▼  fmi3SetBinary / fmi3GetBinary  (carrier wire form)
  *      FMU shell                     (e.g. fss_mem_fmu.dylib)
  *          │
- *          ▼  fss_plugin_stream_handler_t
+ *          ▼  fss_plugin_carrier_handler_t
  *      FSS plugin                    (e.g. mem_plugin.dylib)
  *
- * The fast-path probe (FSS_FASTPATH_TLM_PROBE_QNAME) goes through
- * the same chain.  If the plugin offers a flat-struct handler, the
- * FMU shell forwards it through, this wrapper extracts it, and
- * subsequent b_transport calls bypass FMI entirely.
- *
- * In other words: FSS arranges for SystemC and FMI to talk via
- * one unified abstraction, with FMI's Binary-variable mechanism
- * carrying the bags only as long as it has to.
+ * All paths use the carrier mechanism (Phase C).
  */
 
 #pragma once
 
 #include <fmi3Functions.h>
-#include <fss/bag.h>
+#include "../in-proc-plugin/include/fss_plugin.h"
+
 #include <fss/basics.h>
-#include <fss/cbor.h>
-#include <fss/tlm-fields.h>
+#include <fss/carrier.h>
+#include <fss/layout.h>
 
 #include <systemc>
 #include <tlm>
 #include <tlm_utils/simple_target_socket.h>
 
-#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -70,6 +63,9 @@ public:
             term_(fmu_);
             free_(fmu_);
         }
+        fss_carrier_free(&req_);
+        fss_carrier_free(&resp_);
+        free(wire_buf_);
         if (dl_) dlclose(dl_);
     }
 
@@ -78,83 +74,62 @@ private:
                        fmi3String category, fmi3String message)
     {
         (void)env; (void)category; (void)status; (void)message;
-        /* Silent — the wrapper's own logs go to stderr. */
     }
-
-    /* ------- TLM-2.0 entry: b_transport ------------------------------ */
 
     void b_transport(tlm::tlm_generic_payload &gp, sc_core::sc_time &)
     {
-        /* Build a bag, encode CBOR, fmi3SetBinary, then
-         * fmi3GetBinary the response, decode CBOR.
-         *
-         * NOTE: this path predates the carrier mechanism.  Migrating
-         * to carriers would replace the bag CBOR encoding with the
-         * carrier wire form (40-byte header + meta + data) and use
-         * fss_carrier_to_wire / fss_carrier_from_wire from the
-         * runtime.  See design/10-carrier-redesign.md §12.2 Phase B.2. */
-        FSS_BAG_STACK_DEFINE(req,  8, 256);
-
-        fss_tlm_address_t a { /*.space=*/ "system",
-                              /*.offset=*/ gp.get_address() };
-        fss_tlm_size_t    z { /*.bytes=*/  gp.get_data_length() };
-
-        fss_bag_set_tlm_address(&req, &a);
-        fss_bag_set_tlm_size(&req, &z);
-        fss_bag_set_tlm_direction(&req, gp.is_write()
-            ? FSS_TLM_DIRECTION_WRITE
-            : FSS_TLM_DIRECTION_READ);
-        if (gp.is_write()) {
-            fss_bag_set_tlm_payload(&req,
-                gp.get_data_ptr(), gp.get_data_length());
+        bench_tlm_payload_t *p = (bench_tlm_payload_t *)req_.data_ptr;
+        p->address   = (uint64_t)gp.get_address();
+        p->size      = (uint32_t)gp.get_data_length();
+        p->direction = gp.is_write() ? BENCH_TLM_DIR_WRITE : BENCH_TLM_DIR_READ;
+        if (gp.is_write() && gp.get_data_length() <= sizeof(p->data)) {
+            std::memcpy(p->data, gp.get_data_ptr(), gp.get_data_length());
         }
 
-        uint8_t cbor_in[2048];
-        size_t  cbor_in_len;
-        fss_bag_encode_cbor(&req, cbor_in, sizeof cbor_in, &cbor_in_len);
+        uint64_t wire_len = 0;
+        fss_carrier_to_wire(&req_, layout_, wire_buf_, wire_cap_, &wire_len);
 
-        const fmi3ValueReference vr_in[]  = { 0 /* VR_TLM_IN  */ };
-        const fmi3ValueReference vr_out[] = { 1 /* VR_TLM_OUT */ };
-        const size_t             sz_in[]  = { cbor_in_len };
-        const fmi3Binary         val_in[] = { cbor_in };
+        const fmi3ValueReference vr_in[]  = { 0 };
+        const size_t             sz_in[]  = { (size_t)wire_len };
+        const fmi3Binary         val_in[] = { wire_buf_ };
         setb_(fmu_, vr_in, 1, sz_in, val_in, 1);
 
-        size_t       sz_out[1];
-        fmi3Binary   val_out[1];
+        const fmi3ValueReference vr_out[] = { 1 };
+        size_t     sz_out[1];
+        fmi3Binary val_out[1];
         getb_(fmu_, vr_out, 1, sz_out, val_out, 1);
 
-        fss_bag_t resp = {0};
-        fss_bag_decode_cbor(val_out[0], sz_out[0], &resp);
-
-        fss_basics_status_t st = FSS_BASICS_STATUS_OTHER;
-        fss_bag_get_basics_status(&resp, &st);
-
-        if (gp.is_read()) {
-            const uint8_t *d = nullptr; size_t dl = 0;
-            if (fss_bag_get_tlm_payload(&resp, &d, &dl) && d) {
-                std::memcpy(gp.get_data_ptr(), d,
-                            std::min(dl, (size_t)gp.get_data_length()));
+        /* Decode response wire bytes. */
+        if (val_out[0] && sz_out[0] >= 40) {
+            uint64_t meta_off, meta_size;
+            std::memcpy(&meta_off,  (uint8_t *)val_out[0] + 24, 8);
+            std::memcpy(&meta_size, (uint8_t *)val_out[0] + 32, 8);
+            fss_layout_t *resp_layout = fss_layout_decode_cbor(
+                (uint8_t *)val_out[0] + meta_off, meta_size);
+            if (resp_layout) {
+                fss_carrier_from_wire(val_out[0], sz_out[0], resp_layout, &resp_);
+                fss_layout_destroy(resp_layout);
             }
         }
+
+        const bench_tlm_payload_t *r = (const bench_tlm_payload_t *)resp_.data_ptr;
+        if (gp.is_read() && r && gp.get_data_length() <= sizeof(r->data)) {
+            std::memcpy(gp.get_data_ptr(), r->data, gp.get_data_length());
+        }
         gp.set_response_status(
-            st == FSS_BASICS_STATUS_OK
+            r && r->status == (uint32_t)FSS_BASICS_STATUS_OK
                 ? tlm::TLM_OK_RESPONSE
                 : tlm::TLM_GENERIC_ERROR_RESPONSE);
-
-        fss_bag_clear(&req);
-        fss_bag_clear(&resp);
     }
-
-    /* ------- FMU loading boilerplate ---------------------------------- */
 
     void load_fmu(const std::string &path)
     {
         dl_ = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
         if (!dl_) throw std::runtime_error(dlerror());
 
-        inst_ = (fmi3InstantiateCoSimulationTYPE *)
+        inst_  = (fmi3InstantiateCoSimulationTYPE *)
             dlsym(dl_, "fmi3InstantiateCoSimulation");
-        free_ = (fmi3FreeInstanceTYPE *)dlsym(dl_, "fmi3FreeInstance");
+        free_  = (fmi3FreeInstanceTYPE *)dlsym(dl_, "fmi3FreeInstance");
         einit_ = (fmi3EnterInitializationModeTYPE *)
             dlsym(dl_, "fmi3EnterInitializationMode");
         xinit_ = (fmi3ExitInitializationModeTYPE *)
@@ -170,6 +145,12 @@ private:
                      fmi3False, fmi3True, fmi3False, fmi3False,
                      nullptr, 0, nullptr, &log_cb, nullptr);
         if (!fmu_) throw std::runtime_error("fmi3InstantiateCoSimulation failed");
+
+        layout_   = fss_plugin_bench_tlm_layout();
+        wire_cap_ = (size_t)fss_carrier_wire_size(&req_, layout_) + 256;
+        wire_buf_ = (uint8_t *)malloc(wire_cap_);
+        fss_carrier_alloc(&req_,  layout_);
+        fss_carrier_alloc(&resp_, layout_);
     }
 
     void *dl_ = nullptr;
@@ -183,4 +164,9 @@ private:
     fmi3SetBinaryTYPE               *setb_  = nullptr;
     fmi3GetBinaryTYPE               *getb_  = nullptr;
 
+    const fss_layout_t *layout_   = nullptr;
+    uint8_t            *wire_buf_ = nullptr;
+    size_t              wire_cap_ = 0;
+    fss_carrier_t       req_      = {};
+    fss_carrier_t       resp_     = {};
 };

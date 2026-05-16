@@ -5,7 +5,9 @@
 #include "include/fss_plugin.h"
 #include <fss/bag.h>
 #include <fss/basics.h>
+#include <fss/carrier.h>
 #include <fss/discovery.h>
+#include <fss/layout.h>
 #include <fss/orch_layouts.h>
 #include <fss/orchestration.h>
 #include <fss/tlm-fields.h>
@@ -48,69 +50,6 @@ build_manifest(fss_plugin_node_t *n)
 /* ----------------------------------------------------------------------- */
 
 static int
-on_tlm(fss_plugin_node_t *n, const fss_bag_t *req, fss_bag_t *resp)
-{
-    fss_tlm_address_t a; fss_tlm_size_t z; fss_tlm_direction_t dir;
-    if (!fss_bag_get_tlm_address(req, &a)
-     || !fss_bag_get_tlm_size   (req, &z)
-     || !fss_bag_get_tlm_direction(req, &dir)) {
-        fss_bag_set_basics_status(resp, FSS_BASICS_STATUS_DECODE_ERROR);
-        return 0;
-    }
-    if (a.offset + z.bytes > MEM_BYTES) {
-        fss_bag_set_basics_status(resp, FSS_BASICS_STATUS_SLAVE_ERROR);
-        return 0;
-    }
-    if (dir == FSS_TLM_DIRECTION_WRITE) {
-        const uint8_t *p; size_t plen;
-        if (!fss_bag_get_tlm_payload(req, &p, &plen) || plen < z.bytes) {
-            fss_bag_set_basics_status(resp, FSS_BASICS_STATUS_DECODE_ERROR);
-            return 0;
-        }
-        memcpy(n->bytes + a.offset, p, z.bytes);
-    } else {
-        fss_bag_set_tlm_payload(resp, n->bytes + a.offset, z.bytes);
-    }
-    fss_bag_set_basics_status(resp, FSS_BASICS_STATUS_OK);
-    return 0;
-}
-
-static int
-on_control(fss_plugin_node_t *n, const fss_bag_t *req, fss_bag_t *resp)
-{
-    (void)n;
-    if (fss_bag_lookup(req, "fss-community:lifecycle/initialise") ||
-        fss_bag_lookup(req, "fss-community:lifecycle/start")      ||
-        fss_bag_lookup(req, "fss-community:lifecycle/stop")       ||
-        fss_bag_lookup(req, "fss-community:lifecycle/finalise")) {
-        fss_bag_set_basics_status(resp, FSS_BASICS_STATUS_OK);
-        return 0;
-    }
-    fss_bag_set_basics_status(resp, FSS_BASICS_STATUS_UNSUPPORTED);
-    return 0;
-}
-
-static int
-plugin_handler(fss_plugin_node_t *self,
-               const char        *stream_name,
-               const fss_bag_t   *req,
-               fss_bag_t         *resp)
-{
-    if (strcmp(stream_name, "tlm-in")  == 0) return on_tlm(self, req, resp);
-    if (strcmp(stream_name, "control") == 0) return on_control(self, req, resp);
-    return -1;
-}
-
-/* ----------------------------------------------------------------------- */
-/* Carrier handler — the new path.                                         */
-/*                                                                         */
-/* Receivers branch on req->id.  If it matches the canonical bench-tlm  */
-/* layout, the data IS a bench_tlm_payload_t struct and we can access   */
-/* fields by compile-time slot offsets.  No CBOR parsing on the hot     */
-/* path: just read the struct, do the work, write the response.        */
-/* ---------------------------------------------------------------------*/
-
-static int
 on_tlm_carrier(fss_plugin_node_t *n,
                const fss_carrier_t *req,
                fss_carrier_t       *resp)
@@ -118,7 +57,6 @@ on_tlm_carrier(fss_plugin_node_t *n,
     const fss_layout_t *bench_tlm = fss_plugin_bench_tlm_layout();
 
     if (req->id == bench_tlm->id) {
-        /* Layout match: data IS bench_tlm_payload_t. */
         const bench_tlm_payload_t *in  = (const bench_tlm_payload_t *)req->data_ptr;
         bench_tlm_payload_t       *out = (bench_tlm_payload_t       *)resp->data_ptr;
 
@@ -135,12 +73,29 @@ on_tlm_carrier(fss_plugin_node_t *n,
         return 0;
     }
 
-    /* Slow path: unknown layout.  A real implementation would parse
-     * req->meta_ptr (CBOR) to extract fields.  For the benchmark we
-     * simply error. */
     if (resp->data_ptr && resp->data_size >= sizeof(uint32_t)) {
         *(uint32_t *)resp->data_ptr = (uint32_t)FSS_BASICS_STATUS_UNSUPPORTED;
     }
+    return -1;
+}
+
+static int
+on_control_carrier(fss_plugin_node_t   *n,
+                   const fss_carrier_t *req,
+                   fss_carrier_t       *resp)
+{
+    (void)n;
+    fss_orch_status_payload_t *out = (fss_orch_status_payload_t *)resp->data_ptr;
+    out->status = (uint32_t)FSS_BASICS_STATUS_OK;
+
+    if (req->id == fss_orch_layout_initialise()->id ||
+        req->id == fss_orch_layout_start()->id      ||
+        req->id == fss_orch_layout_stop()->id       ||
+        req->id == fss_orch_layout_finalise()->id) {
+        return 0;
+    }
+
+    out->status = (uint32_t)FSS_BASICS_STATUS_UNSUPPORTED;
     return -1;
 }
 
@@ -150,8 +105,8 @@ plugin_carrier_handler(fss_plugin_node_t   *self,
                        const fss_carrier_t *req,
                        fss_carrier_t       *resp)
 {
-    if (strcmp(stream_name, "tlm-in") == 0)
-        return on_tlm_carrier(self, req, resp);
+    if (strcmp(stream_name, "tlm-in")  == 0) return on_tlm_carrier(self, req, resp);
+    if (strcmp(stream_name, "control") == 0) return on_control_carrier(self, req, resp);
     return -1;
 }
 
@@ -172,7 +127,7 @@ const fss_bag_t *
 fss_plugin_manifest(fss_plugin_node_t *n) { return &n->manifest; }
 
 fss_plugin_stream_handler_t
-fss_plugin_handler(fss_plugin_node_t *n) { (void)n; return plugin_handler; }
+fss_plugin_handler(fss_plugin_node_t *n) { (void)n; return NULL; }
 
 fss_plugin_carrier_handler_t
 fss_plugin_carrier_handler(fss_plugin_node_t *n) { (void)n; return plugin_carrier_handler; }
@@ -184,3 +139,4 @@ fss_plugin_destroy(fss_plugin_node_t *n)
     free(n->name);
     free(n);
 }
+

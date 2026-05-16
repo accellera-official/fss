@@ -45,14 +45,26 @@ typedef int (*fss_plugin_stream_handler_t)(
 );
 
 /* ------------------------------------------------------------------------- */
+/* Carrier handler — the new path.                                           */
+/* ------------------------------------------------------------------------- */
+
+typedef int (*fss_plugin_carrier_handler_t)(
+    fss_plugin_node_t   *self,
+    const char          *stream_name,
+    const fss_carrier_t *request,
+    fss_carrier_t       *response
+);
+
+/* ------------------------------------------------------------------------- */
 
 /*
  * For the in-proc transport, an "endpoint" is a (node, handler) pair.
  * `peer.endpoint` in orchestration peer-refs points to one of these.
  */
 typedef struct fss_inproc_endpoint {
-    fss_plugin_node_t          *node;
-    fss_plugin_stream_handler_t handler;
+    fss_plugin_node_t            *node;
+    fss_plugin_stream_handler_t   handler;
+    fss_plugin_carrier_handler_t  carrier_handler;
 } fss_inproc_endpoint_t;
 
 /* ------------------------------------------------------------------------- */
@@ -83,24 +95,6 @@ const fss_bag_t *fss_plugin_manifest(fss_plugin_node_t *node);
  * a function call.
  */
 fss_plugin_stream_handler_t fss_plugin_handler(fss_plugin_node_t *node);
-
-/* ------------------------------------------------------------------------- */
-/* Carrier handler — the new path.                                           */
-/* ------------------------------------------------------------------------- */
-
-/*
- * Carrier handler — same role as the bag-stream handler but takes a
- * layout-described carrier.  Receivers branch on req->layout_id:
- *   - if it matches a layout the receiver knows, direct field access
- *     by offset (O(1) per field, no string lookups);
- *   - otherwise the receiver walks req->layout to find what it can.
- */
-typedef int (*fss_plugin_carrier_handler_t)(
-    fss_plugin_node_t   *self,
-    const char          *stream_name,
-    const fss_carrier_t *request,
-    fss_carrier_t       *response
-);
 
 fss_plugin_carrier_handler_t fss_plugin_carrier_handler(fss_plugin_node_t *node);
 

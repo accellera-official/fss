@@ -1,21 +1,19 @@
 /*
  * fmi_shell.c — FMI 3.0 FMU that wraps an FSS plugin.
  *
- * Exposes one Binary input variable (vr=0, FSS bag carrying TLM
- * requests) and one Binary output variable (vr=1, response bags).
+ * Exposes one Binary input variable (vr=0, carrier wire form carrying
+ * TLM requests) and one Binary output variable (vr=1, response wire).
  *
- * The plugin to wrap is selected via the resourcePath argument
- * passed to fmi3InstantiateCoSimulation; in this minimal sketch we
- * use an env var FSS_PLUGIN_PATH instead of decoding URI handling.
+ * All paths — lifecycle and TLM — use the carrier mechanism (Phase C).
+ * The plugin to wrap is selected via the FSS_PLUGIN_PATH env var.
  */
 
 #include <fmi3Functions.h>
 #include "../in-proc-plugin/include/fss_plugin.h"
 
-#include <fss/bag.h>
 #include <fss/carrier.h>
-#include <fss/cbor.h>
 #include <fss/layout.h>
+#include <fss/orch_layouts.h>
 
 #include <dlfcn.h>
 #include <stdarg.h>
@@ -29,12 +27,11 @@
 #define VR_TLM_OUT  1
 
 typedef struct fmi_inst {
-    fmi3InstanceEnvironment env;
-    fmi3LogMessageCallback  log;
+    fmi3InstanceEnvironment      env;
+    fmi3LogMessageCallback       log;
 
     void                        *dl;
     fss_plugin_node_t           *plugin_node;
-    fss_plugin_stream_handler_t  plugin_handler;
     fss_plugin_carrier_handler_t plugin_carrier_handler;
     void (*plugin_destroy)(fss_plugin_node_t *);
 
@@ -101,13 +98,11 @@ fmi3InstantiateCoSimulation(fmi3String                   instanceName,
 
     fss_plugin_node_t *(*create)(const char *, const fss_bag_t *) =
         dlsym(i->dl, "fss_plugin_create");
-    fss_plugin_stream_handler_t (*handler)(fss_plugin_node_t *) =
-        dlsym(i->dl, "fss_plugin_handler");
     fss_plugin_carrier_handler_t (*carrier_handler)(fss_plugin_node_t *) =
         dlsym(i->dl, "fss_plugin_carrier_handler");
     i->plugin_destroy = dlsym(i->dl, "fss_plugin_destroy");
 
-    if (!create || !handler || !i->plugin_destroy) {
+    if (!create || !carrier_handler || !i->plugin_destroy) {
         log_msg(i, fmi3Error, "logFmi3Call",
             "plugin missing required entry points");
         dlclose(i->dl); free(i);
@@ -115,9 +110,8 @@ fmi3InstantiateCoSimulation(fmi3String                   instanceName,
     }
 
     fss_bag_t bootstrap = {0};
-    i->plugin_node    = create(instanceName, &bootstrap);
-    i->plugin_handler = handler(i->plugin_node);
-    i->plugin_carrier_handler = carrier_handler ? carrier_handler(i->plugin_node) : NULL;
+    i->plugin_node            = create(instanceName, &bootstrap);
+    i->plugin_carrier_handler = carrier_handler(i->plugin_node);
     fss_bag_clear(&bootstrap);
 
     log_msg(i, fmi3OK, "logFmi3Call", "instantiated, plugin=%s", plugin_path);
@@ -135,6 +129,22 @@ fmi3FreeInstance(fmi3Instance instance)
     free(i);
 }
 
+/* Send a lifecycle carrier to the plugin. */
+static fmi3Status
+send_lifecycle(fmi_inst_t *i, const char *qname)
+{
+    if (!i->plugin_carrier_handler) return fmi3OK;
+    const fss_layout_t *layout = fss_orch_layout_lifecycle(qname);
+    const fss_layout_t *status_layout = fss_orch_layout_status();
+    fss_carrier_t req, resp;
+    fss_carrier_alloc(&req,  layout);
+    fss_carrier_alloc(&resp, status_layout);
+    i->plugin_carrier_handler(i->plugin_node, "control", &req, &resp);
+    fss_carrier_free(&req);
+    fss_carrier_free(&resp);
+    return fmi3OK;
+}
+
 fmi3Status
 fmi3EnterInitializationMode(fmi3Instance instance,
     fmi3Boolean toleranceDefined, fmi3Float64 tolerance,
@@ -143,34 +153,19 @@ fmi3EnterInitializationMode(fmi3Instance instance,
 {
     (void)toleranceDefined; (void)tolerance;
     (void)startTime; (void)stopTimeDefined; (void)stopTime;
-    fmi_inst_t *i = instance;
-    fss_bag_t cmd = {0}, ack = {0};
-    fss_bag_add(&cmd, "fss-community:lifecycle/initialise", "0.1.0", "raw", NULL, 0);
-    i->plugin_handler(i->plugin_node, "control", &cmd, &ack);
-    fss_bag_clear(&cmd); fss_bag_clear(&ack);
-    return fmi3OK;
+    return send_lifecycle(instance, FSS_LIFECYCLE_QNAME("initialise"));
 }
 
 fmi3Status
 fmi3ExitInitializationMode(fmi3Instance instance)
 {
-    fmi_inst_t *i = instance;
-    fss_bag_t cmd = {0}, ack = {0};
-    fss_bag_add(&cmd, "fss-community:lifecycle/start", "0.1.0", "raw", NULL, 0);
-    i->plugin_handler(i->plugin_node, "control", &cmd, &ack);
-    fss_bag_clear(&cmd); fss_bag_clear(&ack);
-    return fmi3OK;
+    return send_lifecycle(instance, FSS_LIFECYCLE_QNAME("start"));
 }
 
 fmi3Status
 fmi3Terminate(fmi3Instance instance)
 {
-    fmi_inst_t *i = instance;
-    fss_bag_t cmd = {0}, ack = {0};
-    fss_bag_add(&cmd, "fss-community:lifecycle/stop", "0.1.0", "raw", NULL, 0);
-    i->plugin_handler(i->plugin_node, "control", &cmd, &ack);
-    fss_bag_clear(&cmd); fss_bag_clear(&ack);
-    return fmi3OK;
+    return send_lifecycle(instance, FSS_LIFECYCLE_QNAME("stop"));
 }
 
 fmi3Status
@@ -218,8 +213,6 @@ fmi3SetBinary(fmi3Instance instance,
             return fmi3Error;
         }
 
-        /* Read meta_offset/meta_size from the header to find the
-         * meta CBOR bytes, then decode the layout. */
         const uint8_t *wire = values[k];
         uint64_t meta_off, meta_size;
         memcpy(&meta_off,  wire + 24, 8);
