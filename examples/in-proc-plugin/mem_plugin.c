@@ -6,6 +6,7 @@
 #include <fss/bag.h>
 #include <fss/basics.h>
 #include <fss/discovery.h>
+#include <fss/orch_layouts.h>
 #include <fss/orchestration.h>
 #include <fss/tlm-fields.h>
 

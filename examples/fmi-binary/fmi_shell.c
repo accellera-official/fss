@@ -13,7 +13,9 @@
 #include "../in-proc-plugin/include/fss_plugin.h"
 
 #include <fss/bag.h>
+#include <fss/carrier.h>
 #include <fss/cbor.h>
+#include <fss/layout.h>
 
 #include <dlfcn.h>
 #include <stdarg.h>
@@ -30,15 +32,16 @@ typedef struct fmi_inst {
     fmi3InstanceEnvironment env;
     fmi3LogMessageCallback  log;
 
-    void                       *dl;
-    fss_plugin_node_t          *plugin_node;
-    fss_plugin_stream_handler_t plugin_handler;
+    void                        *dl;
+    fss_plugin_node_t           *plugin_node;
+    fss_plugin_stream_handler_t  plugin_handler;
+    fss_plugin_carrier_handler_t plugin_carrier_handler;
     void (*plugin_destroy)(fss_plugin_node_t *);
 
-    /* Last response bag, encoded as CBOR — held until fmi3GetBinary
-     * reads it. */
+    /* Last response wire bytes, held until fmi3GetBinary reads them. */
     uint8_t *out_bytes;
     size_t   out_len;
+    size_t   out_cap;
 } fmi_inst_t;
 
 static void
@@ -100,6 +103,8 @@ fmi3InstantiateCoSimulation(fmi3String                   instanceName,
         dlsym(i->dl, "fss_plugin_create");
     fss_plugin_stream_handler_t (*handler)(fss_plugin_node_t *) =
         dlsym(i->dl, "fss_plugin_handler");
+    fss_plugin_carrier_handler_t (*carrier_handler)(fss_plugin_node_t *) =
+        dlsym(i->dl, "fss_plugin_carrier_handler");
     i->plugin_destroy = dlsym(i->dl, "fss_plugin_destroy");
 
     if (!create || !handler || !i->plugin_destroy) {
@@ -112,6 +117,7 @@ fmi3InstantiateCoSimulation(fmi3String                   instanceName,
     fss_bag_t bootstrap = {0};
     i->plugin_node    = create(instanceName, &bootstrap);
     i->plugin_handler = handler(i->plugin_node);
+    i->plugin_carrier_handler = carrier_handler ? carrier_handler(i->plugin_node) : NULL;
     fss_bag_clear(&bootstrap);
 
     log_msg(i, fmi3OK, "logFmi3Call", "instantiated, plugin=%s", plugin_path);
@@ -202,28 +208,71 @@ fmi3SetBinary(fmi3Instance instance,
     for (size_t k = 0; k < nvr; k++) {
         if (vr[k] != VR_TLM_IN) continue;
 
-        fss_bag_t req = {0}, resp = {0};
-        if (fss_bag_decode_cbor(values[k], sizes[k], &req) != 0) {
+        /* Carrier wire form arrives via fmi3SetBinary.  Decode the
+         * meta from the wire bytes (self-describing) and reconstruct
+         * the in-proc carrier; the plugin's carrier_handler then
+         * dispatches on the carrier id natively. */
+        if (sizes[k] < 40) {
             log_msg(i, fmi3Error, "logFmi3Call",
-                "fmi3SetBinary: CBOR decode failed");
+                "fmi3SetBinary: wire blob too short");
             return fmi3Error;
         }
 
-        i->plugin_handler(i->plugin_node, "tlm-in", &req, &resp);
-
-        /* Encode response and stash for the next fmi3GetBinary on
-         * VR_TLM_OUT. */
-        free(i->out_bytes);
-        i->out_bytes = malloc(8192);
-        if (!i->out_bytes) { fss_bag_clear(&req); fss_bag_clear(&resp); return fmi3Error; }
-        if (fss_bag_encode_cbor(&resp, i->out_bytes, 8192, &i->out_len) != 0) {
-            free(i->out_bytes); i->out_bytes = NULL; i->out_len = 0;
-            fss_bag_clear(&req); fss_bag_clear(&resp);
+        /* Read meta_offset/meta_size from the header to find the
+         * meta CBOR bytes, then decode the layout. */
+        const uint8_t *wire = values[k];
+        uint64_t meta_off, meta_size;
+        memcpy(&meta_off,  wire + 24, 8);
+        memcpy(&meta_size, wire + 32, 8);
+        if (meta_off + meta_size > sizes[k]) {
+            log_msg(i, fmi3Error, "logFmi3Call",
+                "fmi3SetBinary: meta region beyond wire blob");
+            return fmi3Error;
+        }
+        fss_layout_t *layout = fss_layout_decode_cbor(
+            wire + meta_off, meta_size);
+        if (!layout) {
+            log_msg(i, fmi3Error, "logFmi3Call",
+                "fmi3SetBinary: layout CBOR decode failed");
             return fmi3Error;
         }
 
-        fss_bag_clear(&req);
-        fss_bag_clear(&resp);
+        fss_carrier_t req, resp;
+        if (fss_carrier_from_wire(wire, sizes[k], layout, &req) != 0) {
+            log_msg(i, fmi3Error, "logFmi3Call",
+                "fmi3SetBinary: carrier reconstruct failed");
+            fss_layout_destroy(layout);
+            return fmi3Error;
+        }
+        fss_carrier_alloc(&resp, layout);
+
+        if (i->plugin_carrier_handler) {
+            i->plugin_carrier_handler(i->plugin_node, "tlm-in", &req, &resp);
+        }
+
+        /* Serialise response carrier to wire form and stash. */
+        uint64_t needed = fss_carrier_wire_size(&resp, layout);
+        if (needed > i->out_cap) {
+            free(i->out_bytes);
+            i->out_bytes = malloc(needed);
+            i->out_cap   = needed;
+        }
+        uint64_t out_len_u64 = 0;
+        if (!i->out_bytes ||
+            fss_carrier_to_wire(&resp, layout, i->out_bytes, needed, &out_len_u64) != 0) {
+            log_msg(i, fmi3Error, "logFmi3Call",
+                "fmi3SetBinary: response wire encode failed");
+            fss_carrier_free(&req);
+            fss_carrier_free(&resp);
+            fss_layout_destroy(layout);
+            return fmi3Error;
+        }
+
+        i->out_len = (size_t)out_len_u64;
+
+        fss_carrier_free(&req);
+        fss_carrier_free(&resp);
+        fss_layout_destroy(layout);
     }
     return fmi3OK;
 }

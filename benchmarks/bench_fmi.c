@@ -12,10 +12,14 @@
 
 #include "bench_common.h"
 
+#include "../examples/in-proc-plugin/include/fss_plugin.h"
+
 #include <fmi3Functions.h>
 #include <fss/bag.h>
 #include <fss/basics.h>
+#include <fss/carrier.h>
 #include <fss/cbor.h>
+#include <fss/layout.h>
 #include <fss/tlm-fields.h>
 
 #include <dlfcn.h>
@@ -63,59 +67,61 @@ main(int argc, char **argv)
     const uint64_t N = 100 * 1000;
     uint8_t  data[1] = { 0xa5 };
 
-    /* CBOR-via-FMI Binary slow path.
+    /* Carrier wire form via FMI Binary variables.
      *
-     * NOTE: previously this benchmark also probed for an in-proc fast
-     * path delegate.  That mechanism has been removed in favour of the
-     * carrier model (design/10-carrier-redesign.md).  Migrating this
-     * bench to send a carrier through fmi3SetBinary/GetBinary is
-     * Phase B.2 in the design doc — deferred.  This benchmark currently
-     * measures only the CBOR-bag-via-FMI path. */
-    fprintf(stderr, "[bench-fmi] using CBOR-bag slow path through FMI\n");
+     * Master and FMU shell both build the same canonical bench-tlm
+     * layout (content-addressed by id).  Master serialises a carrier
+     * to wire form, fmi3SetBinary delivers the bytes, FMU shell
+     * deserialises, calls the plugin's carrier_handler, serialises
+     * the response, master fmi3GetBinary collects it. */
+    fprintf(stderr, "[bench-fmi] using carrier wire form through FMI\n");
+
+    const fss_layout_t *layout = fss_plugin_bench_tlm_layout();
+
+    fss_carrier_t req, resp;
+    fss_carrier_alloc(&req,  layout);
+    fss_carrier_alloc(&resp, layout);
+    bench_tlm_payload_t *p = (bench_tlm_payload_t *)req.data_ptr;
+    p->size      = 1;
+    p->direction = BENCH_TLM_DIR_WRITE;
+    p->data[0]   = data[0];
+
+    uint64_t wire_cap = fss_carrier_wire_size(&req, layout);
+    uint8_t *wire     = malloc(wire_cap);
 
     /* Warm */
     for (uint64_t i = 0; i < 1000; i++) {
-        fss_bag_t req = {0};
-        fss_tlm_address_t a = { .space="system", .offset=i & 0x3fff };
-        fss_tlm_size_t    z = { .bytes=1 };
-        fss_bag_set_tlm_address(&req, &a);
-        fss_bag_set_tlm_size(&req, &z);
-        fss_bag_set_tlm_direction(&req, FSS_TLM_DIRECTION_WRITE);
-        fss_bag_set_tlm_payload(&req, data, 1);
-        uint8_t buf[2048]; size_t buf_len;
-        fss_bag_encode_cbor(&req, buf, sizeof buf, &buf_len);
+        p->address = i & 0x3fff;
+        uint64_t wire_len = 0;
+        fss_carrier_to_wire(&req, layout, wire, wire_cap, &wire_len);
         const fmi3ValueReference vr_in[] = { VR_TLM_IN };
-        const size_t             sz_in[] = { buf_len };
-        const fmi3Binary         val_in[] = { buf };
+        const size_t             sz_in[] = { wire_len };
+        const fmi3Binary         val_in[] = { wire };
         setb(fmu, vr_in, 1, sz_in, val_in, 1);
         const fmi3ValueReference vr_out[] = { VR_TLM_OUT };
         size_t       sz_out[1]; fmi3Binary val_out[1];
         getb(fmu, vr_out, 1, sz_out, val_out, 1);
-        fss_bag_clear(&req);
     }
 
     uint64_t start = now_ns();
     for (uint64_t i = 0; i < N; i++) {
-        fss_bag_t req = {0};
-        fss_tlm_address_t a = { .space="system", .offset=i & 0x3fff };
-        fss_tlm_size_t    z = { .bytes=1 };
-        fss_bag_set_tlm_address(&req, &a);
-        fss_bag_set_tlm_size(&req, &z);
-        fss_bag_set_tlm_direction(&req, FSS_TLM_DIRECTION_WRITE);
-        fss_bag_set_tlm_payload(&req, data, 1);
-        uint8_t buf[2048]; size_t buf_len;
-        fss_bag_encode_cbor(&req, buf, sizeof buf, &buf_len);
+        p->address = i & 0x3fff;
+        uint64_t wire_len = 0;
+        fss_carrier_to_wire(&req, layout, wire, wire_cap, &wire_len);
         const fmi3ValueReference vr_in[] = { VR_TLM_IN };
-        const size_t             sz_in[] = { buf_len };
-        const fmi3Binary         val_in[] = { buf };
+        const size_t             sz_in[] = { wire_len };
+        const fmi3Binary         val_in[] = { wire };
         setb(fmu, vr_in, 1, sz_in, val_in, 1);
         const fmi3ValueReference vr_out[] = { VR_TLM_OUT };
         size_t       sz_out[1]; fmi3Binary val_out[1];
         getb(fmu, vr_out, 1, sz_out, val_out, 1);
-        fss_bag_clear(&req);
     }
     uint64_t elapsed = now_ns() - start;
-    report("FMI 3.0 + CBOR + plugin", N, elapsed);
+    report("FMI 3.0 + carrier wire form", N, elapsed);
+
+    free(wire);
+    fss_carrier_free(&req);
+    fss_carrier_free(&resp);
 
     term(fmu);
     freei(fmu);
