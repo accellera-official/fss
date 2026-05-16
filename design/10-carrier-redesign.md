@@ -860,21 +860,24 @@ behaviour.  No domain knowledge required.
     Bag TLM handler retained (TLM data path not yet migrated in the
     pingpong example).
 
-**Phase D-full — remaining work.**
+**Phase D-full complete** (`73eb011`):
 
-The bag mechanism is still used in:
-- Bootstrap/manifest distribution (`root.c`, `cpu0_main.c`, `mem0_main.c`,
-  `orchestrator.c`) — these use bags for discovery, which is a separate
-  concern from TLM/orchestration.
-- TLM data path in `cpu0_main.c`, `mem0_main.c`, `cpu_plugin.c` — the
-  pingpong example still sends TLM as bags over Zenoh.
-- Benchmarks — bag variants retained intentionally for comparison.
-- SystemC/FMI wrappers — bag fallback paths.
+The bag mechanism is deleted.  The runtime now contains only:
+- `fss-runtime-c/src/`: `carrier.c`, `intern.c`, `layout.c`
+- `fss-runtime-c/include/fss/`: `carrier.h`, `intern.h`, `layout.h`,
+  `orch_layouts.h`, `basics.h` (status enum only),
+  `orchestration.h` (struct definitions only)
 
-D-full requires migrating all remaining bag users, then deleting
-`fss/bag.{h,c}`, `fss/cbor.h`, and the typed-accessor headers
-(`basics.h`, `discovery.h`, `orchestration.h`, `tlm-fields.h`).
-`fss/fast-path-tlm.{h,c}` already deleted (Phase D-partial).
+Deleted: `bag.{h,c}`, `cbor.{h,c}`, `basics.c`, `discovery.{h,c}`,
+`orchestration.c`, `tlm-fields.{h,c}`.
+
+Plugin ABI simplified: `fss_plugin_create(name)` — no bootstrap bag;
+`fss_plugin_manifest()` and `fss_plugin_handler()` removed;
+`fss_inproc_endpoint_t` carries only `carrier_handler`.
+
+All examples and benchmarks are carrier-only.  The `fss-gen-typed-c`
+generator test is disabled pending migration of the generator to emit
+carrier-based code instead of bag accessors.
 
 ### 12.2 Migration tasks (in dependency order)
 
