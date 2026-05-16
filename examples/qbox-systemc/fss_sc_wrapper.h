@@ -19,7 +19,10 @@
 #include "../in-proc-plugin/include/fss_plugin.h"
 #include <fss/bag.h>
 #include <fss/basics.h>
+#include <fss/carrier.h>
 #include <fss/fast-path-tlm.h>
+#include <fss/intern.h>
+#include <fss/layout.h>
 #include <fss/orchestration.h>
 #include <fss/tlm-fields.h>
 
@@ -45,8 +48,9 @@ public:
         target_socket.register_b_transport(this, &fss_sc_wrapper::b_transport);
         load_plugin(plugin_path);
         send_lifecycle("fss-community:lifecycle/initialise");
-        probe_fast_path();
-        prefill_bag();          /* build req_ once; hot path only updates bytes */
+        find_carrier_handler(); /* preferred path if peer supports it */
+        probe_fast_path();      /* legacy fallback */
+        prefill_bag();          /* legacy bag fallback */
         send_lifecycle("fss-community:lifecycle/start");
     }
 
@@ -57,22 +61,53 @@ public:
             send_lifecycle("fss-community:lifecycle/finalise");
             plugin_destroy_(plugin_node_);
         }
+        if (carrier_handler_) {
+            fss_carrier_free(&carrier_req_);
+            fss_carrier_free(&carrier_resp_);
+        }
         fss_bag_clear(&req_);
         fss_bag_clear(&resp_);
         if (dl_) dlclose(dl_);
     }
 
 private:
-    /* TLM-2.0 → FSS bag conversion.
+    /* TLM-2.0 → FSS conversion.
      *
-     * Fast path: one indirect call into the peer's flat-struct handler.
-     * Bag path: update only the two fields that change per call (address
-     * and payload) in the pre-filled req_ bag; everything else is stable. */
+     * Carrier path: fill bench_tlm_payload_t fields in the pre-allocated
+     * carrier and call the peer's carrier handler.  The peer dispatches
+     * on layout_id; if it matches the bench-tlm canonical layout it
+     * casts directly to bench_tlm_payload_t — full FSS, near-native cost.
+     *
+     * Fast-path / bag-path retained as legacy fallbacks. */
     void b_transport(tlm::tlm_generic_payload &gp, sc_core::sc_time &delay)
     {
         (void)delay;
 
-        /* ---- fast path ------------------------------------------------ */
+        /* ---- carrier path (preferred) -------------------------------- */
+        if (carrier_handler_) {
+            bench_tlm_payload_t *in  = (bench_tlm_payload_t *)carrier_req_.payload;
+            bench_tlm_payload_t *out = (bench_tlm_payload_t *)carrier_resp_.payload;
+
+            in->address   = (uint64_t)gp.get_address();
+            in->size      = (uint32_t)gp.get_data_length();
+            in->direction = gp.is_write() ? BENCH_TLM_DIR_WRITE
+                                          : BENCH_TLM_DIR_READ;
+            if (gp.is_write() && gp.get_data_length() <= sizeof(in->data)) {
+                std::memcpy(in->data, gp.get_data_ptr(), gp.get_data_length());
+            }
+            carrier_handler_(plugin_node_, "tlm-in",
+                             &carrier_req_, &carrier_resp_);
+            if (gp.is_read() && gp.get_data_length() <= sizeof(out->data)) {
+                std::memcpy(gp.get_data_ptr(), out->data, gp.get_data_length());
+            }
+            gp.set_response_status(
+                out->status == (uint32_t)FSS_BASICS_STATUS_OK
+                    ? tlm::TLM_OK_RESPONSE
+                    : tlm::TLM_GENERIC_ERROR_RESPONSE);
+            return;
+        }
+
+        /* ---- fast path (legacy) -------------------------------------- */
         if (fast_path_) {
             fss_fastpath_tlm_txn_t txn = {
                 .address   = (uint64_t)gp.get_address(),
@@ -113,6 +148,30 @@ private:
             st == FSS_BASICS_STATUS_OK
                 ? tlm::TLM_OK_RESPONSE
                 : tlm::TLM_GENERIC_ERROR_RESPONSE);
+    }
+
+    /* Discover the peer's carrier handler.  If found, allocate request
+     * and response carriers using the canonical bench-tlm layout.  After
+     * this, b_transport uses the carrier path. */
+    void find_carrier_handler()
+    {
+        if (std::getenv("FSS_DISABLE_CARRIER")) return;
+
+        auto get_handler =
+            (fss_plugin_carrier_handler_t (*)(fss_plugin_node_t *))
+            dlsym(dl_, "fss_plugin_carrier_handler");
+        if (!get_handler) return;
+
+        carrier_handler_ = get_handler(plugin_node_);
+        if (!carrier_handler_) return;
+
+        const fss_layout_t *layout = fss_plugin_bench_tlm_layout();
+        fss_carrier_alloc(&carrier_req_,  layout);
+        fss_carrier_alloc(&carrier_resp_, layout);
+        std::fprintf(stderr,
+            "[fss_sc_wrapper] carrier path enabled "
+            "(layout_id=0x%016llx)\n",
+            (unsigned long long)layout->id);
     }
 
     /* Build req_ once with all qname/version/encoding strings in the arena.
@@ -222,4 +281,10 @@ private:
      * supports it. */
     fss_fastpath_tlm_handler_t  fast_path_      = nullptr;
     void                       *fast_path_ctx_  = nullptr;
+
+    /* Carrier path — preferred when the peer exposes
+     * fss_plugin_carrier_handler. */
+    fss_plugin_carrier_handler_t carrier_handler_ = nullptr;
+    fss_carrier_t                carrier_req_     = {};
+    fss_carrier_t                carrier_resp_    = {};
 };
