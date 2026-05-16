@@ -15,12 +15,9 @@
 #include "../examples/in-proc-plugin/include/fss_plugin.h"
 
 #include <fmi3Functions.h>
-#include <fss/bag.h>
 #include <fss/basics.h>
 #include <fss/carrier.h>
-#include <fss/cbor.h>
 #include <fss/layout.h>
-#include <fss/tlm-fields.h>
 
 #include <dlfcn.h>
 #include <stdio.h>

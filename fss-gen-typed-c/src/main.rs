@@ -289,7 +289,6 @@ fn emit_header(out: &mut String, cddl: &CDDL, pkg: &str,
     writeln!(out)?;
     writeln!(out, "#ifndef {guard}")?;
     writeln!(out, "#define {guard}")?;
-    writeln!(out, "#include \"fss/bag.h\"")?;
     writeln!(out, "#include <stdbool.h>")?;
     writeln!(out, "#include <stddef.h>")?;
     writeln!(out, "#include <stdint.h>")?;

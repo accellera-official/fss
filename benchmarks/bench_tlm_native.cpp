@@ -7,25 +7,23 @@
  *   bench_init ───[SystemC tlm_initiator_socket]───> bench_target
  *
  * connected via direct TLM-2.0 socket binding.  FSS does the
- * orchestration (probes the target for its socket pointer via the
- * bag mechanism, then binds during elaboration).  After binding,
+ * orchestration (probes the target for its socket pointer via a
+ * carrier, then binds during elaboration).  After binding,
  * b_transport is native SystemC — the FSS layer is not in the
  * data path at all.
  *
  * Compares two configurations:
  *
  *   A) Native bind (no FSS) — pure SystemC speed-of-light
- *   B) FSS-orchestrated bind — FSS bags negotiate the connection,
+ *   B) FSS-orchestrated bind — FSS carrier negotiates the connection,
  *      result is the same direct binding
- *
- * If A and B perform identically, we've demonstrated that FSS
- * orchestration adds zero data-path overhead in the in-process
- * SystemC-to-SystemC case.
  */
 
 #include "bench_common.h"
 
-#include <fss/bag.h>
+#include <fss/carrier.h>
+#include <fss/intern.h>
+#include <fss/layout.h>
 
 #include <systemc>
 #include <tlm>
@@ -39,10 +37,20 @@
 #define MEM_BYTES 0x10000
 #define BENCH_N   200000
 
-#define FSS_FASTPATH_TLM_SOCKET_PROBE_QNAME  \
-    "fss-community:fast-path/probe-tlm-2.0-target-socket"
-#define FSS_FASTPATH_TLM_SOCKET_HANDLE_QNAME \
-    "fss-community:fast-path/tlm-2.0-target-socket-handle"
+/* Layout for the socket-probe carrier: one raw 8-byte field carrying
+ * the socket pointer.  The layout id IS the probe identity. */
+static const fss_layout_t *
+socket_probe_layout(void)
+{
+    static const fss_layout_t *cached = NULL;
+    if (cached) return cached;
+    fss_layout_builder_t *b = fss_layout_builder_create();
+    fss_layout_builder_add_mutable(b,
+        fss_intern("fss-community:fast-path/tlm-2.0-target-socket-handle"),
+        "0.1.0", "raw", sizeof(uintptr_t));
+    cached = fss_layout_builder_build(b);
+    return cached;
+}
 
 /* ---------------------------------------------------------------------- */
 
@@ -58,19 +66,14 @@ public:
         socket.register_b_transport(this, &bench_target::b_transport);
     }
 
-    /* FSS orchestration handler.  When asked for our TLM-2.0 target
-     * socket, return its address. */
-    int on_fss(const fss_bag_t *req, fss_bag_t *resp)
+    /* FSS orchestration handler: return our socket address in a carrier. */
+    int on_fss(const fss_carrier_t *req, fss_carrier_t *resp)
     {
-        if (fss_bag_lookup(req, FSS_FASTPATH_TLM_SOCKET_PROBE_QNAME)) {
-            uintptr_t addr = (uintptr_t)&socket;
-            fss_bag_add(resp,
-                FSS_FASTPATH_TLM_SOCKET_HANDLE_QNAME,
-                "0.1.0", "raw",
-                &addr, sizeof addr);
-            return 0;
-        }
-        return -1;
+        const fss_layout_t *layout = socket_probe_layout();
+        if (req->id != layout->id) return -1;
+        uintptr_t addr = (uintptr_t)&socket;
+        std::memcpy(resp->data_ptr, &addr, sizeof addr);
+        return 0;
     }
 
 private:
@@ -114,7 +117,6 @@ private:
         sc_core::sc_time delay = sc_core::SC_ZERO_TIME;
         uint8_t data = 0xa5;
 
-        /* Warm */
         for (uint64_t i = 0; i < 1000; i++) {
             tlm::tlm_generic_payload gp;
             gp.set_command(tlm::TLM_WRITE_COMMAND);
@@ -150,45 +152,33 @@ private:
 /*  FSS-orchestrated binding helper                                        */
 /* ---------------------------------------------------------------------- */
 
-/* Use FSS bags to ask the target for its TLM socket, then perform
- * the SystemC bind.  After this call, b_transport on the initiator's
- * socket flows natively into the target's socket — no FSS in the
- * data path. */
 static bool
 fss_orchestrate_bind(bench_init &init, bench_target &target)
 {
-    FSS_BAG_STACK_DEFINE(probe, 4, 64);
-    FSS_BAG_STACK_DEFINE(reply, 4, 64);
-    fss_bag_add(&probe,
-        FSS_FASTPATH_TLM_SOCKET_PROBE_QNAME,
-        "0.1.0", "raw", nullptr, 0);
+    const fss_layout_t *layout = socket_probe_layout();
+    fss_carrier_t req, resp;
+    fss_carrier_alloc(&req,  layout);
+    fss_carrier_alloc(&resp, layout);
 
-    if (target.on_fss(&probe, &reply) != 0) {
+    if (target.on_fss(&req, &resp) != 0) {
         std::fprintf(stderr, "[fss-orch] target rejected probe\n");
-        return false;
-    }
-
-    const fss_bag_field_t *f = fss_bag_lookup(&reply,
-        FSS_FASTPATH_TLM_SOCKET_HANDLE_QNAME);
-    if (!f || f->bytes_len != sizeof(uintptr_t)) {
-        std::fprintf(stderr, "[fss-orch] no socket-handle in reply\n");
+        fss_carrier_free(&req);
+        fss_carrier_free(&resp);
         return false;
     }
 
     uintptr_t addr;
-    std::memcpy(&addr, f->bytes, sizeof addr);
+    std::memcpy(&addr, resp.data_ptr, sizeof addr);
     auto *peer_socket =
         reinterpret_cast<tlm_utils::simple_target_socket<bench_target> *>(addr);
 
-    /* The bind itself is plain SystemC.  After this, FSS has done its
-     * job — the data path is native. */
     init.socket.bind(*peer_socket);
     std::fprintf(stderr,
         "[fss-orch] bound init.socket → target.socket "
         "(socket addr=%p)\n", (void *)addr);
 
-    fss_bag_clear(&probe);
-    fss_bag_clear(&reply);
+    fss_carrier_free(&req);
+    fss_carrier_free(&resp);
     return true;
 }
 
@@ -196,11 +186,6 @@ fss_orchestrate_bind(bench_init &init, bench_target &target)
 
 int sc_main(int argc, char *argv[])
 {
-    /* The mode is selected by argv[1]:
-     *
-     *   "native" — direct SystemC bind, no FSS at all
-     *   "fss"    — FSS bag-based probe orchestrates the same bind
-     */
     bool fss_mode = (argc > 1 && std::strcmp(argv[1], "fss") == 0);
 
     bench_target mem("mem");

@@ -102,7 +102,7 @@ private:
         if (!dl_) throw std::runtime_error(dlerror());
 
         auto create =
-            (fss_plugin_node_t *(*)(const char *, const fss_bag_t *))
+            (fss_plugin_node_t *(*)(const char *))
             dlsym(dl_, "fss_plugin_create");
         auto carrier_handler_fn =
             (fss_plugin_carrier_handler_t (*)(fss_plugin_node_t *))
@@ -114,10 +114,8 @@ private:
             throw std::runtime_error("plugin missing required entry points");
         }
 
-        fss_bag_t bootstrap {};
-        plugin_node_     = create("fss_sc_wrapped", &bootstrap);
+        plugin_node_     = create("fss_sc_wrapped");
         carrier_handler_ = carrier_handler_fn(plugin_node_);
-        fss_bag_clear(&bootstrap);
 
         const fss_layout_t *layout = fss_plugin_bench_tlm_layout();
         fss_carrier_alloc(&carrier_req_,  layout);

@@ -11,7 +11,9 @@
 
 #include "fss_sc_zenoh_wrapper.h"
 
-#include <fss/bag.h>
+#include <fss/carrier.h>
+#include <fss/layout.h>
+#include <fss/orch_layouts.h>
 
 #include <systemc>
 #include <tlm>
@@ -89,11 +91,13 @@ spawn_host(const char *host_bin, const char *fmu_path, const char *plugin_path)
 static void
 send_finalise(fss_pp_session_t *s, const std::string &control_key)
 {
-    fss_bag_t req {}, resp {};
-    fss_bag_add(&req, "fss-community:lifecycle/finalise",
-                "0.1.0", "raw", nullptr, 0);
-    fss_pp_query(s, control_key.c_str(), &req, &resp, 1000);
-    fss_bag_clear(&req); fss_bag_clear(&resp);
+    const fss_layout_t *layout = fss_orch_layout_finalise();
+    fss_carrier_t req, resp;
+    fss_carrier_alloc(&req,  layout);
+    fss_carrier_alloc(&resp, layout);
+    fss_pp_query_carrier(s, control_key.c_str(), &req, layout, &resp, 1000);
+    fss_carrier_free(&req);
+    fss_carrier_free(&resp);
 }
 
 int

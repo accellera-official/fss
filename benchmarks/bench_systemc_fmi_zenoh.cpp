@@ -12,7 +12,9 @@
 #include "bench_common.h"
 #include "../examples/systemc-fmi-zenoh/fss_sc_zenoh_wrapper.h"
 
-#include <fss/bag.h>
+#include <fss/carrier.h>
+#include <fss/layout.h>
+#include <fss/orch_layouts.h>
 
 #include <systemc>
 #include <tlm>
@@ -104,12 +106,14 @@ int sc_main(int argc, char *argv[])
     sc_core::sc_start();
 
     /* Tell host to exit cleanly. */
-    fss_bag_t fin{}, ack{};
-    fss_bag_add(&fin, "fss-community:lifecycle/finalise",
-                "0.1.0", "raw", nullptr, 0);
-    fss_pp_query(memory.session(), memory.control_key().c_str(),
-                 &fin, &ack, 1000);
-    fss_bag_clear(&fin); fss_bag_clear(&ack);
+    const fss_layout_t *fin_layout = fss_orch_layout_finalise();
+    fss_carrier_t fin_req, fin_resp;
+    fss_carrier_alloc(&fin_req,  fin_layout);
+    fss_carrier_alloc(&fin_resp, fin_layout);
+    fss_pp_query_carrier(memory.session(), memory.control_key().c_str(),
+                         &fin_req, fin_layout, &fin_resp, 1000);
+    fss_carrier_free(&fin_req);
+    fss_carrier_free(&fin_resp);
     waitpid(host_pid, nullptr, 0);
     return 0;
 }

@@ -96,7 +96,7 @@ fmi3InstantiateCoSimulation(fmi3String                   instanceName,
         return NULL;
     }
 
-    fss_plugin_node_t *(*create)(const char *, const fss_bag_t *) =
+    fss_plugin_node_t *(*create)(const char *) =
         dlsym(i->dl, "fss_plugin_create");
     fss_plugin_carrier_handler_t (*carrier_handler)(fss_plugin_node_t *) =
         dlsym(i->dl, "fss_plugin_carrier_handler");
@@ -109,10 +109,8 @@ fmi3InstantiateCoSimulation(fmi3String                   instanceName,
         return NULL;
     }
 
-    fss_bag_t bootstrap = {0};
-    i->plugin_node            = create(instanceName, &bootstrap);
+    i->plugin_node            = create(instanceName);
     i->plugin_carrier_handler = carrier_handler(i->plugin_node);
-    fss_bag_clear(&bootstrap);
 
     log_msg(i, fmi3OK, "logFmi3Call", "instantiated, plugin=%s", plugin_path);
     return i;

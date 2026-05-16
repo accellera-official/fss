@@ -1,16 +1,14 @@
 /*
  * mem_plugin.c — target plugin (runnable PoC).
+ *
+ * Carrier-only: control and TLM streams dispatch on layout id.
  */
 
 #include "include/fss_plugin.h"
-#include <fss/bag.h>
 #include <fss/basics.h>
 #include <fss/carrier.h>
-#include <fss/discovery.h>
 #include <fss/layout.h>
 #include <fss/orch_layouts.h>
-#include <fss/orchestration.h>
-#include <fss/tlm-fields.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,32 +18,9 @@
 #define MEM_BYTES 0x10000   /* 64 KiB */
 
 struct fss_plugin_node {
-    char       *name;
-    fss_bag_t   manifest;
-    uint8_t     bytes[MEM_BYTES];
+    char    *name;
+    uint8_t  bytes[MEM_BYTES];
 };
-
-/* ----------------------------------------------------------------------- */
-
-static void
-build_manifest(fss_plugin_node_t *n)
-{
-    fss_basics_identity_t id = { .name = n->name, .version = "0.1.0" };
-    fss_bag_set_basics_identity(&n->manifest, &id);
-
-    fss_disc_stream_t s_ctrl = {
-        .purpose        = "fss-community:orchestration/control",
-        .transport_name = "control",
-        .direction      = "in",
-    };
-    fss_disc_stream_t s_tlm = {
-        .purpose        = "fss-community:tlm-fields/bus",
-        .transport_name = "tlm-in",
-        .direction      = "in",
-    };
-    fss_bag_add_disc_stream(&n->manifest, &s_ctrl);
-    fss_bag_add_disc_stream(&n->manifest, &s_tlm);
-}
 
 /* ----------------------------------------------------------------------- */
 
@@ -113,21 +88,13 @@ plugin_carrier_handler(fss_plugin_node_t   *self,
 /* ----------------------------------------------------------------------- */
 
 fss_plugin_node_t *
-fss_plugin_create(const char *name, const fss_bag_t *bootstrap)
+fss_plugin_create(const char *name)
 {
-    (void)bootstrap;
     fss_plugin_node_t *n = calloc(1, sizeof *n);
     if (!n) return NULL;
     n->name = strdup(name);
-    build_manifest(n);
     return n;
 }
-
-const fss_bag_t *
-fss_plugin_manifest(fss_plugin_node_t *n) { return &n->manifest; }
-
-fss_plugin_stream_handler_t
-fss_plugin_handler(fss_plugin_node_t *n) { (void)n; return NULL; }
 
 fss_plugin_carrier_handler_t
 fss_plugin_carrier_handler(fss_plugin_node_t *n) { (void)n; return plugin_carrier_handler; }
@@ -135,8 +102,6 @@ fss_plugin_carrier_handler(fss_plugin_node_t *n) { (void)n; return plugin_carrie
 void
 fss_plugin_destroy(fss_plugin_node_t *n)
 {
-    fss_bag_clear(&n->manifest);
     free(n->name);
     free(n);
 }
-
