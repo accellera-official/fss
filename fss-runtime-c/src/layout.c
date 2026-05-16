@@ -87,6 +87,16 @@ fss_layout_builder_add_mutable(fss_layout_builder_t *b,
     return add_internal(b, qname, version, encoding, byte_size, true);
 }
 
+int
+fss_layout_builder_add_local_ptr(fss_layout_builder_t *b,
+                                 fss_qname_t qname, const char *version,
+                                 uint32_t length_at)
+{
+    int slot = add_internal(b, qname, version, FSS_ENC_LOCAL_PTR, 8, false);
+    if (slot >= 0) b->fields[slot].length_at = length_at;
+    return slot;
+}
+
 void
 fss_layout_builder_pad_to(fss_layout_builder_t *b, uint32_t align)
 {
@@ -124,10 +134,22 @@ encode_field(CborEncoder *out, const fss_layout_field_t *f)
 {
     CborEncoder m;
     CborError   err;
-    size_t      n_keys = f->mutable_ ? 6 : 5;
+    bool has_attrs = (strcmp(f->encoding, FSS_ENC_LOCAL_PTR) == 0);
+    size_t n_keys = 5 + (f->mutable_ ? 1 : 0) + (has_attrs ? 1 : 0);
 
     err = cbor_encoder_create_map(out, &m, n_keys);
     if (err) return err;
+
+    /* Keys in canonical (sorted bytewise) order:
+       attrs, byte-offset, byte-size, encoding, mutable, qname, version */
+    if (has_attrs) {
+        CborEncoder attrs;
+        err = cbor_encode_text_stringz(&m, "attrs");        if (err) return err;
+        err = cbor_encoder_create_map(&m, &attrs, 1);       if (err) return err;
+        err = cbor_encode_text_stringz(&attrs, "length_at"); if (err) return err;
+        err = cbor_encode_uint(&attrs, f->length_at);       if (err) return err;
+        err = cbor_encoder_close_container(&m, &attrs);     if (err) return err;
+    }
 
     err = cbor_encode_text_stringz(&m, "byte-offset");  if (err) return err;
     err = cbor_encode_uint(&m, f->byte_offset);          if (err) return err;
@@ -226,6 +248,21 @@ decode_field(CborValue *it, fss_layout_field_t *f)
             if (cbor_value_get_boolean(&m, &b) != CborNoError) { free(key); return -1; }
             f->mutable_ = b;
             cbor_value_advance(&m);
+        } else if (strcmp(key, "attrs") == 0) {
+            CborValue attrs;
+            if (cbor_value_enter_container(&m, &attrs) != CborNoError) { free(key); return -1; }
+            while (!cbor_value_at_end(&attrs)) {
+                char *k = NULL; size_t kl = 0;
+                if (cbor_value_dup_text_string(&attrs, &k, &kl, &attrs) != CborNoError) { free(key); return -1; }
+                if (strcmp(k, "length_at") == 0) {
+                    uint64_t u = 0;
+                    cbor_value_get_uint64(&attrs, &u);
+                    f->length_at = (uint32_t)u;
+                }
+                cbor_value_advance(&attrs);
+                free(k);
+            }
+            cbor_value_leave_container(&m, &attrs);
         } else {
             cbor_value_advance(&m);
         }

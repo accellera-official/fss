@@ -32,6 +32,24 @@
 extern "C" {
 #endif
 
+/* Standard encoding tag strings. */
+#define FSS_ENC_U8           "u8"
+#define FSS_ENC_U16          "u16"
+#define FSS_ENC_U32          "u32"
+#define FSS_ENC_U64          "u64"
+#define FSS_ENC_I8           "i8"
+#define FSS_ENC_I16          "i16"
+#define FSS_ENC_I32          "i32"
+#define FSS_ENC_I64          "i64"
+#define FSS_ENC_F32          "f32"
+#define FSS_ENC_F64          "f64"
+#define FSS_ENC_BOOL         "bool"
+#define FSS_ENC_RAW          "raw"
+#define FSS_ENC_UTF8         "utf8"
+#define FSS_ENC_SUBCARRIER   "sub-carrier"
+#define FSS_ENC_LOCAL_PTR    "fss:local-ptr"      /* attrs: length_at */
+#define FSS_ENC_LOCAL_PTRNUL "fss:local-ptr-nul"
+
 typedef struct fss_layout_field {
     fss_qname_t  qname;        /* interned pointer */
     const char  *version;      /* borrowed (string literal or static) */
@@ -39,8 +57,10 @@ typedef struct fss_layout_field {
     uint32_t     byte_offset;
     uint32_t     byte_size;
     bool         mutable_;     /* true => receiver may write this field */
-    /* attrs reserved for future encodings (fss:local-ptr length_at, etc).
-     * Stored separately in the layout's attrs storage; accessor TBD. */
+    /* For external-reference encodings (fss:local-ptr): byte_offset of
+     * the companion length field.  Zero (and not-fss:local-ptr) means
+     * no companion. */
+    uint32_t     length_at;
 } fss_layout_field_t;
 
 typedef struct fss_layout {
@@ -79,6 +99,14 @@ int fss_layout_builder_add_mutable(fss_layout_builder_t *b,
                                    const char *version,
                                    const char *encoding,
                                    uint32_t    byte_size);
+
+/* Append an fss:local-ptr field with a companion length field.
+ * `length_at` is the byte_offset of the length field (which must
+ * already exist in the builder).  Pointer field itself is 8 bytes. */
+int fss_layout_builder_add_local_ptr(fss_layout_builder_t *b,
+                                     fss_qname_t qname,
+                                     const char *version,
+                                     uint32_t    length_at);
 
 /* Pad the cursor to the next multiple of 'align' (power of 2). */
 void fss_layout_builder_pad_to(fss_layout_builder_t *b, uint32_t align);

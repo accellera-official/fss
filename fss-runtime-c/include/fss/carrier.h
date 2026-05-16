@@ -63,6 +63,54 @@ int  fss_carrier_alloc(fss_carrier_t *c, const fss_layout_t *layout);
  * The meta is owned by the layout and is never freed by the carrier. */
 void fss_carrier_free (fss_carrier_t *c);
 
+/* ---- Bridge translation (in-proc ↔ wire) ----------------------------
+ *
+ * A bridge serialises an in-proc carrier (which may contain
+ * fss:local-ptr fields referring to memory outside the data region)
+ * into a flat wire form suitable for transmission, and reverses
+ * this on receive.
+ *
+ * Wire form: 40-byte header, then meta bytes, then data bytes,
+ * concatenated.  Pointer fields in the carrier header become offsets
+ * from the start of the wire blob.  fss:local-ptr fields in the
+ * data region are expanded inline (the pointed-to bytes are
+ * appended after the original data, and a derived layout records
+ * their new positions).
+ *
+ * For v0.1 we use the simplest scheme: the wire layout is literally
+ * the same layout, fss:local-ptr fields are NOT expanded, and the
+ * pointer fields contain garbage on the wire (the receiver's bridge
+ * MUST reconstruct them from inlined regions appended after the
+ * data).  Future: derived wire layouts that re-encode fss:local-ptr
+ * fields as raw inline.
+ *
+ * The bridge translator API is in the runtime; transport bindings
+ * (Zenoh, FMI) call it. */
+
+/* Compute the wire size of a carrier (40 + meta_size + data_size +
+ * sum of all fss:local-ptr regions' lengths). */
+uint64_t fss_carrier_wire_size(const fss_carrier_t *c,
+                               const fss_layout_t  *layout);
+
+/* Serialise an in-proc carrier into a flat wire buffer.  Caller
+ * provides `out` of at least fss_carrier_wire_size(c, layout) bytes.
+ * Returns 0 on success. */
+int fss_carrier_to_wire(const fss_carrier_t *c,
+                        const fss_layout_t  *layout,
+                        uint8_t             *out,
+                        uint64_t             out_cap,
+                        uint64_t            *out_len);
+
+/* Deserialise a wire blob into an in-proc carrier.  The data buffer
+ * is heap-allocated by this function (so call fss_carrier_free).
+ * The layout is provided by the caller (it must match the carrier's
+ * id) — typically the receiver looks up its cached layout by id.
+ * Returns 0 on success. */
+int fss_carrier_from_wire(const uint8_t       *wire,
+                          uint64_t             wire_len,
+                          const fss_layout_t  *layout,
+                          fss_carrier_t       *out);
+
 #ifdef __cplusplus
 }
 #endif
