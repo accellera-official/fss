@@ -5,17 +5,34 @@ inter-simulator communication.
 
 ## The model in one paragraph
 
-Every FSS interaction is the exchange of a **bag** — an ordered list
-of self-describing fields, each tagged with a **qname** identifying
-its descriptor, a **version**, an **encoding**, and the bytes.
-Descriptors live in versioned packages, written in **CDDL**, encoded
-in **CBOR**.  The standard provides only the bag mechanism plus a
-tiny set of universally-useful descriptors (identity, time, status).
-Everything else — TLM bus, lifecycle, discovery, configuration,
-control, vendor extensions — is community-published descriptor
-packages built on top.  Transports (Zenoh, FMI 3.0, in-process
-plugin, shared memory, …) are peer-equal bindings outside the
-standard.
+Every FSS interaction is the exchange of a **carrier** — a 40-byte
+header (`id`, `data_ptr`, `data_size`, `meta_ptr`, `meta_size`)
+pointing at two byte regions: the **data** (the transmitted content)
+and the **meta** (a CBOR-encoded layout descriptor).  The `id` is a
+content hash of the canonical CBOR meta, so two endpoints that build
+the same layout produce the same id without coordination.  Receivers
+dispatch on `id` with one load instruction.  The data region is raw
+bytes; the meta tells anyone who needs to know which fields live at
+which offsets.  Carriers are mutable (receivers may write into the
+data region; bridges round-trip mutations across processes), and
+connections are bidirectional.  This one mechanism handles everything:
+bus traffic, configuration, lifecycle, signalling, discovery.
+
+Layouts and descriptors are written in **CDDL**, encoded in **CBOR**.
+The standard provides only the carrier mechanism plus a tiny closed
+set of standard encodings (`u8..u64`, `i8..i64`, `f32`, `f64`, `bool`,
+`raw`, `utf8`, `sub-carrier`, `fss:local-ptr`).  Everything else —
+TLM bus, lifecycle, discovery, configuration, control, vendor
+extensions — is community-published layouts built on top.  Transports
+(Zenoh, FMI 3.0, in-process plugin, shared memory, …) are peer-equal
+bindings outside the standard.
+
+> **Note**: this README reflects the v0.2 carrier-based model
+> documented in `design/10-carrier-redesign.md`.  The earlier "bag"
+> mechanism (`spec/02-bag-mechanism.md`, `cddl/fss-bag.cddl`) is the
+> v0.1 design; some examples and benchmarks still use it pending
+> migration.  See `design/10-carrier-redesign.md` §12 for the
+> migration plan.
 
 ## Layout
 
