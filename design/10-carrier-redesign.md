@@ -835,43 +835,46 @@ behaviour.  No domain knowledge required.
   topology slide, new mutation/bidirectionality slide, perf table
   simplified to show the 5.6 ns carrier number.
 
-**Phases B.3, C, D-full — DEFERRED.**
+**Phases B.3, C complete** (`9df22e1`):
 
-These phases are mechanical migration of existing code:
+- **B.3** — Zenoh peer migration complete.
+  - `zenoh_helpers.h/c`: added `fss_pp_serve_carrier` and
+    `fss_pp_query_carrier`.  The carrier handler receives/returns raw
+    wire bytes; no bag/CBOR on the hot path.  `on_query` dispatches to
+    the carrier path when `carrier_handler != NULL`.
+  - `bench_zenoh.c`: Variant B uses carrier wire form alongside the
+    existing bag variant (Variant A retained for comparison).
+  - Cross-process Zenoh RTT is dominated by network latency (~100 µs);
+    the bag-vs-carrier difference is invisible there, but the migration
+    is complete and the path is clean.
 
-- **B.3** — Zenoh peer migration.  `examples/tlm-pingpong/zenoh_helpers.{h,c}`
-  exposes a bag-based `fss_pp_query` / `fss_pp_serve` API.  Migrating
-  means either changing this API to take wire bytes (and
-  callers serialise via `fss_carrier_to_wire`), or adding a parallel
-  `fss_pp_query_bytes` / `fss_pp_serve_bytes` API.  Bench
-  measurements for cross-process Zenoh are dominated by network
-  RTT (~100 µs); the bag-vs-carrier difference would be invisible
-  there but the migration is needed for clean Phase D-full cleanup.
-- **C** — Orchestration migration: lifecycle, connect-port, peer-ref
-  become carriers.  The canonical layouts are now defined in
-  `fss/orch_layouts.h` (built in Phase B.2 work).  What remains:
-    - Add carrier-based control dispatch to `cpu_plugin.c` and
-      `mem_plugin.c` (alongside the existing bag-based one)
-    - Migrate `orchestrator.c` to send carriers for lifecycle and
-      connect-port via the plugin's `carrier_handler`
-    - Update `fss_plugin.h` to optionally take a bootstrap carrier
-- **D-full** — Cleanup: delete `fss/bag.{h,c}`, `fss/cbor.h`, and
-  the typed-accessor headers (`basics.h`, `discovery.h`,
-  `orchestration.h`, `tlm-fields.h` — these all sit on bags).  This
-  is blocked on B.3 and C: every place that uses bags must migrate
-  first.  `fss/fast-path-tlm.{h,c}` already deleted (Phase D-partial).
+- **C** — Orchestration migration complete.
+  - `root.c`: `send_lifecycle` and `send_connect_port` now use
+    `fss_pp_query_carrier` with canonical layouts from `orch_layouts.h`.
+    The bag-based bootstrap/manifest path is retained (discovery, not
+    orchestration).
+  - `cpu0_main.c`: `on_control_carrier_wire` dispatches on layout id
+    for connect-port, start, and finalise.  Registered via
+    `fss_pp_serve_carrier`.
+  - `mem0_main.c`: `on_control_carrier_wire` handles lifecycle by id.
+    Bag TLM handler retained (TLM data path not yet migrated in the
+    pingpong example).
 
-The existing examples and benchmarks (including
-`examples/in-proc-plugin/orchestrator.c`, the FMI shell, the Zenoh
-peer, the SystemC wrappers) continue to use the legacy bag and
-fast-path machinery.  This is technical debt that doesn't block the
-spec — the standard now describes carriers as canonical, and the
-runtime supports them — but it does mean the examples will need
-updating when someone picks this work up.
+**Phase D-full — remaining work.**
 
-A reasonable next session would tackle Phase B.2 first (FMI is
-architecturally clearest), then B.3 (Zenoh), then C (orchestration),
-then D (deletion of the legacy code paths).
+The bag mechanism is still used in:
+- Bootstrap/manifest distribution (`root.c`, `cpu0_main.c`, `mem0_main.c`,
+  `orchestrator.c`) — these use bags for discovery, which is a separate
+  concern from TLM/orchestration.
+- TLM data path in `cpu0_main.c`, `mem0_main.c`, `cpu_plugin.c` — the
+  pingpong example still sends TLM as bags over Zenoh.
+- Benchmarks — bag variants retained intentionally for comparison.
+- SystemC/FMI wrappers — bag fallback paths.
+
+D-full requires migrating all remaining bag users, then deleting
+`fss/bag.{h,c}`, `fss/cbor.h`, and the typed-accessor headers
+(`basics.h`, `discovery.h`, `orchestration.h`, `tlm-fields.h`).
+`fss/fast-path-tlm.{h,c}` already deleted (Phase D-partial).
 
 ### 12.2 Migration tasks (in dependency order)
 
