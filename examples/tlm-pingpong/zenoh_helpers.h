@@ -8,12 +8,17 @@
  *      (used for manifest and bootstrap distribution)
  *   3. register a "handler" queryable + issue a synchronous query
  *      (used for control / lifecycle / TLM RPC)
+ *
+ * Carrier variants (fss_pp_serve_carrier / fss_pp_query_carrier) work
+ * with raw wire bytes and bypass bag/CBOR entirely on the hot path.
  */
 
 #ifndef FSS_PP_ZENOH_HELPERS_H
 #define FSS_PP_ZENOH_HELPERS_H
 
 #include <fss/bag.h>
+#include <fss/carrier.h>
+#include <fss/layout.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -68,6 +73,40 @@ int fss_pp_query(fss_pp_session_t *s,
                  const fss_bag_t  *request,
                  fss_bag_t        *response,
                  uint32_t          timeout_ms);
+
+/* ---- carrier variants -------------------------------------------------- */
+
+/* Carrier handler: receives wire bytes, writes response wire bytes.
+ * `req_wire`/`req_len` are the incoming carrier bytes.
+ * The handler must write the response into `resp_wire` (capacity
+ * `resp_cap`) and set `*resp_len`.  Returns 0 on success, -1 on error. */
+typedef int (*fss_pp_carrier_handler_t)(void          *ctx,
+                                        const uint8_t *req_wire,
+                                        size_t         req_len,
+                                        uint8_t       *resp_wire,
+                                        size_t         resp_cap,
+                                        size_t        *resp_len);
+
+/* Register a queryable at `keyexpr` driven by a carrier handler.
+ * `resp_cap` is the maximum response wire size the handler will produce;
+ * the helper pre-allocates a buffer of that size per query. */
+int fss_pp_serve_carrier(fss_pp_session_t         *s,
+                         const char               *keyexpr,
+                         fss_pp_carrier_handler_t  handler,
+                         void                     *ctx,
+                         size_t                    resp_cap);
+
+/* Issue a synchronous carrier query.
+ * Serialises `request` to wire form, sends it, deserialises the response
+ * into `response` (which must already be allocated via fss_carrier_alloc).
+ * `layout` is the shared layout known to both sides.
+ * Returns 0 on success, -1 transport error, -2 timeout, -3 decode error. */
+int fss_pp_query_carrier(fss_pp_session_t    *s,
+                         const char          *keyexpr,
+                         const fss_carrier_t *request,
+                         const fss_layout_t  *layout,
+                         fss_carrier_t       *response,
+                         uint32_t             timeout_ms);
 
 #ifdef __cplusplus
 }

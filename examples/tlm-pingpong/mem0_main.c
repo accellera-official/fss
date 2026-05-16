@@ -1,11 +1,16 @@
 /*
  * mem0_main.c — target (a tiny memory) over Zenoh.
+ *
+ * Control stream now accepts carrier wire form (Phase C).
  */
 
 #include "zenoh_helpers.h"
 #include <fss/bag.h>
 #include <fss/basics.h>
+#include <fss/carrier.h>
 #include <fss/discovery.h>
+#include <fss/layout.h>
+#include <fss/orch_layouts.h>
 #include <fss/tlm-fields.h>
 
 #include <pthread.h>
@@ -56,26 +61,56 @@ on_tlm(void *ctx, const fss_bag_t *req, fss_bag_t *resp)
     return 0;
 }
 
+/* Carrier control handler — dispatches on layout id. */
 static int
-on_control(void *ctx, const fss_bag_t *req, fss_bag_t *resp)
+on_control_carrier_wire(void          *ctx,
+                        const uint8_t *req_wire,
+                        size_t         req_len,
+                        uint8_t       *resp_wire,
+                        size_t         resp_cap,
+                        size_t        *resp_len)
 {
     (void)ctx;
-    if (fss_bag_lookup(req, "fss-community:lifecycle/finalise")) {
+    if (req_len < 40) return -1;
+
+    uint64_t meta_off, meta_size;
+    memcpy(&meta_off,  req_wire + 24, 8);
+    memcpy(&meta_size, req_wire + 32, 8);
+    if (meta_off + meta_size > req_len) return -1;
+
+    fss_layout_t *layout = fss_layout_decode_cbor(
+        req_wire + meta_off, meta_size);
+    if (!layout) return -1;
+
+    fss_carrier_t req;
+    if (fss_carrier_from_wire(req_wire, req_len, layout, &req) != 0) {
+        fss_layout_destroy(layout);
+        return -1;
+    }
+
+    const fss_layout_t *status_layout = fss_orch_layout_status();
+    fss_carrier_t resp;
+    fss_carrier_alloc(&resp, status_layout);
+    fss_orch_status_payload_t *out = (fss_orch_status_payload_t *)resp.data_ptr;
+    out->status = (uint32_t)FSS_BASICS_STATUS_OK;
+
+    if (req.id == fss_orch_layout_finalise()->id) {
         pthread_mutex_lock(&state.mu);
         state.finalising = 1;
         pthread_cond_signal(&state.cv);
         pthread_mutex_unlock(&state.mu);
-        fss_bag_set_basics_status(resp, FSS_BASICS_STATUS_OK);
-        return 0;
     }
-    if (fss_bag_lookup(req, "fss-community:lifecycle/initialise") ||
-        fss_bag_lookup(req, "fss-community:lifecycle/start")      ||
-        fss_bag_lookup(req, "fss-community:lifecycle/stop")) {
-        fss_bag_set_basics_status(resp, FSS_BASICS_STATUS_OK);
-        return 0;
-    }
-    fss_bag_set_basics_status(resp, FSS_BASICS_STATUS_UNSUPPORTED);
-    return 0;
+    /* initialise / start / stop / connect-port: ack OK */
+
+    uint64_t out_len64 = 0;
+    int rc = fss_carrier_to_wire(&resp, status_layout,
+                                 resp_wire, resp_cap, &out_len64);
+    *resp_len = (size_t)out_len64;
+
+    fss_carrier_free(&req);
+    fss_carrier_free(&resp);
+    fss_layout_destroy(layout);
+    return rc;
 }
 
 int
@@ -107,9 +142,12 @@ main(int argc, char **argv)
     char k_man[128]; snprintf(k_man, sizeof k_man, "fss/%s/manifest", node_name);
     fss_pp_serve_static(s, k_man, &manifest);
 
-    /* Handlers */
+    /* Carrier control handler */
     char k_ctrl[128]; snprintf(k_ctrl, sizeof k_ctrl, "fss/%s/control", node_name);
-    fss_pp_serve(s, k_ctrl, on_control, NULL);
+    size_t resp_cap = 256;
+    fss_pp_serve_carrier(s, k_ctrl, on_control_carrier_wire, NULL, resp_cap);
+
+    /* Bag TLM handler */
     char k_tlm[128];  snprintf(k_tlm,  sizeof k_tlm,  "fss/%s/tlm-in", node_name);
     fss_pp_serve(s, k_tlm, on_tlm, NULL);
 

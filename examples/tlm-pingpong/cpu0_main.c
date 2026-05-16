@@ -1,11 +1,17 @@
 /*
  * cpu0_main.c — initiator over Zenoh.
+ *
+ * Control stream now accepts carrier wire form (Phase C).
+ * TLM stream remains bag-based (migrated in Phase B.3 bench only).
  */
 
 #include "zenoh_helpers.h"
 #include <fss/bag.h>
 #include <fss/basics.h>
+#include <fss/carrier.h>
 #include <fss/discovery.h>
+#include <fss/layout.h>
+#include <fss/orch_layouts.h>
 #include <fss/orchestration.h>
 #include <fss/tlm-fields.h>
 
@@ -20,9 +26,9 @@
 
 static struct {
     fss_pp_session_t *session;
-    char              peer_name[64];      /* set by connect-port */
+    char              peer_name[64];
     char              peer_port[64];
-    int               run_tlm;            /* signaled by start handler */
+    int               run_tlm;
     int               finalising;
     pthread_mutex_t   mu;
     pthread_cond_t    cv;
@@ -83,53 +89,73 @@ do_one_read(uint64_t addr)
     fss_bag_clear(&req); fss_bag_clear(&resp);
 }
 
-/* ---- control handler --------------------------------------------------- */
+/* ---- carrier control handler ------------------------------------------- */
 
 static int
-on_control(void *ctx, const fss_bag_t *req, fss_bag_t *resp)
+on_control_carrier_wire(void          *ctx,
+                        const uint8_t *req_wire,
+                        size_t         req_len,
+                        uint8_t       *resp_wire,
+                        size_t         resp_cap,
+                        size_t        *resp_len)
 {
     (void)ctx;
+    if (req_len < 40) return -1;
 
-    fss_orch_connect_port_t cp;
-    if (fss_bag_get_orch_connect_port(req, &cp)) {
-        pthread_mutex_lock(&state.mu);
-        snprintf(state.peer_name, sizeof state.peer_name, "%s", cp.peer.name);
-        snprintf(state.peer_port, sizeof state.peer_port, "%s", cp.peer_port);
-        pthread_mutex_unlock(&state.mu);
-        printf("[cpu0] connect-port: tlm-out → %s.%s\n",
-               cp.peer.name, cp.peer_port);
-        fss_bag_set_basics_status(resp, FSS_BASICS_STATUS_OK);
-        return 0;
+    uint64_t meta_off, meta_size;
+    memcpy(&meta_off,  req_wire + 24, 8);
+    memcpy(&meta_size, req_wire + 32, 8);
+    if (meta_off + meta_size > req_len) return -1;
+
+    fss_layout_t *layout = fss_layout_decode_cbor(
+        req_wire + meta_off, meta_size);
+    if (!layout) return -1;
+
+    fss_carrier_t req, resp;
+    if (fss_carrier_from_wire(req_wire, req_len, layout, &req) != 0) {
+        fss_layout_destroy(layout);
+        return -1;
     }
 
-    if (fss_bag_lookup(req, "fss-community:lifecycle/start")) {
-        /* TLM work runs on a worker thread — issuing queries from a
-         * Zenoh callback thread would deadlock on the reply. */
+    /* Allocate response using the status layout. */
+    const fss_layout_t *status_layout = fss_orch_layout_status();
+    fss_carrier_alloc(&resp, status_layout);
+    fss_orch_status_payload_t *out = (fss_orch_status_payload_t *)resp.data_ptr;
+    out->status = (uint32_t)FSS_BASICS_STATUS_OK;
+
+    /* Dispatch on layout id. */
+    if (req.id == fss_orch_layout_connect_port()->id) {
+        const fss_orch_connect_port_t *cp =
+            (const fss_orch_connect_port_t *)req.data_ptr;
+        pthread_mutex_lock(&state.mu);
+        snprintf(state.peer_name, sizeof state.peer_name, "%s", cp->peer.name);
+        snprintf(state.peer_port, sizeof state.peer_port, "%s", cp->peer_port);
+        pthread_mutex_unlock(&state.mu);
+        printf("[cpu0] connect-port: tlm-out → %s.%s\n",
+               cp->peer.name, cp->peer_port);
+    } else if (req.id == fss_orch_layout_start()->id) {
         pthread_mutex_lock(&state.mu);
         state.run_tlm = 1;
         pthread_cond_signal(&state.cv);
         pthread_mutex_unlock(&state.mu);
-        fss_bag_set_basics_status(resp, FSS_BASICS_STATUS_OK);
-        return 0;
-    }
-
-    if (fss_bag_lookup(req, "fss-community:lifecycle/finalise")) {
+    } else if (req.id == fss_orch_layout_finalise()->id) {
         pthread_mutex_lock(&state.mu);
         state.finalising = 1;
         pthread_cond_signal(&state.cv);
         pthread_mutex_unlock(&state.mu);
-        fss_bag_set_basics_status(resp, FSS_BASICS_STATUS_OK);
-        return 0;
     }
+    /* initialise / stop: ack OK, no action needed */
 
-    if (fss_bag_lookup(req, "fss-community:lifecycle/initialise") ||
-        fss_bag_lookup(req, "fss-community:lifecycle/stop")) {
-        fss_bag_set_basics_status(resp, FSS_BASICS_STATUS_OK);
-        return 0;
-    }
+    /* Serialise status response. */
+    uint64_t out_len64 = 0;
+    int rc = fss_carrier_to_wire(&resp, status_layout,
+                                 resp_wire, resp_cap, &out_len64);
+    *resp_len = (size_t)out_len64;
 
-    fss_bag_set_basics_status(resp, FSS_BASICS_STATUS_UNSUPPORTED);
-    return 0;
+    fss_carrier_free(&req);
+    fss_carrier_free(&resp);
+    fss_layout_destroy(layout);
+    return rc;
 }
 
 /* ---- worker thread: does TLM transactions when signalled --------------- */
@@ -166,8 +192,7 @@ main(int argc, char **argv)
     pthread_t worker;
     pthread_create(&worker, NULL, tlm_worker, NULL);
 
-    /* Pull bootstrap (just to demonstrate; we don't strictly need it
-     * for this minimal demo). */
+    /* Pull bootstrap. */
     fss_bag_t boot = {0};
     char k_boot[128]; snprintf(k_boot, sizeof k_boot, "fss/%s/bootstrap", node_name);
     if (fss_pp_query(state.session, k_boot, &(fss_bag_t){0}, &boot, 2000) == 0) {
@@ -192,14 +217,14 @@ main(int argc, char **argv)
     char k_man[128]; snprintf(k_man, sizeof k_man, "fss/%s/manifest", node_name);
     fss_pp_serve_static(state.session, k_man, &manifest);
 
-    /* Control handler */
+    /* Carrier control handler — pre-allocate a generous response cap. */
     char k_ctrl[128]; snprintf(k_ctrl, sizeof k_ctrl, "fss/%s/control", node_name);
-    fss_pp_serve(state.session, k_ctrl, on_control, NULL);
+    size_t resp_cap = 256 + sizeof(fss_orch_connect_port_t);
+    fss_pp_serve_carrier(state.session, k_ctrl,
+                         on_control_carrier_wire, NULL, resp_cap);
 
     printf("[cpu0] ready, waiting for orchestrator\n");
 
-    /* Wait until the start handler has done its work and finalise has
-     * been received. */
     pthread_mutex_lock(&state.mu);
     while (!state.finalising) {
         pthread_cond_wait(&state.cv, &state.mu);

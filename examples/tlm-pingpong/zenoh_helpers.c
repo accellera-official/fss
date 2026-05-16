@@ -8,7 +8,9 @@
 
 #include "zenoh_helpers.h"
 #include <fss/bag.h>
+#include <fss/carrier.h>
 #include <fss/cbor.h>
+#include <fss/layout.h>
 
 #include <zenoh.h>
 
@@ -52,6 +54,12 @@ struct queryable_entry {
 
     fss_pp_handler_t         handler;
     void                    *handler_ctx;
+
+    /* Carrier handler variant — set when handler == NULL and
+     * carrier_handler != NULL. */
+    fss_pp_carrier_handler_t carrier_handler;
+    size_t                   carrier_resp_cap;
+
     char                    *keyexpr_owned;
 
     struct queryable_entry  *next;
@@ -144,7 +152,7 @@ on_query(z_loaned_query_t *q, void *ctx)
     z_view_keyexpr_t reply_keyexpr;
     z_view_keyexpr_from_str(&reply_keyexpr, e->keyexpr_owned);
 
-    if (e->handler == NULL) {
+    if (e->handler == NULL && e->carrier_handler == NULL) {
         /* static payload */
         z_owned_bytes_t payload;
         z_bytes_copy_from_buf(&payload,
@@ -153,16 +161,37 @@ on_query(z_loaned_query_t *q, void *ctx)
         return;
     }
 
-    /* Decode the query payload as a request bag */
-    fss_bag_t req = {0};
+    /* Extract raw query payload bytes. */
     const z_loaned_bytes_t *qp = z_query_payload(q);
-    if (qp) {
-        size_t qp_len;
-        uint8_t *qp_buf = loaned_bytes_dup(qp, &qp_len);
-        if (qp_buf) {
-            fss_bag_decode_cbor(qp_buf, qp_len, &req);
-            free(qp_buf);
+    size_t   qp_len = 0;
+    uint8_t *qp_buf = qp ? loaned_bytes_dup(qp, &qp_len) : NULL;
+
+    if (e->carrier_handler) {
+        /* Carrier path: pass wire bytes directly to handler. */
+        uint8_t *resp_buf = malloc(e->carrier_resp_cap);
+        size_t   resp_len = 0;
+        int rc = -1;
+        if (resp_buf && qp_buf) {
+            rc = e->carrier_handler(e->handler_ctx,
+                                    qp_buf, qp_len,
+                                    resp_buf, e->carrier_resp_cap,
+                                    &resp_len);
         }
+        if (rc == 0 && resp_len > 0) {
+            z_owned_bytes_t payload;
+            z_bytes_copy_from_buf(&payload, resp_buf, resp_len);
+            z_query_reply(q, z_loan(reply_keyexpr), z_move(payload), NULL);
+        }
+        free(resp_buf);
+        free(qp_buf);
+        return;
+    }
+
+    /* Bag handler path. */
+    fss_bag_t req = {0};
+    if (qp_buf) {
+        fss_bag_decode_cbor(qp_buf, qp_len, &req);
+        free(qp_buf);
     }
 
     fss_bag_t resp = {0};
@@ -234,6 +263,26 @@ fss_pp_serve(fss_pp_session_t *s,
     e->keyexpr_owned = strdup(keyexpr);
     e->handler       = handler;
     e->handler_ctx   = ctx;
+    if (declare_common(s, keyexpr, e) != 0) {
+        free(e->keyexpr_owned); free(e);
+        return -1;
+    }
+    return 0;
+}
+
+int
+fss_pp_serve_carrier(fss_pp_session_t         *s,
+                     const char               *keyexpr,
+                     fss_pp_carrier_handler_t  handler,
+                     void                     *ctx,
+                     size_t                    resp_cap)
+{
+    struct queryable_entry *e = calloc(1, sizeof *e);
+    if (!e) return -1;
+    e->keyexpr_owned    = strdup(keyexpr);
+    e->carrier_handler  = handler;
+    e->handler_ctx      = ctx;
+    e->carrier_resp_cap = resp_cap;
     if (declare_common(s, keyexpr, e) != 0) {
         free(e->keyexpr_owned); free(e);
         return -1;
@@ -351,6 +400,105 @@ fss_pp_query(fss_pp_session_t *s,
     int rc = st.err;
     if (rc == 0 && st.bytes) {
         if (fss_bag_decode_cbor(st.bytes, st.len, response) != 0) rc = -3;
+    }
+    free(st.bytes);
+    pthread_mutex_destroy(&st.m);
+    pthread_cond_destroy(&st.c);
+    return rc;
+}
+
+int
+fss_pp_query_carrier(fss_pp_session_t    *s,
+                     const char          *keyexpr,
+                     const fss_carrier_t *request,
+                     const fss_layout_t  *layout,
+                     fss_carrier_t       *response,
+                     uint32_t             timeout_ms)
+{
+    /* Serialise request carrier to wire form. */
+    uint64_t wire_cap = fss_carrier_wire_size(request, layout);
+    uint8_t *wire     = malloc(wire_cap);
+    if (!wire) return -1;
+
+    uint64_t wire_len = 0;
+    if (fss_carrier_to_wire(request, layout, wire, wire_cap, &wire_len) != 0) {
+        free(wire);
+        return -3;
+    }
+
+    struct reply_state st = {0};
+    pthread_mutex_init(&st.m, NULL);
+    pthread_cond_init(&st.c, NULL);
+
+    z_view_keyexpr_t k;
+    if (z_view_keyexpr_from_str(&k, keyexpr) != Z_OK) {
+        free(wire);
+        pthread_mutex_destroy(&st.m);
+        pthread_cond_destroy(&st.c);
+        return -1;
+    }
+
+    z_owned_closure_reply_t cb;
+    z_closure(&cb, on_reply, on_reply_drop, &st);
+
+    z_get_options_t opts;
+    z_get_options_default(&opts);
+    z_owned_bytes_t payload;
+    z_bytes_copy_from_buf(&payload, wire, (size_t)wire_len);
+    opts.payload    = z_move(payload);
+    opts.timeout_ms = timeout_ms;
+    free(wire);
+
+    if (z_get(z_loan(s->z), z_loan(k), "", z_move(cb), &opts) != Z_OK) {
+        pthread_mutex_destroy(&st.m);
+        pthread_cond_destroy(&st.c);
+        return -1;
+    }
+
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec  += timeout_ms / 1000;
+    ts.tv_nsec += (timeout_ms % 1000) * 1000000;
+    if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+
+    pthread_mutex_lock(&st.m);
+    while (!st.done) {
+        if (pthread_cond_timedwait(&st.c, &st.m, &ts) != 0) {
+            st.err = -2;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&st.m);
+
+    int rc = st.err;
+    if (rc == 0 && st.bytes) {
+        /* Deserialise response wire bytes back into the carrier. */
+        fss_layout_t *resp_layout = fss_layout_decode_cbor(
+            st.bytes + 24,   /* meta_offset from wire header */
+            0);              /* will be read from header */
+
+        /* The wire header at bytes[24..31] is meta_offset, [32..39] meta_size. */
+        uint64_t meta_off, meta_size;
+        if (st.len >= 40) {
+            memcpy(&meta_off,  st.bytes + 24, 8);
+            memcpy(&meta_size, st.bytes + 32, 8);
+            if (meta_off + meta_size <= st.len) {
+                resp_layout = fss_layout_decode_cbor(
+                    st.bytes + meta_off, meta_size);
+            } else {
+                resp_layout = NULL;
+            }
+        } else {
+            resp_layout = NULL;
+        }
+
+        if (!resp_layout) {
+            rc = -3;
+        } else {
+            if (fss_carrier_from_wire(st.bytes, st.len, resp_layout, response) != 0)
+                rc = -3;
+            fss_layout_destroy(resp_layout);
+        }
     }
     free(st.bytes);
     pthread_mutex_destroy(&st.m);

@@ -103,7 +103,9 @@ endif()
 # Zenoh bench
 if(TARGET fss_pp_zenoh)
     add_executable(fss_bench_zenoh bench_zenoh.c)
-    target_link_libraries(fss_bench_zenoh PRIVATE fss_pp_zenoh)
+    target_link_libraries(fss_bench_zenoh PRIVATE fss_pp_zenoh ${CMAKE_DL_LIBS})
+    target_include_directories(fss_bench_zenoh PRIVATE
+        ${CMAKE_SOURCE_DIR}/examples/in-proc-plugin)
 
     add_custom_target(bench-zenoh
         COMMAND $<TARGET_FILE:fss_bench_zenoh>
