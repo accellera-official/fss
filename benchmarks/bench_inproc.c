@@ -21,7 +21,10 @@
 
 #include <fss/bag.h>
 #include <fss/basics.h>
+#include <fss/carrier.h>
 #include <fss/fast-path-tlm.h>
+#include <fss/intern.h>
+#include <fss/layout.h>
 #include <fss/tlm-fields.h>
 
 #include <dlfcn.h>
@@ -47,9 +50,14 @@ main(int argc, char **argv)
     void (*destroy)(fss_plugin_node_t *) = dlsym(dl, "fss_plugin_destroy");
     if (!create || !handler_fn || !destroy) return 1;
 
+    fss_plugin_carrier_handler_t (*carrier_handler_fn)(fss_plugin_node_t *) =
+        dlsym(dl, "fss_plugin_carrier_handler");
+
     fss_bag_t bootstrap = {0};
     fss_plugin_node_t *node = create("mem_bench", &bootstrap);
     fss_plugin_stream_handler_t handler = handler_fn(node);
+    fss_plugin_carrier_handler_t carrier_handler =
+        carrier_handler_fn ? carrier_handler_fn(node) : NULL;
     fss_bag_clear(&bootstrap);
 
     const uint64_t N = 1 * 1000 * 1000;
@@ -137,6 +145,44 @@ main(int argc, char **argv)
         }
         report("in-proc (pre-filled, update)", N, now_ns() - start);
         fss_bag_clear(&req); fss_bag_clear(&resp);
+    }
+
+    /* ---------- Variant D: carrier with shared canonical layout ---------- *
+     *
+     * Both ends build the same fss_layout_t (5 fields, fixed offsets).
+     * Both ends compute the same layout_id from the layout's content.
+     * On each call, the initiator updates only the address and payload
+     * bytes in the carrier's payload struct.  The receiver checks
+     * layout_id against its known layout and, on match, casts the
+     * payload to bench_tlm_payload_t * for native struct access.
+     *
+     * No bag, no string lookup, no allocation on the hot path.  The
+     * payload IS the transaction struct. */
+    if (carrier_handler) {
+        const fss_layout_t *layout = fss_plugin_bench_tlm_layout();
+
+        fss_carrier_t req, resp;
+        fss_carrier_alloc(&req,  layout);
+        fss_carrier_alloc(&resp, layout);
+
+        bench_tlm_payload_t *p = (bench_tlm_payload_t *)req.payload;
+        p->size      = 1;
+        p->direction = BENCH_TLM_DIR_WRITE;
+        p->data[0]   = data[0];
+
+        for (uint64_t i = 0; i < 1000; i++) {
+            p->address = i & 0x3fff;
+            carrier_handler(node, "tlm-in", &req, &resp);
+        }
+        uint64_t start = now_ns();
+        for (uint64_t i = 0; i < N; i++) {
+            p->address = i & 0x3fff;
+            carrier_handler(node, "tlm-in", &req, &resp);
+        }
+        report("in-proc (carrier, layout match)", N, now_ns() - start);
+
+        fss_carrier_free(&req);
+        fss_carrier_free(&resp);
     }
 
     /* ---------- Variant C: capability-negotiated fast path --------------- */

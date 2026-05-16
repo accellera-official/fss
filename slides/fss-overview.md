@@ -433,18 +433,19 @@ FSS is not a fixed-cost layer
 
 ## FSS usage modes
 
-The bag is the universal interface — but how much of it you use on the hot path is your choice:
+How much of the bag mechanism is on the hot path is a choice — not a fixed cost:
 
-| Mode | Mechanism | ns/call | Use when |
-|------|-----------|--------:|----------|
-| **Heap bag** | `fss_bag_t {0}` + `fss_bag_clear()` per call | 183.7 | Prototyping; correctness first |
-| **Pre-filled bag** ★ | Build once; `fss_bag_update_bytes()` per call | 92.3 | Schema stable; still fully FSS |
-| **Fast-path delegate** ★★ | Probe at connect; peer returns fnptr | 2.2 | In-proc peers; max throughput |
-| **TLM socket pass-through** ☆ | FSS discovers `tlm_target_socket*`; binds directly | 25.7 | SystemC-to-SystemC; FSS only orchestrates |
-| **Cross-process (Zenoh)** | CBOR bag over TCP loopback | ~101 000 | Heterogeneous processes |
+| Mode | What happens per call | ns/call |
+|------|-----------------------|--------:|
+| **Full bag, fresh** | Build bag from scratch: malloc arena, copy 4 qname strings + values, call plugin, free | 183.7 |
+| **Full bag, pre-filled** | Update 2 fields in-place (address + payload); plugin still unpacks the full bag | 92.3 |
+| **FSS fast-path** | Fill a 5-field C struct; one indirect call; target does bounds-check + memcpy. No bag. | 2.2 |
+| **TLM socket pass-through** | Full SystemC `b_transport` — FSS ran only at elaboration to bind the sockets | 27.7 |
+| **Cross-process (Zenoh)** | CBOR-encode bag, Zenoh RPC over TCP loopback, decode response | ~101 000 |
 
-<div class="callout green" style="margin-top:0.6em">
-The bag mechanism is used <strong>once at startup</strong> for capability negotiation — then the wrapper steps out of the data path entirely.
+<div class="callout" style="margin-top:0.6em">
+All rows drive the <strong>same target</strong>: a 16 KB memory model doing a bounds-check and a 1-byte memcpy.
+The numbers measure the <strong>transport overhead</strong>, not the target work.
 </div>
 
 ---
@@ -540,23 +541,23 @@ Peers that don't support fast path don't reply — wrapper falls back to bag dis
 
 ## Measured performance
 
-M-series Apple silicon · 1-byte TLM transactions · warm cache:
+M-series Apple silicon · 1-byte write · same target (bounds-check + memcpy) throughout · warm cache:
 
-| Benchmark | ns/call | calls/s |
-|-----------|--------:|--------:|
-| baseline (raw fnptr) | 0.3 | 3.5 G/s |
-| in-proc (heap bag) | 183.7 | 5.4 M/s |
-| **in-proc (pre-filled bag)** ★ | **92.3** | **10.8 M/s** |
-| **in-proc (fast path)** ★★ | **2.2** | **449 M/s** |
-| SystemC + FSS wrapper (bag path) | 37.0 | 27.0 M/s |
-| **SystemC + FSS wrapper (fast path)** ★★ | **25.9** | **38.5 M/s** |
-| **TLM-2.0 native bind (no FSS)** ☆ | **27.7** | **36.0 M/s** |
-| **TLM-2.0 FSS-orchestrated** ☆ | **25.7** | **38.9 M/s** |
-| FMI 3.0 + CBOR (bag path) | 2 988 | 334 K/s |
-| **FMI 3.0 (fast path)** ★★ | **2.5** | **395 M/s** |
-| **SystemC → FMI → plugin (fast path)** ★★ | **36.2** | **27.6 M/s** |
-| Zenoh + CBOR (cross-process) | 101 107 | 9.9 K/s |
-| **SystemC ↔ Zenoh ↔ FMI (cross-process)** | **108 467** | **9.2 K/s** |
+| What is being measured | ns/call | calls/s |
+|------------------------|--------:|--------:|
+| Baseline: raw fnptr call, no FSS, no bag | 0.3 | 3.5 G/s |
+| In-proc: full bag built fresh each call (malloc/free) | 183.7 | 5.4 M/s |
+| **In-proc: full bag, pre-filled — only address+payload updated** | **92.3** | **10.8 M/s** |
+| **In-proc: FSS fast-path — C struct + one indirect call, no bag** | **2.2** | **449 M/s** |
+| SystemC TLM-2.0 → FSS wrapper → plugin (pre-filled bag) | 37.0 | 27.0 M/s |
+| **SystemC TLM-2.0 → FSS wrapper → plugin (fast-path, no bag)** | **25.9** | **38.5 M/s** |
+| **SystemC TLM-2.0, hand-coded native bind — no FSS at all** | **27.7** | **36.0 M/s** |
+| **SystemC TLM-2.0, FSS-orchestrated bind — FSS not in data path** | **25.7** | **38.9 M/s** |
+| FMI 3.0: CBOR-encode bag → fmi3SetBinary → decode → plugin → encode response | 2 988 | 334 K/s |
+| **FMI 3.0: FSS fast-path negotiated at init — FMI out of data path** | **2.5** | **395 M/s** |
+| **SystemC → FMI → plugin: fast-path negotiated through FMI** | **36.2** | **27.6 M/s** |
+| Cross-process: CBOR bag over Zenoh TCP loopback RPC | 101 107 | 9.9 K/s |
+| **Cross-process: SystemC → Zenoh → FMI → plugin (same Zenoh ceiling)** | **108 467** | **9.2 K/s** |
 
 ---
 
@@ -565,31 +566,32 @@ M-series Apple silicon · 1-byte TLM transactions · warm cache:
 <div class="row" style="justify-content:center; flex-wrap:wrap; gap:0.5em; margin: 0.8em 0">
   <div class="kpi green">
     <span class="num">25.7 ns</span>
-    <span class="lbl">native TLM-2.0</span>
+    <span class="lbl">native TLM-2.0 bind</span>
   </div>
   <div class="kpi green">
     <span class="num">25.7 ns</span>
-    <span class="lbl">FSS-orchestrated TLM-2.0</span>
+    <span class="lbl">FSS-orchestrated bind</span>
   </div>
   <div class="kpi">
     <span class="num">2.2 ns</span>
-    <span class="lbl">in-proc fast path</span>
+    <span class="lbl">FSS fast-path (no TLM-2.0)</span>
   </div>
   <div class="kpi amber">
     <span class="num">9.2 K/s</span>
-    <span class="lbl">cross-process (Zenoh)</span>
+    <span class="lbl">cross-process (Zenoh ceiling)</span>
   </div>
 </div>
 
 <div class="callout green" style="margin-bottom:0.6em">
-<strong>FSS adds zero data-path overhead</strong> when used purely for orchestration —
-it discovers the peer's <code>tlm_target_socket*</code> via a bag exchange,
-binds the SystemC sockets directly, and steps out of the way.
+<strong>When both peers are SystemC modules</strong>, FSS adds zero data-path overhead —
+it discovers the peer's <code>tlm_target_socket*</code> via a bag exchange at elaboration,
+binds the sockets directly, then exits. The 25.7 ns is pure SystemC TLM-2.0 dispatch.
 </div>
 
 <div class="callout purple">
-<strong>In-proc fast path is faster than TLM-2.0 itself</strong> (2.2 ns vs 27.7 ns) —
-the flat-struct handler skips TLM-2.0's per-call ceremony entirely.
+<strong>The FSS fast-path (2.2 ns) bypasses TLM-2.0 entirely</strong> — it's a direct C struct
+call into the target's handler. Faster than TLM-2.0 because it skips
+<code>tlm_generic_payload</code> construction and virtual dispatch overhead.
 </div>
 
 ---

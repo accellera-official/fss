@@ -17,7 +17,8 @@
 #ifndef FSS_PLUGIN_H
 #define FSS_PLUGIN_H
 
-#include <fss/bag.h>     /* fss_bag_t et al — shared with all FSS bindings */
+#include <fss/bag.h>     /* fss_bag_t et al — legacy bag mechanism */
+#include <fss/carrier.h> /* fss_carrier_t — the new layout-described shape */
 #include <stddef.h>
 
 #ifdef __cplusplus
@@ -82,6 +83,91 @@ const fss_bag_t *fss_plugin_manifest(fss_plugin_node_t *node);
  * a function call.
  */
 fss_plugin_stream_handler_t fss_plugin_handler(fss_plugin_node_t *node);
+
+/* ------------------------------------------------------------------------- */
+/* Carrier handler — the new path.                                           */
+/* ------------------------------------------------------------------------- */
+
+/*
+ * Carrier handler — same role as the bag-stream handler but takes a
+ * layout-described carrier.  Receivers branch on req->layout_id:
+ *   - if it matches a layout the receiver knows, direct field access
+ *     by offset (O(1) per field, no string lookups);
+ *   - otherwise the receiver walks req->layout to find what it can.
+ */
+typedef int (*fss_plugin_carrier_handler_t)(
+    fss_plugin_node_t   *self,
+    const char          *stream_name,
+    const fss_carrier_t *request,
+    fss_carrier_t       *response
+);
+
+fss_plugin_carrier_handler_t fss_plugin_carrier_handler(fss_plugin_node_t *node);
+
+/* ------------------------------------------------------------------------- */
+/* Canonical bench-tlm layout                                                */
+/* ------------------------------------------------------------------------- */
+
+/*
+ * Used by the in-proc benchmark and mem_plugin.  Both ends call this
+ * to obtain a singleton fss_layout_t with a stable layout_id.  The
+ * payload struct it describes is:
+ *
+ *   uint64_t address;     // offset 0
+ *   uint32_t size;        // offset 8
+ *   uint32_t direction;   // offset 12  (0 = read, 1 = write)
+ *   uint8_t  data[8];     // offset 16
+ *   uint32_t status;      // offset 24
+ *                         // total: 28 bytes
+ *
+ * Receivers that match this layout_id can just cast payload to a
+ * `bench_tlm_payload_t *` and do native struct access.
+ */
+typedef struct bench_tlm_payload {
+    uint64_t address;
+    uint32_t size;
+    uint32_t direction;
+    uint8_t  data[8];
+    uint32_t status;
+} bench_tlm_payload_t;
+
+#define BENCH_TLM_DIR_READ   0u
+#define BENCH_TLM_DIR_WRITE  1u
+
+/* Slot indices.  The layout is built in this fixed order, so these
+ * are compile-time constants (no lookup needed on the hot path). */
+#define BENCH_TLM_SLOT_ADDRESS    0
+#define BENCH_TLM_SLOT_SIZE       1
+#define BENCH_TLM_SLOT_DIRECTION  2
+#define BENCH_TLM_SLOT_DATA       3
+#define BENCH_TLM_SLOT_STATUS     4
+
+/* Build the canonical bench-tlm layout.  Same on every translation
+ * unit; the layout_id is content-addressable, so two TUs (e.g. the
+ * benchmark and the loaded plugin) produce the same id and can dispatch
+ * on it. */
+static inline const fss_layout_t *
+fss_plugin_bench_tlm_layout(void)
+{
+    static const fss_layout_t *cached = NULL;
+    if (cached) return cached;
+
+    fss_layout_builder_t *b = fss_layout_builder_create();
+    fss_layout_builder_add(b, fss_intern("fss-community:tlm-fields/address"),
+                           "0.1.0", "raw", 8);
+    fss_layout_builder_add(b, fss_intern("fss-community:tlm-fields/size"),
+                           "0.1.0", "raw", 4);
+    fss_layout_builder_add(b, fss_intern("fss-community:tlm-fields/direction"),
+                           "0.1.0", "raw", 4);
+    fss_layout_builder_add(b, fss_intern("fss-community:tlm-fields/payload"),
+                           "0.1.0", "raw", 8);
+    fss_layout_builder_add(b, fss_intern("fss-community:basics/status"),
+                           "0.1.0", "raw", 4);
+    cached = fss_layout_builder_build(b);
+    return cached;
+}
+
+/* ------------------------------------------------------------------------- */
 
 /*
  * Tear down.

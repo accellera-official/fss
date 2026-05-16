@@ -3,11 +3,16 @@
 add_library(fss-runtime-c STATIC
     src/bag.c
     src/basics.c
+    src/carrier.c
     src/discovery.c
     src/fast-path-tlm.c
+    src/intern.c
+    src/layout.c
     src/orchestration.c
     src/tlm-fields.c
 )
+
+target_link_libraries(fss-runtime-c PUBLIC pthread)
 
 target_include_directories(fss-runtime-c PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
