@@ -783,6 +783,38 @@ behaviour.  No domain knowledge required.
   bytes are inlined at the end of the wire blob.
 - Reconstruction reverses this on receive.
 
+**Phase B.2 complete** (`b6ef823`):
+- `examples/fmi-binary/fmi_shell.c` — receives carrier wire bytes
+  via `fmi3SetBinary`, decodes the layout from the embedded meta
+  (fully self-describing — no out-of-band schema), reconstructs an
+  in-proc carrier via `fss_carrier_from_wire`, calls the plugin's
+  `carrier_handler`, serialises the response carrier via
+  `fss_carrier_to_wire`, returns via `fmi3GetBinary`.
+- `benchmarks/bench_fmi.c` — master builds a carrier with the
+  canonical bench-tlm layout, serialises with `fss_carrier_to_wire`,
+  delivers via `fmi3SetBinary`, collects the response via
+  `fmi3GetBinary`.
+- Result: ~2.7-2.8 µs/call (~360 K/s) — within noise of the prior
+  bag-CBOR-via-FMI path, but now full carrier semantics throughout
+  (id-based dispatch on the receive side, layout-described data,
+  no strcmp on the hot path).
+- The `fmi_shell.c` receive code is fully generic — it decodes
+  whatever layout arrives in the wire bytes without prior knowledge.
+  This is the canonical demonstration of the self-describing wire
+  form working through a real cross-binding boundary.
+- The lifecycle commands (initialise/start/stop) in `fmi_shell.c`
+  still use the bag-based control path; that migration is part of
+  Phase C (deferred).
+
+**Phase A.2 in `orch_layouts.h`** (`b6ef823`):
+- `fss-runtime-c/include/fss/orch_layouts.h` — canonical singleton
+  layouts for lifecycle commands (initialise/start/stop/finalise),
+  status responses, and connect-port.  Header-only — each TU builds
+  the layout once via `fss_layout_builder` and gets the same
+  content-addressable id as every other TU.
+- These are the building blocks for Phase C (orchestration via
+  carriers).  Not yet wired into any plugin or orchestrator.
+
 **Phase D-partial complete** (`ca19a20`):
 - `fss-runtime-c/include/fss/fast-path-tlm.h` and `src/fast-path-tlm.c`
   deleted — carriers fully subsume them.
@@ -803,25 +835,31 @@ behaviour.  No domain knowledge required.
   topology slide, new mutation/bidirectionality slide, perf table
   simplified to show the 5.6 ns carrier number.
 
-**Phases B.2, B.3, C, D-full — DEFERRED.**
+**Phases B.3, C, D-full — DEFERRED.**
 
 These phases are mechanical migration of existing code:
 
-- **B.2** — FMI shell migration: replace bag-CBOR in
-  `fmi3SetBinary`/`fmi3GetBinary` with the carrier wire form.  The
-  bridge translator (`fss_carrier_to_wire` / `fss_carrier_from_wire`)
-  already exists; FMI shell + master need to use it instead of
-  `fss_bag_encode_cbor`.
-- **B.3** — Zenoh peer migration: same idea but Zenoh's queryable
-  mechanism instead of FMI.  `examples/tlm-pingpong/` and
-  `examples/systemc-fmi-zenoh/` would change.
+- **B.3** — Zenoh peer migration.  `examples/tlm-pingpong/zenoh_helpers.{h,c}`
+  exposes a bag-based `fss_pp_query` / `fss_pp_serve` API.  Migrating
+  means either changing this API to take wire bytes (and
+  callers serialise via `fss_carrier_to_wire`), or adding a parallel
+  `fss_pp_query_bytes` / `fss_pp_serve_bytes` API.  Bench
+  measurements for cross-process Zenoh are dominated by network
+  RTT (~100 µs); the bag-vs-carrier difference would be invisible
+  there but the migration is needed for clean Phase D-full cleanup.
 - **C** — Orchestration migration: lifecycle, connect-port, peer-ref
-  become carriers (each command = a layout with a known id).
-  Affects `examples/in-proc-plugin/orchestrator.c` and the plugin
-  C ABI in `fss_plugin.h`.
-- **D-full** — Cleanup: delete `fss/bag.{h,c}` once all examples are
-  migrated.  `fss/fast-path-tlm.{h,c}` already deleted (Phase
-  D-partial, see above).
+  become carriers.  The canonical layouts are now defined in
+  `fss/orch_layouts.h` (built in Phase B.2 work).  What remains:
+    - Add carrier-based control dispatch to `cpu_plugin.c` and
+      `mem_plugin.c` (alongside the existing bag-based one)
+    - Migrate `orchestrator.c` to send carriers for lifecycle and
+      connect-port via the plugin's `carrier_handler`
+    - Update `fss_plugin.h` to optionally take a bootstrap carrier
+- **D-full** — Cleanup: delete `fss/bag.{h,c}`, `fss/cbor.h`, and
+  the typed-accessor headers (`basics.h`, `discovery.h`,
+  `orchestration.h`, `tlm-fields.h` — these all sit on bags).  This
+  is blocked on B.3 and C: every place that uses bags must migrate
+  first.  `fss/fast-path-tlm.{h,c}` already deleted (Phase D-partial).
 
 The existing examples and benchmarks (including
 `examples/in-proc-plugin/orchestrator.c`, the FMI shell, the Zenoh
