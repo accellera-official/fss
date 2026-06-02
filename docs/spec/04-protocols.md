@@ -1,0 +1,190 @@
+# 04 — Protocols
+
+A **protocol** is an ordered composition of atoms with a **magic id**
+(the canonical-meta hash) and a behavioural specification.  Endpoints
+bound by a transport's `bind()` exchange carriers matching one or
+more protocols; receivers dispatch on the carrier's `id` field.
+
+## Composition
+
+A protocol's Jsonnet composition is the **source-side declaration**.  It
+lists the atoms in the carrier with any protocol-specific layout
+decisions; it does NOT duplicate the atom's intrinsic properties
+(wire type, default size, mutability/role/phase) — those come from the
+atom registry (see [03-atoms.md](03-atoms.md)).  The `atom` field in
+each entry is the full imported atom record; intrinsic data resolves at
+Jsonnet compile time, so no separate registry lookup is needed by
+downstream tools.
+
+A composition entry MUST contain:
+
+| key            | meaning                                                                                          |
+|----------------|--------------------------------------------------------------------------------------------------|
+| `atom`         | The full atom record from the imported barrel (e.g. `txn.Address64`), carrying `qname`, `version`, `wire`, `mutable_by`, `read_by`, `phase`, etc. |
+| `byte_offset`  | Offset within the data region where this atom's bytes begin.                                     |
+
+A composition entry MAY contain:
+
+| key         | when to include                                                                                   |
+|-------------|---------------------------------------------------------------------------------------------------|
+| `byte_size` | REQUIRED for `bstr` and `tstr` (no implicit size).  MUST NOT be present for fixed-width CDDL types (`uint .size N`, `int .size N`, `float32`/`float64`, `bool`) — the `wire` width is authoritative.  MAY be omitted for `fss:local-ptr` / `fss:local-ptr-nul` (implicit 8 = sizeof(void*) on 64-bit); an explicit value overrides.  MUST NOT be present on a `sub-meta` entry (it carries no data bytes). |
+| `layout`    | In-process flat-layout override (e.g. `txn::Data` is a plain `bstr` in the registry but `fss:local-ptr` in the in-process TLM composition), or `sub-meta` for an extension slot.  See [02-encodings.md](02-encodings.md) §FSS layout constructs. |
+| `attrs`     | Layout-specific parameters (`length_at` for `fss:local-ptr`, etc.).                               |
+
+The wire-format meta (defined in [01-carrier.md](01-carrier.md) §Entry shape) is the EXPANSION of the composition.  Each wire-format entry carries the full atom-definition info pulled from the imported record, layered with the per-protocol fields above.  A meta-builder (the reference one is `tools/fss_compile.py`) performs this expansion; both ends of a binding expand identically and therefore compute the same id.
+
+```jsonnet
+// known_carriers/tlm/transaction.jsonnet
+local txn  = import '../../atoms/txn.libsonnet';
+local core = import '../../atoms/core.libsonnet';
+
+{
+  name: 'tlm::transaction',
+  atoms: [
+    { atom: txn.Address64, byte_offset: 0  },
+    { atom: txn.Command,   byte_offset: 8  },
+    { atom: txn.Length32,  byte_offset: 12 },
+    { atom: txn.Data,      byte_offset: 16,
+      layout:   'fss:local-ptr',           // byte_size implicit 8
+      attrs:    { length_at: 'txn::Length32' } },
+    { atom: txn.Status,    byte_offset: 24 },
+    { atom: core.Extensions },                    // sub-meta: no data bytes
+  ],
+}
+```
+
+## Magic id
+
+A protocol's magic id is the carrier id (see [01-carrier.md](01-carrier.md))
+computed from the canonical CBOR meta of the protocol's composition.
+Both ends of a binding compute the same id independently from the
+same composition: no registry, no negotiation.
+
+The id remains stable under extension activity by the `core::Extensions`
+mechanism (see *Extensions* below).
+
+## Behavioural specification
+
+A protocol's behaviour is specified at two scales:
+
+- **Per-field**, via `mutable_by` / `read_by` / `phase` attributes
+  (defined in [01-carrier.md](01-carrier.md) §Entry shape).
+  Per-field annotations (`mutable_by`, `read_by`, `phase`) are intrinsic
+  to atoms (defined in [03-atoms.md](03-atoms.md)) — they describe
+  single-carrier semantics: who writes what, when in a request/response
+  cycle.  Protocols using these atoms inherit the annotations; they appear
+  in carrier metas as a property of the included atom, not a per-protocol
+  override.
+- **Cross-carrier**, in protocol prose with Mermaid sequence diagrams.
+  Multi-message phase ordering, conditional flows, and choreography
+  live in each protocol's `README.md` rather than the meta.
+
+## Roles
+
+The `initiator` and `target` roles are positional in a binding —
+the spec does NOT specify which side of `bind(a, b)` is which.  The
+protocol's behaviour determines the roles: the side that constructs
+and sends a carrier is its initiator; the side that mutates and
+returns it is its target.  Symmetric protocols use `either` and
+`both` and have no role asymmetry.
+
+## Extensions: `core::Extensions`
+
+`core::Extensions` is the canonical mechanism for hops along an FSS
+path to attach information to a carrier without changing its id.  It is
+a **sub-meta** (see [02-encodings.md](02-encodings.md)), not a sub-carrier:
+there is one carrier, one data region, and one meta.  An extension is a
+sub-meta — a meta whose entries describe *further bytes in that same
+data region*.  It carries no data of its own and no nested data pointer.
+
+### Inclusion (NORMATIVE)
+
+`core::Extensions` is OPTIONAL — its presence in a composition is a
+per-carrier choice with a clear convention:
+
+- An **FSS-native carrier** (one this standard or a protocol built on it
+  defines — e.g. `bind`, `sim::event`, `config::param_request`,
+  `tlm::transaction`) SHOULD include the `core::Extensions` slot, so that
+  anything FSS itself defines is extensible by default.
+- A **foreign-wrapping carrier** (one that maps a fixed external or
+  third-party format onto a data region — e.g. a raw bus frame or a vendor
+  struct) MAY omit it: there is no spare room in the foreign layout to
+  carry an FSS extension, and the wrapper takes the bytes as given.
+
+Including the slot never affects identity: the bare `core::Extensions`
+marker is excluded from the id hash (§Identity in
+[01-carrier.md](01-carrier.md)), so a carrier that carries the marker but
+no attached extensions hashes the same as if the entry described no
+extension content — and adding the slot to an existing carrier changes
+its id only via the marker's qname, not its (absent) contents.
+
+### Adding an extension
+
+A hop with, say, a 70-byte core carrier (data bytes `0..70`) attaches
+information by:
+
+1. Ensuring the data region has room for the new bytes (grow / realloc
+   and copy if needed), writing them beyond the core — e.g. `71..100`.
+2. Filling in a sub-meta whose entries describe those bytes (the same
+   entry shape as the core meta: `qname`/`wire`/`byte_offset`/`byte_size`,
+   with `byte_offset` into the *shared* region).
+
+The sub-meta entries describe `71..100`; the core meta still describes
+`0..70`.  Both are metas; each hashes to its own id.
+
+### Wrapping
+
+A new extension typically nests the existing chain — its sub-meta
+includes its own `core::Extensions` pointing at whatever extensions it
+received from upstream:
+
+```
+core meta            → describes data[0..70]   (the carrier id)
+└── core::Extensions  → sub-meta added by hop C  → describes data[71..85]
+    └── core::Extensions  → sub-meta from hop B   → describes data[85..95]
+        └── core::Extensions  → sub-meta from hop A → describes data[95..100]
+```
+
+The newest hop is outermost; the one you want is usually nearest the
+top.  A hop that knows the existing chain MAY instead add a single flat
+sub-meta combining several atoms.  A hop that adds nothing forwards the
+carrier unchanged.
+
+### Sealed protocols
+
+A protocol that does NOT include `core::Extensions` in its composition
+is **sealed**: hops MUST NOT attempt to add extensions to it.  Sealing is
+the expected state of a foreign-wrapping carrier (§Inclusion) and a
+deliberate choice for any FSS-native carrier that must not grow.
+
+### Receiver behaviour
+
+Dispatch is on the protocol id, which is computed without extension
+content (see [01-carrier.md](01-carrier.md) §Identity).  After
+dispatch, a receiver MAY walk the `core::Extensions` sub-meta (if
+present) and recursively inspect inner extensions, reading their bytes
+from the one data region.  Unknown extension atoms are skipped safely;
+they remain in the carrier for downstream hops.
+
+## Documentation convention
+
+Protocol compositions are authored as Jsonnet (`.jsonnet`), importing
+per-namespace barrel files from `atoms/` and referencing atoms
+by field access (e.g. `txn.Address64`).  The `atom` field in each entry
+holds the full atom record; intrinsic data resolves at compile time.
+
+The atom registry at `atoms/` is shared by two kinds of carrier composition:
+
+- **`core_protocols/`** — FSS-owned protocols where FSS defines both the carrier
+  shape and the behavioural specification.
+- **`known_carriers/`** — carriers for externally-defined protocols (IEEE, OSCI,
+  vendor) where FSS provides only the atom composition and magic id.
+
+Each carrier under `core_protocols/<name>/` or `known_carriers/<name>/` provides:
+
+- `<name>.jsonnet` — the canonical composition.
+- `README.md` — atom composition table with per-field annotations,
+  Mermaid sequence diagram(s), and prose for any multi-carrier
+  choreography.
+- (transitional) `bindings/<lang>/...` — language-specific accessors
+  generated from or hand-tracked against the composition.

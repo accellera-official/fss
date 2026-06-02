@@ -1,0 +1,33 @@
+# known_carriers/tlm — TLM carrier shape (IEEE 1666.1 §6).
+# Canonical definition: transaction.jsonnet + README.md.
+#
+# Generates fss/known_carriers/tlm_id.h (FSS_TLM_ID + FSS_TLM_META) from the
+# Jsonnet composition so the id and canonical meta track it exactly.
+
+find_program(JSONNET_EXE jsonnet)
+find_program(PYTHON3_EXE python3)
+if(JSONNET_EXE AND PYTHON3_EXE)
+    set(_tlm_shape ${CMAKE_CURRENT_SOURCE_DIR}/transaction.jsonnet)
+    set(_gen_dir   ${CMAKE_CURRENT_BINARY_DIR}/gen/fss/known_carriers)
+    set(_gen_hdr   ${_gen_dir}/tlm_id.h)
+    add_custom_command(
+        OUTPUT ${_gen_hdr}
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${_gen_dir}
+        COMMAND ${PYTHON3_EXE} ${CMAKE_SOURCE_DIR}/tools/fss_compile.py
+                --emit-c-header FSS_TLM ${_tlm_shape} ${_gen_hdr}
+        DEPENDS ${_tlm_shape} ${CMAKE_SOURCE_DIR}/tools/fss_compile.py
+        COMMENT "Generating FSS_TLM_ID + FSS_TLM_META from transaction.jsonnet"
+        VERBATIM)
+    add_custom_target(fss-tlm-id-gen DEPENDS ${_gen_hdr})
+
+    add_library(fss-known-carrier-tlm INTERFACE)
+    add_dependencies(fss-known-carrier-tlm fss-tlm-id-gen)
+    target_include_directories(fss-known-carrier-tlm INTERFACE
+        ${CMAKE_CURRENT_BINARY_DIR}/gen)
+    target_link_libraries(fss-known-carrier-tlm INTERFACE fss-abi)
+
+    # Signal availability to consumers (probe, meta-resolver test, receiver).
+    set(FSS_TLM_ID_HEADER_AVAILABLE ON CACHE INTERNAL "tlm_id.h is generated")
+else()
+    message(STATUS "fss-known-carrier-tlm: jsonnet/python3 not found — FSS_TLM_ID/META not generated")
+endif()

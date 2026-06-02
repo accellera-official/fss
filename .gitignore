@@ -9,9 +9,19 @@ build/
 *.swp
 *.swo
 
-# Rust build artefacts (fss-gen-typed-c)
-fss-gen-typed-c/target/
+# Rust build artefacts (crates build out-of-source via CMake, but guard
+# against an in-source `cargo build`/`cargo test` too)
+examples/can-rust/target/
+**/Cargo.lock
 
 # Generated docs/slides (reproducible from source)
 docs/*.pdf
 docs/*.html
+
+# Legacy / archived material
+old/
+
+# Session artefacts (Claude Code transcripts / summaries / caches)
+.cache/
+2026-*.txt
+SESSION_SUMMARY_*.md

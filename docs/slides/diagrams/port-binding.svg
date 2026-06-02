@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 380" font-family="-apple-system, sans-serif">
+  <defs>
+    <marker id="seqA" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="seqB" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#a78bfa"/>
+    </marker>
+    <marker id="seqG" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#34d399"/>
+    </marker>
+  </defs>
+
+  <!-- Actor headers -->
+  <rect x="40"  y="10" width="140" height="34" fill="#312e81" stroke="#818cf8" stroke-width="1.5" rx="5"/>
+  <text x="110" y="32" text-anchor="middle" fill="#e0e7ff" font-size="14" font-weight="700">orchestrator</text>
+
+  <rect x="290" y="10" width="140" height="34" fill="#1e3a8a" stroke="#38bdf8" stroke-width="1.5" rx="5"/>
+  <text x="360" y="32" text-anchor="middle" fill="#bfdbfe" font-size="14" font-weight="700">node A (cpu)</text>
+
+  <rect x="540" y="10" width="140" height="34" fill="#581c87" stroke="#a78bfa" stroke-width="1.5" rx="5"/>
+  <text x="610" y="32" text-anchor="middle" fill="#ddd6fe" font-size="14" font-weight="700">node B (mem)</text>
+
+  <!-- Lifelines -->
+  <line x1="110" y1="44"  x2="110" y2="370" stroke="#475569" stroke-width="1" stroke-dasharray="3,3"/>
+  <line x1="360" y1="44"  x2="360" y2="370" stroke="#475569" stroke-width="1" stroke-dasharray="3,3"/>
+  <line x1="610" y1="44"  x2="610" y2="370" stroke="#475569" stroke-width="1" stroke-dasharray="3,3"/>
+
+  <!-- Phase 1 banner -->
+  <rect x="20" y="60" width="680" height="22" fill="rgba(56,189,248,0.12)" stroke="#38bdf8" stroke-width="0.8" rx="4"/>
+  <text x="360" y="76" text-anchor="middle" fill="#7dd3fc" font-size="12" font-weight="700">elaboration · once</text>
+
+  <!-- get_port to B -->
+  <line x1="115" y1="105" x2="605" y2="105" stroke="#38bdf8" stroke-width="2" marker-end="url(#seqA)"/>
+  <text x="360" y="98"  text-anchor="middle" fill="#bfdbfe" font-family="Menlo, monospace" font-size="12">get_port(B, "tlm-in")</text>
+
+  <!-- return port_B -->
+  <line x1="605" y1="135" x2="115" y2="135" stroke="#a78bfa" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#seqB)"/>
+  <text x="360" y="128" text-anchor="middle" fill="#ddd6fe" font-family="Menlo, monospace" font-size="12">→ port_B = {self_B, on_tlm}</text>
+
+  <!-- bind_port to A -->
+  <line x1="115" y1="170" x2="355" y2="170" stroke="#38bdf8" stroke-width="2" marker-end="url(#seqA)"/>
+  <text x="235" y="163" text-anchor="middle" fill="#bfdbfe" font-family="Menlo, monospace" font-size="12">bind_port(A, "tlm-out", port_B)</text>
+
+  <!-- A stashes -->
+  <rect x="270" y="180" width="180" height="22" fill="rgba(56,189,248,0.10)" stroke="#38bdf8" stroke-width="0.8" rx="4"/>
+  <text x="360" y="195" text-anchor="middle" fill="#cbd5e1" font-family="Menlo, monospace" font-size="11" font-style="italic">A stashes peer_port = port_B</text>
+
+  <!-- Phase 2 banner -->
+  <rect x="20" y="225" width="680" height="22" fill="rgba(52,211,153,0.12)" stroke="#34d399" stroke-width="0.8" rx="4"/>
+  <text x="360" y="241" text-anchor="middle" fill="#a7f3d0" font-size="12" font-weight="700">runtime · per call · direct</text>
+
+  <!-- A calls B -->
+  <line x1="365" y1="275" x2="605" y2="275" stroke="#34d399" stroke-width="2" marker-end="url(#seqG)"/>
+  <text x="485" y="268" text-anchor="middle" fill="#a7f3d0" font-family="Menlo, monospace" font-size="11">peer_port-&gt;handle_carrier(peer_port-&gt;self, &amp;req, &amp;resp)</text>
+
+  <!-- B mutates resp -->
+  <rect x="540" y="285" width="140" height="22" fill="rgba(167,139,250,0.10)" stroke="#a78bfa" stroke-width="0.8" rx="4"/>
+  <text x="610" y="300" text-anchor="middle" fill="#cbd5e1" font-family="Menlo, monospace" font-size="11" font-style="italic">B mutates resp</text>
+
+  <!-- return -->
+  <line x1="605" y1="330" x2="365" y2="330" stroke="#a78bfa" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#seqB)"/>
+  <text x="485" y="323" text-anchor="middle" fill="#ddd6fe" font-family="Menlo, monospace" font-size="11">return (resp now visible to A)</text>
+
+  <text x="360" y="360" text-anchor="middle" fill="#64748b" font-size="11" font-style="italic">~2.6 ns per call · one indirect call · no string lookup</text>
+</svg>

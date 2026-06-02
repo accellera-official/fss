@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 360" font-family="-apple-system, sans-serif">
+  <defs>
+    <marker id="tmA" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#34d399"/>
+    </marker>
+    <marker id="tmB" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#a78bfa"/>
+    </marker>
+  </defs>
+
+  <!-- Column headers -->
+  <text x="80"  y="22" text-anchor="middle" fill="#bfdbfe" font-size="12" font-weight="700">initiators</text>
+  <text x="265" y="22" text-anchor="middle" fill="#a7f3d0" font-size="12" font-weight="700">in-adapter</text>
+  <text x="440" y="22" text-anchor="middle" fill="#fde68a" font-size="12" font-weight="700">FSS carrier</text>
+  <text x="615" y="22" text-anchor="middle" fill="#a7f3d0" font-size="12" font-weight="700">out-adapter</text>
+  <text x="800" y="22" text-anchor="middle" fill="#ddd6fe" font-size="12" font-weight="700">memory · embedded as</text>
+
+  <!-- Initiators (2) -->
+  <rect x="10"  y="80"  width="140" height="46" fill="#1e3a8a" stroke="#38bdf8" stroke-width="1.5" rx="6"/>
+  <text x="80"  y="100" text-anchor="middle" fill="#bfdbfe" font-size="12" font-weight="700">SystemC sc_module</text>
+  <text x="80"  y="116" text-anchor="middle" fill="#94a3b8" font-size="10">b_transport</text>
+
+  <rect x="10"  y="200" width="140" height="46" fill="#1e3a8a" stroke="#38bdf8" stroke-width="1.5" rx="6"/>
+  <text x="80"  y="220" text-anchor="middle" fill="#bfdbfe" font-size="12" font-weight="700">FMI master</text>
+  <text x="80"  y="236" text-anchor="middle" fill="#94a3b8" font-size="10">fmi3SetBinary</text>
+
+  <!-- In-adapters (transport → FSS) -->
+  <rect x="180" y="80"  width="170" height="46" fill="#064e3b" stroke="#34d399" stroke-width="1.2" rx="6"/>
+  <text x="265" y="100" text-anchor="middle" fill="#a7f3d0" font-size="12" font-weight="700">fss_sc_wrapper</text>
+  <text x="265" y="116" text-anchor="middle" fill="#94a3b8" font-size="10" font-style="italic">TLM-2.0 → FSS carrier</text>
+
+  <rect x="180" y="200" width="170" height="46" fill="#064e3b" stroke="#34d399" stroke-width="1.2" rx="6"/>
+  <text x="265" y="220" text-anchor="middle" fill="#a7f3d0" font-size="12" font-weight="700">fss_fmi_master_wrapper</text>
+  <text x="265" y="236" text-anchor="middle" fill="#94a3b8" font-size="10" font-style="italic">FMI Binary → FSS carrier</text>
+
+  <!-- The hub: FSS carrier -->
+  <rect x="380" y="120" width="140" height="86" fill="#7c2d12" stroke="#fbbf24" stroke-width="2.5" rx="8"/>
+  <text x="450" y="148" text-anchor="middle" fill="#fde68a" font-size="14" font-weight="800">FSS carrier</text>
+  <text x="450" y="170" text-anchor="middle" fill="#fbbf24" font-size="11">the universal hub</text>
+  <text x="450" y="188" text-anchor="middle" fill="#94a3b8" font-size="10" font-style="italic">N+M adapters, not N×M</text>
+
+  <!-- Out-adapters (FSS → transport) -->
+  <rect x="550" y="50"  width="170" height="44" fill="#064e3b" stroke="#34d399" stroke-width="1.2" rx="6"/>
+  <text x="635" y="69"  text-anchor="middle" fill="#a7f3d0" font-size="12" font-weight="700">port-bound (in-proc)</text>
+  <text x="635" y="84"  text-anchor="middle" fill="#94a3b8" font-size="10" font-style="italic">FSS → handle_carrier</text>
+
+  <rect x="550" y="124" width="170" height="44" fill="#064e3b" stroke="#34d399" stroke-width="1.2" rx="6"/>
+  <text x="635" y="143" text-anchor="middle" fill="#a7f3d0" font-size="12" font-weight="700">fss_fmi_shell</text>
+  <text x="635" y="158" text-anchor="middle" fill="#94a3b8" font-size="10" font-style="italic">FSS → FMI Binary</text>
+
+  <rect x="550" y="198" width="170" height="44" fill="#064e3b" stroke="#34d399" stroke-width="1.2" rx="6"/>
+  <text x="635" y="217" text-anchor="middle" fill="#a7f3d0" font-size="12" font-weight="700">fss_pp_zenoh</text>
+  <text x="635" y="232" text-anchor="middle" fill="#94a3b8" font-size="10" font-style="italic">FSS → Zenoh queryable</text>
+
+  <!-- Target embeddings (4 — same memory model wrapped four ways) -->
+  <rect x="730" y="40"  width="140" height="40" fill="#581c87" stroke="#a78bfa" stroke-width="1.5" rx="6"/>
+  <text x="800" y="58"  text-anchor="middle" fill="#ddd6fe" font-size="12" font-weight="700">in-proc plugin</text>
+  <text x="800" y="73"  text-anchor="middle" fill="#94a3b8" font-size="10">dlopen'd .dylib</text>
+
+  <rect x="730" y="100" width="140" height="40" fill="#581c87" stroke="#a78bfa" stroke-width="1.5" rx="6"/>
+  <text x="800" y="118" text-anchor="middle" fill="#ddd6fe" font-size="12" font-weight="700">SystemC sc_module</text>
+  <text x="800" y="133" text-anchor="middle" fill="#94a3b8" font-size="10">fss_sc_wrapper</text>
+
+  <rect x="730" y="160" width="140" height="40" fill="#581c87" stroke="#a78bfa" stroke-width="1.5" rx="6"/>
+  <text x="800" y="178" text-anchor="middle" fill="#ddd6fe" font-size="12" font-weight="700">FMI 3.0 FMU</text>
+  <text x="800" y="193" text-anchor="middle" fill="#94a3b8" font-size="10">fss_mem_fmu</text>
+
+  <rect x="730" y="220" width="140" height="40" fill="#581c87" stroke="#a78bfa" stroke-width="1.5" rx="6"/>
+  <text x="800" y="238" text-anchor="middle" fill="#ddd6fe" font-size="12" font-weight="700">Zenoh queryable</text>
+  <text x="800" y="253" text-anchor="middle" fill="#94a3b8" font-size="10">own process</text>
+
+  <!-- On-the-other-side ghost chain — only for Zenoh, which always crosses a process boundary.
+       FMI FMUs are loaded in-process, so the FMI ABI alone gets you to memory; no second chain. -->
+  <g opacity="0.85">
+    <rect x="900" y="210" width="170" height="56" fill="none" stroke="#cbd5e1" stroke-width="1.2" stroke-dasharray="3,3" rx="6"/>
+    <text x="985" y="226" text-anchor="middle" fill="#cbd5e1" font-size="10" font-style="italic">over TCP/IP — receiver process:</text>
+    <text x="985" y="242" text-anchor="middle" fill="#e2e8f0" font-family="Menlo, monospace" font-size="10">in-adapter → FSS → port</text>
+    <text x="985" y="257" text-anchor="middle" fill="#e2e8f0" font-family="Menlo, monospace" font-size="10">→ memory</text>
+  </g>
+
+  <!-- Connector from Zenoh queryable to its receiver-side chain -->
+  <line x1="870" y1="240" x2="900" y2="240" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="2,2"/>
+
+  <!-- Lines: initiator → in-adapter -->
+  <line x1="150" y1="103" x2="178" y2="103" stroke="#34d399" stroke-width="1.5" marker-end="url(#tmA)"/>
+  <line x1="150" y1="223" x2="178" y2="223" stroke="#34d399" stroke-width="1.5" marker-end="url(#tmA)"/>
+
+  <!-- Lines: in-adapter → FSS hub -->
+  <line x1="350" y1="103" x2="380" y2="145" stroke="#34d399" stroke-width="1.5" marker-end="url(#tmA)"/>
+  <line x1="350" y1="223" x2="380" y2="180" stroke="#34d399" stroke-width="1.5" marker-end="url(#tmA)"/>
+
+  <!-- Lines: FSS hub → out-adapter -->
+  <line x1="520" y1="140" x2="550" y2="72"  stroke="#a78bfa" stroke-width="1.5" marker-end="url(#tmB)"/>
+  <line x1="520" y1="160" x2="550" y2="146" stroke="#a78bfa" stroke-width="1.5" marker-end="url(#tmB)"/>
+  <line x1="520" y1="180" x2="550" y2="220" stroke="#a78bfa" stroke-width="1.5" marker-end="url(#tmB)"/>
+
+  <!-- Lines: out-adapter → embedding -->
+  <line x1="720" y1="68"  x2="730" y2="60"  stroke="#a78bfa" stroke-width="1.5" marker-end="url(#tmB)"/>
+  <line x1="720" y1="76"  x2="730" y2="120" stroke="#a78bfa" stroke-width="1" stroke-dasharray="3,3" marker-end="url(#tmB)"/>
+  <line x1="720" y1="146" x2="730" y2="180" stroke="#a78bfa" stroke-width="1.5" marker-end="url(#tmB)"/>
+  <line x1="720" y1="220" x2="730" y2="240" stroke="#a78bfa" stroke-width="1.5" marker-end="url(#tmB)"/>
+
+  <!-- Footer -->
+  <text x="540" y="305" text-anchor="middle" fill="#cbd5e1" font-size="11" font-style="italic">Every wire passes through FSS in the middle.  Each transport contributes one in-adapter + one out-adapter — N+M, not N×M.</text>
+  <text x="540" y="323" text-anchor="middle" fill="#94a3b8" font-size="10">SystemC → FMI = sc_wrapper · FSS · fss_fmi_shell.  No bespoke "sc-fmi" bridge needed.</text>
+  <text x="540" y="341" text-anchor="middle" fill="#7dd3fc" font-size="10" font-style="italic">Zenoh always crosses a process boundary, so the receiver hosts its own FSS chain.  In-proc plugins, SystemC modules, and FMI FMUs all run in the orchestrator's process — no second chain.</text>
+</svg>

@@ -18,6 +18,7 @@ option(FSS_BUILD_SLIDES     "Render Marp slide deck to PDF/HTML"         OFF)
 # Fetch heavy third-party dependencies on demand.  All default OFF so
 # `cmake -B build` is fast for users who only want the in-proc demo.
 option(FSS_FETCH_SYSTEMC    "Fetch Accellera SystemC via CPM"            OFF)
+option(FSS_FETCH_CCI        "Fetch Accellera SystemC CCI via CPM"        OFF)
 option(FSS_FETCH_QBOX       "Fetch qbox via CPM"                         OFF)
 option(FSS_FETCH_FMI        "Fetch FMI 3.0 headers via CPM"              OFF)
 option(FSS_FETCH_ZENOH      "Fetch eclipse-zenoh-c via CPM"              OFF)
@@ -28,6 +29,77 @@ option(FSS_FETCH_TINYCBOR   "Fetch tinycbor via CPM"                     ON)
 # ----------------------------------------------------------------------------
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/get_cpm.cmake)
+
+# ----------------------------------------------------------------------------
+# Auto-enable fetches when building examples
+# ----------------------------------------------------------------------------
+
+if(FSS_BUILD_EXAMPLES)
+    set(FSS_FETCH_SYSTEMC ON CACHE BOOL "" FORCE)
+    set(FSS_FETCH_CCI     ON CACHE BOOL "" FORCE)
+    set(FSS_FETCH_FMI     ON CACHE BOOL "" FORCE)
+endif()
+
+# ----------------------------------------------------------------------------
+# Third-party dependency fetches
+# ----------------------------------------------------------------------------
+
+set(FSS_SYSTEMC_PATH "" CACHE PATH "Local SystemC source dir (e.g. psystemc); empty = fetch from GitHub")
+
+if(FSS_FETCH_SYSTEMC)
+    if(FSS_SYSTEMC_PATH)
+        CPMAddPackage(
+            NAME       systemc
+            SOURCE_DIR ${FSS_SYSTEMC_PATH}
+            OPTIONS    "ENABLE_PHASE_CALLBACKS_TRACING OFF"
+                       "BUILD_SOURCE_DOCUMENTATION OFF"
+        )
+    else()
+        CPMAddPackage(
+            NAME       systemc
+            GITHUB_REPOSITORY accellera-official/systemc
+            GIT_TAG    main
+            OPTIONS    "ENABLE_PHASE_CALLBACKS_TRACING OFF"
+                       "BUILD_SOURCE_DOCUMENTATION OFF"
+        )
+    endif()
+endif()
+
+if(FSS_FETCH_CCI)
+    CPMAddPackage(
+        NAME       cci
+        GITHUB_REPOSITORY accellera-official/cci
+        GIT_TAG    main
+        OPTIONS    "SYSTEMCCCI_BUILD_TESTS OFF"
+                   "BUILD_SOURCE_DOCUMENTATION OFF"
+    )
+endif()
+
+if(FSS_FETCH_FMI)
+    CPMAddPackage(
+        NAME       fmi-standard
+        GITHUB_REPOSITORY modelica/fmi-standard
+        GIT_TAG    v3.0.2
+        DOWNLOAD_ONLY YES
+    )
+    if(fmi-standard_ADDED)
+        set(FMI_HEADERS_DIR ${fmi-standard_SOURCE_DIR}/headers
+            CACHE INTERNAL "FMI 3.0 header directory")
+    endif()
+
+    # FMI-LS-BUS — the Network/Bus layered standard (CAN/LIN/FlexRay/Ethernet
+    # operation definitions).  Separate repo from the core FMI 3.0 headers.
+    CPMAddPackage(
+        NAME       fmi-ls-bus
+        GITHUB_REPOSITORY modelica/fmi-ls-bus
+        GIT_TAG    main
+        DOWNLOAD_ONLY YES
+    )
+    if(fmi-ls-bus_ADDED)
+        set(FMI_LS_BUS_HEADERS_DIR ${fmi-ls-bus_SOURCE_DIR}/headers
+            CACHE INTERNAL "FMI-LS-BUS header directory")
+    endif()
+endif()
 
 # ----------------------------------------------------------------------------
 # Compiler / global settings
@@ -48,18 +120,34 @@ endif()
 # Subprojects
 # ----------------------------------------------------------------------------
 
-add_subdirectory(fss-runtime-c)
+enable_testing()
 
-if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/fss-gen-typed-c/CMakeLists.txt)
-    add_subdirectory(fss-gen-typed-c)
+# The C ABI — the reference contract every language binding and transport targets.
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/abi/CMakeLists.txt)
+    add_subdirectory(abi)
+endif()
+
+# Protocols — carrier shape definitions (must come before transports that use them).
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/core_protocols/CMakeLists.txt)
+    add_subdirectory(core_protocols)
+endif()
+
+# Transports — one per wire (in-proc today; zenoh, shm later).
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/transports/inproc/CMakeLists.txt)
+    add_subdirectory(transports/inproc)
+endif()
+
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/known_carriers/CMakeLists.txt)
+    add_subdirectory(known_carriers)
+endif()
+
+# Language bindings — per-language FSS runtime (carrier/endpoint + send/receive).
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/languages/CMakeLists.txt)
+    add_subdirectory(languages)
 endif()
 
 if(FSS_BUILD_EXAMPLES)
     add_subdirectory(examples)
-endif()
-
-if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/CMakeLists.txt)
-    add_subdirectory(benchmarks)
 endif()
 
 if(FSS_BUILD_DOCS)
@@ -67,7 +155,22 @@ if(FSS_BUILD_DOCS)
 endif()
 
 if(FSS_BUILD_SLIDES)
-    add_subdirectory(slides)
+    add_subdirectory(docs/slides)
+endif()
+
+# ----------------------------------------------------------------------------
+# tools/ — standalone Python tooling
+# ----------------------------------------------------------------------------
+
+if(EXISTS ${CMAKE_SOURCE_DIR}/tools/test_fss_compile.py)
+    find_program(JSONNET_EXE jsonnet)
+    if(JSONNET_EXE)
+        add_test(NAME fss_compile_tests
+                 COMMAND ${CMAKE_SOURCE_DIR}/tools/test_fss_compile.py
+                 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+    else()
+        message(STATUS "tools/test_fss_compile.py skipped — jsonnet not on PATH")
+    endif()
 endif()
 
 # ----------------------------------------------------------------------------
@@ -81,8 +184,12 @@ message(STATUS "  FSS_BUILD_EXAMPLES     : ${FSS_BUILD_EXAMPLES}")
 message(STATUS "  FSS_BUILD_DOCS         : ${FSS_BUILD_DOCS}")
 message(STATUS "  FSS_BUILD_SLIDES       : ${FSS_BUILD_SLIDES}")
 message(STATUS "  FSS_FETCH_SYSTEMC      : ${FSS_FETCH_SYSTEMC}")
+message(STATUS "  FSS_SYSTEMC_PATH       : ${FSS_SYSTEMC_PATH}")
+message(STATUS "  FSS_FETCH_CCI          : ${FSS_FETCH_CCI}")
 message(STATUS "  FSS_FETCH_QBOX         : ${FSS_FETCH_QBOX}")
 message(STATUS "  FSS_FETCH_FMI          : ${FSS_FETCH_FMI}")
+message(STATUS "  FMI_HEADERS_DIR        : ${FMI_HEADERS_DIR}")
+message(STATUS "  FMI_LS_BUS_HEADERS_DIR : ${FMI_LS_BUS_HEADERS_DIR}")
 message(STATUS "  FSS_FETCH_ZENOH        : ${FSS_FETCH_ZENOH}")
 message(STATUS "  FSS_FETCH_TINYCBOR     : ${FSS_FETCH_TINYCBOR}")
 message(STATUS "")

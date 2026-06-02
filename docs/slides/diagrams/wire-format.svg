@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 360" font-family="-apple-system, sans-serif">
+  <defs>
+    <marker id="wfA" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#34d399"/>
+    </marker>
+  </defs>
+
+  <!-- Headers -->
+  <text x="120" y="22" text-anchor="middle" fill="#bfdbfe" font-size="13" font-weight="700">in-memory carrier</text>
+  <text x="380" y="22" text-anchor="middle" fill="#fde68a" font-size="13" font-weight="700">on the wire</text>
+  <text x="640" y="22" text-anchor="middle" fill="#ddd6fe" font-size="13" font-weight="700">in-memory carrier</text>
+
+  <!-- Sender carrier (left) -->
+  <rect x="20" y="60" width="200" height="36" fill="#1e3a8a" stroke="#38bdf8" stroke-width="1.5" rx="4"/>
+  <text x="120" y="83" text-anchor="middle" fill="#bfdbfe" font-family="Menlo, monospace" font-size="11">40-byte header (5×u64)</text>
+
+  <rect x="20" y="100" width="200" height="36" fill="#581c87" stroke="#a78bfa" stroke-width="1.5" rx="4"/>
+  <text x="120" y="123" text-anchor="middle" fill="#ddd6fe" font-family="Menlo, monospace" font-size="11">data (your struct)</text>
+
+  <rect x="20" y="140" width="200" height="36" fill="#064e3b" stroke="#34d399" stroke-width="1.5" rx="4"/>
+  <text x="120" y="163" text-anchor="middle" fill="#a7f3d0" font-family="Menlo, monospace" font-size="11">meta (CBOR layout)</text>
+
+  <!-- First call: full wire -->
+  <text x="380" y="60" text-anchor="middle" fill="#fbbf24" font-size="11" font-weight="700">first call · full wire</text>
+  <rect x="290" y="70" width="180" height="22" fill="#1e3a8a" stroke="#38bdf8" stroke-width="1" rx="3"/>
+  <text x="380" y="85" text-anchor="middle" fill="#bfdbfe" font-family="Menlo, monospace" font-size="10">header (40)</text>
+  <rect x="290" y="92" width="180" height="22" fill="#581c87" stroke="#a78bfa" stroke-width="1" rx="3"/>
+  <text x="380" y="107" text-anchor="middle" fill="#ddd6fe" font-family="Menlo, monospace" font-size="10">data</text>
+  <rect x="290" y="114" width="180" height="22" fill="#064e3b" stroke="#34d399" stroke-width="1" rx="3"/>
+  <text x="380" y="129" text-anchor="middle" fill="#a7f3d0" font-family="Menlo, monospace" font-size="10">meta (CBOR — once)</text>
+
+  <!-- Subsequent: compact wire -->
+  <text x="380" y="170" text-anchor="middle" fill="#34d399" font-size="11" font-weight="700">subsequent calls · compact wire</text>
+  <rect x="290" y="180" width="180" height="22" fill="#1e3a8a" stroke="#38bdf8" stroke-width="1" rx="3"/>
+  <text x="380" y="195" text-anchor="middle" fill="#bfdbfe" font-family="Menlo, monospace" font-size="10">header (40, meta_size = 0)</text>
+  <rect x="290" y="202" width="180" height="22" fill="#581c87" stroke="#a78bfa" stroke-width="1" rx="3"/>
+  <text x="380" y="217" text-anchor="middle" fill="#ddd6fe" font-family="Menlo, monospace" font-size="10">data</text>
+
+  <!-- Receiver carrier (right) — pre-allocated, reused -->
+  <rect x="540" y="60" width="200" height="36" fill="#312e81" stroke="#818cf8" stroke-width="1.5" rx="4"/>
+  <text x="640" y="83" text-anchor="middle" fill="#e0e7ff" font-family="Menlo, monospace" font-size="11">40-byte header</text>
+
+  <rect x="540" y="100" width="200" height="36" fill="#581c87" stroke="#a78bfa" stroke-width="1.5" rx="4"/>
+  <text x="640" y="123" text-anchor="middle" fill="#ddd6fe" font-family="Menlo, monospace" font-size="11">data (overwritten in place)</text>
+
+  <rect x="540" y="140" width="200" height="36" fill="#064e3b" stroke="#34d399" stroke-width="1.5" rx="4"/>
+  <text x="640" y="156" text-anchor="middle" fill="#a7f3d0" font-family="Menlo, monospace" font-size="11">meta (cached by id —</text>
+  <text x="640" y="170" text-anchor="middle" fill="#a7f3d0" font-family="Menlo, monospace" font-size="11">decoded once, reused forever)</text>
+
+  <!-- to_wire arrow -->
+  <line x1="225" y1="118" x2="285" y2="103" stroke="#34d399" stroke-width="1.5" marker-end="url(#wfA)"/>
+  <text x="255" y="98" text-anchor="middle" fill="#a7f3d0" font-family="Menlo, monospace" font-size="10">to_wire</text>
+
+  <line x1="225" y1="120" x2="285" y2="213" stroke="#34d399" stroke-width="1.5" marker-end="url(#wfA)"/>
+  <text x="255" y="160" text-anchor="middle" fill="#34d399" font-family="Menlo, monospace" font-size="10">to_wire_compact</text>
+
+  <!-- from_wire arrows -->
+  <line x1="475" y1="103" x2="535" y2="118" stroke="#a78bfa" stroke-width="1.5" marker-end="url(#wfA)"/>
+  <text x="505" y="98" text-anchor="middle" fill="#ddd6fe" font-family="Menlo, monospace" font-size="10">from_wire</text>
+
+  <line x1="475" y1="213" x2="535" y2="120" stroke="#a78bfa" stroke-width="1.5" marker-end="url(#wfA)"/>
+  <text x="505" y="160" text-anchor="middle" fill="#a78bfa" font-family="Menlo, monospace" font-size="10">load_from_wire</text>
+
+  <!-- Footer -->
+  <text x="380" y="265" text-anchor="middle" fill="#fde68a" font-size="12" font-weight="700">First call</text>
+  <text x="380" y="282" text-anchor="middle" fill="#cbd5e1" font-size="11">sender memcpy's header + data + meta · receiver decodes meta CBOR · caches layout by id</text>
+
+  <text x="380" y="312" text-anchor="middle" fill="#34d399" font-size="12" font-weight="700">Every subsequent call</text>
+  <text x="380" y="329" text-anchor="middle" fill="#cbd5e1" font-size="11">sender writes <tspan font-family="Menlo, monospace" font-size="10">meta_size = 0</tspan> · meta region omitted · receiver looks up cached layout · pre-allocated buffer reused</text>
+  <text x="380" y="346" text-anchor="middle" fill="#94a3b8" font-size="10" font-style="italic">no malloc, no decode, just memcpy of header + data</text>
+</svg>

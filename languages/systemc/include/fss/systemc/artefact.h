@@ -1,0 +1,509 @@
+/*
+ * fss/systemc/artefact.h — SystemC binding's artefact wrapper.
+ *
+ * Turns a sc_module class into an FSS-deployable artefact per the
+ * artefact ABI convention in docs/spec/05-abi-conventions.md.  One
+ * instance per loaded module: owns the SystemC kernel thread, walks
+ * the SystemC hierarchy under top_ on get_endpoint(local_name), and
+ * auto-wraps the discovered TLM target socket as an FSS endpoint
+ * speaking the TLM carrier (known_carriers/tlm/).
+ *
+ * Lifecycle (carrier-driven, increment 1.5):
+ *   fss_create       → constructs Module top(name) on the kernel thread,
+ *                      then parks: the bind window is open.  Host thread
+ *                      BLOCKS until top is constructed (constructed_ set).
+ *   get_endpoint     → resolves the constructed hierarchy (sc_find_object
+ *                      is safe pre-sc_start over the constructed tree).
+ *                      get_endpoint("fss/sim") returns a binding-provided
+ *                      standard control port; no model involvement needed.
+ *   send("fss/sim", sim::event{Started}) → closes the bind window:
+ *                      sc_start(SC_ZERO_TIME) completes elaboration, then
+ *                      sc_start() runs the kernel.  Host BLOCKS until
+ *                      elaboration is done (elaborated_ set).
+ *   send("fss/sim", sim::event{Stopped}) → signals stop without destroy.
+ *   fss_destroy      → signals stop (idempotent); joins kernel thread.
+ *
+ * Each DLL statically embeds its own SystemC and is loaded RTLD_LOCAL,
+ * so sc_curr_simcontext is per-DLL.  TLM b_transport is called directly
+ * on the target socket's fw interface from the wrapper's dispatch
+ * SC_THREAD; the keep-alive SC_THREAD keeps the kernel running deltas
+ * so cross-thread notifies from the host's send() are picked up
+ * promptly.
+ *
+ * Endpoint discovery: get_endpoint("local_name") builds the full path
+ * top_->name() + "." + local_name, calls sc_find_object, and
+ * dynamic_casts to tlm::tlm_base_target_socket_b<32>*.  On success
+ * caches and returns a stable fss_endpoint_t *; on failure returns
+ * nullptr.  Currently TLM target sockets only — other endpoint kinds
+ * (initiator sockets, sc_signal) will be added as the corresponding
+ * protocols are wired in.
+ */
+#ifndef FSS_SYSTEMC_ARTEFACT_H
+#define FSS_SYSTEMC_ARTEFACT_H
+
+#include <systemc>
+#include <tlm>
+
+#include <cci_configuration>
+#include <cci/utils/broker.h>
+
+#include "fss/endpoint.h"
+#include "fss/known_carriers/tlm_id.h"   /* generated: FSS_TLM_ID / FSS_TLM_META */
+#include "fss/c/meta.h"                  /* Path-B: resolve fields by qname */
+#include "fss/core_protocols/bind.h"     /* generated: FSS_BIND_ID */
+#include "fss/core_protocols/sim.h"      /* generated: FSS_SIM_ID */
+#include <cstring>
+
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <exception>
+#include <functional>
+#include <iostream>
+#include <mutex>
+#include <string>
+#include <thread>
+
+namespace fss::systemc {
+
+template <class Module>
+class artefact {
+public:
+    using stop_fn      = std::function<void()>;
+    using configure_fn = std::function<stop_fn(Module &)>;
+
+    explicit artefact(const char  *name,
+                      configure_fn configure = nullptr)
+        : name_(name ? name : "fss_module"),
+          configure_(std::move(configure))
+    {
+        kernel_ = std::thread([this]() { run(); });
+
+        /* Block until the kernel thread has constructed Module and run
+         * configure.  After this the bind window is open: sc_find_object
+         * over the constructed hierarchy is safe, and endpoints can be
+         * resolved.  Elaboration is deferred until start(). */
+        std::unique_lock<std::mutex> lk(mu_);
+        construct_cv_.wait(lk, [this] { return constructed_; });
+    }
+
+    ~artefact()
+    {
+        signal_stop();
+        if (kernel_.joinable())
+            kernel_.join();
+        for (auto &e : endpoints_)
+            if (e.cache) fss_meta_cache_destroy(e.cache);
+    }
+
+    artefact(const artefact &)            = delete;
+    artefact &operator=(const artefact &) = delete;
+
+    /*
+     * Walk the SystemC hierarchy under top_ to find local_name
+     * (e.g. "socket" or "mem.socket"), wrap the discovered TLM target
+     * socket as an FSS endpoint, cache and return a stable pointer.
+     * Returns nullptr if not found or not a TLM target socket.
+     *
+     * "fss/sim" is a standard control port provided by the binding
+     * (not model-provided); it is returned on first call and cached.
+     * Any other reserved "fss/" name returns nullptr (advertised by
+     * presence — null means unsupported, per the spec).
+     *
+     * Called in the bind window (after construction, before start()).
+     * Thread-safe w.r.t. the parked kernel thread: discovery uses
+     * sc_find_object over the constructed hierarchy, valid pre-elaboration.
+     */
+    fss_endpoint_t *get_endpoint(const char *local_name)
+    {
+        if (!local_name) return nullptr;
+
+        /* Standard control port: fss/sim (binding-provided, not model). */
+        if (std::strcmp(local_name, "fss/sim") == 0) {
+            if (!sim_port_ready_) {
+                sim_port_.owner            = this;
+                sim_port_.endpoint.self    = &sim_port_;
+                sim_port_.endpoint.receive = &artefact::sim_receive;
+                sim_port_.endpoint.peer    = nullptr;
+                sim_port_ready_            = true;
+            }
+            return &sim_port_.endpoint;
+        }
+
+        /* Cache lookup. */
+        for (auto &e : endpoints_) {
+            if (e.name == local_name) return &e.endpoint;
+        }
+
+        /* Build full hierarchical path. */
+        if (!top_) return nullptr;
+        std::string full_path = std::string(top_->name()) + "." + local_name;
+
+        /* Walk the hierarchy. */
+        sc_core::sc_object *obj = sc_core::sc_find_object(full_path.c_str());
+        if (!obj) return nullptr;
+
+        /* Currently TLM target sockets only. */
+        auto *tgt = dynamic_cast<tlm::tlm_base_target_socket_b<32> *>(obj);
+        if (!tgt) return nullptr;
+
+        /* Create endpoint_entry and cache it. */
+        endpoints_.emplace_back();
+        auto &e = endpoints_.back();
+        e.name             = local_name;
+        e.fw_if            = &tgt->get_base_interface();
+        e.owner            = this;
+        e.cache            = fss_meta_cache_create();
+        e.endpoint.self    = &e;
+        e.endpoint.receive = &artefact::endpoint_receive;
+        e.endpoint.peer    = nullptr;
+
+        return &e.endpoint;
+    }
+
+    /* Close the bind window: signal the kernel to elaborate + run, and
+     * block until elaboration is complete (so subsequent sends are valid). */
+    void start()
+    {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            started_ = true;
+        }
+        start_cv_.notify_all();
+        std::unique_lock<std::mutex> lk(mu_);
+        elaborated_cv_.wait(lk, [this] { return elaborated_; });
+    }
+
+private:
+    /* One request pushed by the host thread, drained by dispatch_thread. */
+    struct request {
+        tlm::tlm_fw_transport_if<> *fw_if;
+        tlm::tlm_generic_payload   *gp;
+        std::mutex                 *mu;
+        std::condition_variable    *cv;
+        bool                       *done;
+    };
+
+    struct endpoint_entry {
+        std::string                  name;
+        fss_endpoint_t               endpoint;
+        tlm::tlm_fw_transport_if<>  *fw_if = nullptr;  /* resolved fw interface */
+        artefact                    *owner = nullptr;   /* back-pointer to wrapper */
+        fss_meta_cache_t            *cache = nullptr;    /* (id,qname)→offset, foreign carriers */
+    };
+
+    /* Static receive callback: self is endpoint_entry *. */
+    static void endpoint_receive(void *self, fss_carrier_t *carrier)
+    {
+        auto *entry = static_cast<endpoint_entry *>(self);
+        if (!entry || !carrier) return;
+        if (carrier->id == FSS_BIND_ID) {
+            /* Control carrier: bind notification.  Increment 1 installs the
+             * mechanism only; the announced-peer-id payload is unused until
+             * increment 2.  Never dispatched as TLM. */
+            return;
+        }
+        if (!entry->fw_if || !entry->owner || !carrier->data_ptr) return;
+
+        auto *art = entry->owner;
+
+        tlm::tlm_generic_payload  local;   /* used only on the foreign path */
+        tlm::tlm_generic_payload *gp;      /* what we dispatch */
+
+        uint8_t *data            = nullptr;
+        uint32_t off_status      = 0;
+        uint32_t off_dmi         = 0;
+        bool     write_back_stat = false;
+        bool     have_dmi        = false;
+
+        if (carrier->id == FSS_TLM_ID) {
+            /* PATH 1 (fast): in-proc TLM — data_ptr IS a live generic payload.
+             * static_cast and dispatch it directly: no copy, no field walk, no
+             * write-back (the response is set on the real gp, which the sender
+             * shares).  FSS reduces to this one compare + cast. */
+            gp = static_cast<tlm::tlm_generic_payload *>(carrier->data_ptr);
+        } else {
+            /* Foreign carrier: resolve the txn:: fields from the meta by qname,
+             * cached by (id,qname) — cache hit = path 3, miss = path 4 — then
+             * eager-populate a vanilla payload (copy the scalar header, alias
+             * the data pointer).  Reject if the meta is absent or a required
+             * field isn't there; never reinterpret unknown bytes. */
+            if (!carrier->meta_ptr) return;
+            data = static_cast<uint8_t *>(carrier->data_ptr);
+            const void *m = carrier->meta_ptr; uint64_t ml = carrier->meta_size;
+            auto *cache = entry->cache;
+            uint32_t off_cmd, off_addr, off_len, off_data, sz;
+            if (!fss_meta_resolve(cache, carrier->id, m, ml, "txn::Command",   &off_cmd,  &sz) ||
+                !fss_meta_resolve(cache, carrier->id, m, ml, "txn::Address64", &off_addr, &sz) ||
+                !fss_meta_resolve(cache, carrier->id, m, ml, "txn::Length32",  &off_len,  &sz) ||
+                !fss_meta_resolve(cache, carrier->id, m, ml, "txn::Data",      &off_data, &sz)) {
+                return;                       /* required field absent — reject */
+            }
+            write_back_stat = fss_meta_resolve(cache, carrier->id, m, ml, "txn::Status", &off_status, &sz) != 0;
+
+            uint32_t command = 0, length = 0;
+            uint64_t address = 0;
+            uint8_t *payload = nullptr;
+            std::memcpy(&command, data + off_cmd,  sizeof(command));
+            std::memcpy(&address, data + off_addr, sizeof(address));
+            std::memcpy(&length,  data + off_len,  sizeof(length));
+            std::memcpy(&payload, data + off_data, sizeof(payload));
+
+            local.set_command(static_cast<tlm::tlm_command>(command)); /* 0/1/2 map exactly */
+            local.set_address(address);
+            local.set_data_ptr(payload);            /* alias — no payload copy */
+            local.set_data_length(length);
+
+            /* Optional fields: populate when present, use sensible defaults otherwise. */
+            uint32_t off_sw, off_be, off_be_len;
+            bool have_sw     = fss_meta_resolve(cache, carrier->id, m, ml, "txn::StreamingWidth",   &off_sw,     &sz) != 0;
+            bool have_be     = fss_meta_resolve(cache, carrier->id, m, ml, "txn::ByteEnable",       &off_be,     &sz) != 0;
+            bool have_be_len = fss_meta_resolve(cache, carrier->id, m, ml, "txn::ByteEnableLength", &off_be_len, &sz) != 0;
+            have_dmi         = fss_meta_resolve(cache, carrier->id, m, ml, "txn::DmiAllowed",       &off_dmi,    &sz) != 0;
+            /* tlm::GpOption is not resolved: it has no meaning on b_transport. */
+
+            if (have_sw) {
+                uint32_t sw = 0; std::memcpy(&sw, data + off_sw, sizeof(sw));
+                local.set_streaming_width(sw);
+            } else {
+                local.set_streaming_width(length);
+            }
+
+            if (have_be && have_be_len) {
+                uint32_t be_len = 0; std::memcpy(&be_len, data + off_be_len, sizeof(be_len));
+                uint8_t *be_ptr = nullptr; std::memcpy(&be_ptr, data + off_be, sizeof(be_ptr));
+                local.set_byte_enable_ptr(be_len ? be_ptr : nullptr);
+                local.set_byte_enable_length(be_len);
+            } else {
+                local.set_byte_enable_ptr(nullptr);
+                local.set_byte_enable_length(0);
+            }
+
+            if (have_dmi) {
+                uint8_t dv = 0; std::memcpy(&dv, data + off_dmi, sizeof(dv));
+                local.set_dmi_allowed(dv != 0);
+            } else {
+                local.set_dmi_allowed(false);
+            }
+            local.set_response_status(tlm::TLM_INCOMPLETE_RESPONSE);
+            gp = &local;
+        }
+
+        /* Dispatch gp on the kernel thread (cross-kernel hop), wait for it. */
+        std::mutex              cm;
+        std::condition_variable cv;
+        bool                    done = false;
+
+        request r{ entry->fw_if, gp, &cm, &cv, &done };
+        {
+            std::lock_guard<std::mutex> lk(art->queue_mu_);
+            art->queue_.push_back(r);
+        }
+        /* Delta-cycle notify wakes the dispatch SC_THREAD on the kernel side;
+         * the keep-alive SC_THREAD keeps the kernel running deltas so the
+         * notify is picked up promptly. */
+        art->work_event_->notify(sc_core::SC_ZERO_TIME);
+
+        {
+            std::unique_lock<std::mutex> lk(cm);
+            cv.wait(lk, [&done] { return done; });
+        }
+
+        if (write_back_stat) {
+            int32_t st = static_cast<int32_t>(gp->get_response_status());
+            std::memcpy(data + off_status, &st, sizeof(st));
+        }
+        if (have_dmi) {
+            uint8_t d = gp->is_dmi_allowed() ? 1 : 0;
+            std::memcpy(data + off_dmi, &d, sizeof(d));
+        }
+    }
+
+    /* --- fss/sim standard control port ----------------------------------- */
+
+    /* Minimal struct whose address serves as the endpoint's self pointer.
+     * Kept separate from endpoint_entry to avoid confusion with data endpoints. */
+    struct sim_port {
+        fss_endpoint_t  endpoint;
+        artefact       *owner = nullptr;
+    };
+
+    /* Static receive callback for the fss/sim control port.
+     * self is sim_port *.  Dispatches lifecycle events:
+     *   EventCode 2 (Started) → start(): elaborate + run.
+     *   EventCode 5 (Stopped) → signal_stop(): stop without destroy.
+     * EventCode values from sim::EventCode.allowed_values in
+     * atoms/sim/EventCode.libsonnet; not emitted by fss_compile.py. */
+    static void sim_receive(void *self, fss_carrier_t *carrier)
+    {
+        auto *sp = static_cast<sim_port *>(self);
+        if (!sp || !sp->owner || !carrier) return;
+        if (carrier->id != FSS_SIM_ID || !carrier->data_ptr) return;
+
+        uint32_t code = 0;
+        /* EventCode is at byte_offset 0, size 4 (see core_protocols/sim-events/event.jsonnet). */
+        std::memcpy(&code, static_cast<uint8_t *>(carrier->data_ptr), sizeof(code));
+
+        if (code == 2)      /* sim::EventCode::Started */
+            sp->owner->start();
+        else if (code == 5) /* sim::EventCode::Stopped */
+            sp->owner->signal_stop();
+    }
+
+    /* Signal the kernel to stop, without destroying.  Idempotent:
+     * stop_flag_ is atomic; calling twice is harmless.  Also unblocks
+     * run() if it is still parked in the bind window. */
+    void signal_stop()
+    {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_flag_.store(true, std::memory_order_release);
+            started_ = true;   /* unblock run() if still parked in the bind window */
+        }
+        start_cv_.notify_all();
+        if (work_event_)
+            work_event_->notify(sc_core::SC_ZERO_TIME);
+    }
+
+    /* --- kernel thread ---------------------------------------------------- */
+
+    /* Small sc_module that owns the dispatch + keep-alive SC_THREADs and
+     * the shared sc_event.  Constructed in run() alongside Module top. */
+    struct wrapper_hub : sc_core::sc_module {
+        sc_core::sc_event   work_event;
+        artefact           *owner;
+
+        SC_HAS_PROCESS(wrapper_hub);
+        explicit wrapper_hub(sc_core::sc_module_name n, artefact *a)
+            : sc_core::sc_module(n), owner(a)
+        {
+            SC_THREAD(dispatch_thread);
+            SC_THREAD(keep_alive_thread);
+        }
+
+        void dispatch_thread()
+        {
+            while (true) {
+                wait(work_event);
+
+                if (owner->stop_flag_.load(std::memory_order_acquire)) {
+                    sc_core::sc_stop();
+                    return;
+                }
+
+                std::deque<request> local;
+                {
+                    std::lock_guard<std::mutex> lk(owner->queue_mu_);
+                    local.swap(owner->queue_);
+                }
+                for (auto &r : local) {
+                    sc_core::sc_time delay = sc_core::SC_ZERO_TIME;
+                    r.fw_if->b_transport(*r.gp, delay);
+                    {
+                        std::lock_guard<std::mutex> lk(*r.mu);
+                        *r.done = true;
+                    }
+                    r.cv->notify_all();
+                }
+            }
+        }
+
+        void keep_alive_thread()
+        {
+            while (!owner->stop_flag_.load(std::memory_order_acquire)) {
+                wait(sc_core::sc_time(1, sc_core::SC_MS));
+            }
+            work_event.notify(sc_core::SC_ZERO_TIME);
+        }
+    };
+
+    void run() noexcept
+    {
+        try {
+            cci::cci_register_broker(new cci_utils::broker("global_broker"));
+
+            Module top(name_.c_str());
+
+            wrapper_hub hub("_fss_hub", this);
+            work_event_ = &hub.work_event;
+
+            stop_fn local_stop;
+            if (configure_) local_stop = configure_(top);
+
+            /* Bind window: publish top_, signal host.  Do NOT elaborate yet. */
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                top_         = &top;
+                stop_kernel_ = std::move(local_stop);
+                constructed_ = true;
+            }
+            construct_cv_.notify_all();
+
+            /* Wait for the host to close the bind window via fss_start (or for
+             * destruction before start). */
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                start_cv_.wait(lk, [this] {
+                    return started_ || stop_flag_.load(std::memory_order_acquire);
+                });
+            }
+            if (!stop_flag_.load(std::memory_order_acquire)) {
+                sc_core::sc_start(sc_core::SC_ZERO_TIME);   /* complete elaboration */
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    elaborated_ = true;
+                }
+                elaborated_cv_.notify_all();
+                sc_core::sc_start();                        /* run until sc_stop */
+            }
+
+        } catch (const sc_core::sc_report &e) {
+            std::cerr << "[fss::systemc] sc_report: " << e.what() << "\n";
+        } catch (const std::exception &e) {
+            std::cerr << "[fss::systemc] exception: " << e.what() << "\n";
+        }
+        /* Ensure host is never left blocking on either cv. */
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            constructed_ = true;
+            elaborated_  = true;
+        }
+        construct_cv_.notify_all();
+        elaborated_cv_.notify_all();
+    }
+
+    /* --- state ------------------------------------------------------------ */
+
+    std::string                 name_;
+    configure_fn                configure_;
+    stop_fn                     stop_kernel_;
+
+    /* Set in run() before constructed_ is set; read-only afterwards. */
+    Module                     *top_        = nullptr;
+    sc_core::sc_event          *work_event_ = nullptr;
+
+    /* Shared dispatch queue (host thread pushes, kernel thread drains). */
+    std::deque<request>         queue_;
+    std::mutex                  queue_mu_;
+    std::atomic<bool>           stop_flag_{false};
+
+    /* Endpoint cache; deque for stable element addresses. */
+    std::deque<endpoint_entry>  endpoints_;
+
+    /* fss/sim standard control port (binding-provided). */
+    sim_port                    sim_port_{};
+    bool                        sim_port_ready_ = false;
+
+    std::thread                 kernel_;
+    std::mutex                  mu_;
+    std::condition_variable     construct_cv_;
+    bool                        constructed_ = false;
+    bool                        started_     = false;
+    bool                        elaborated_  = false;
+    std::condition_variable     start_cv_;
+    std::condition_variable     elaborated_cv_;
+};
+
+} // namespace fss::systemc
+
+#endif

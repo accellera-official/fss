@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 240" font-family="-apple-system, sans-serif">
+  <defs>
+    <marker id="dispArrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="dispArrow2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#a78bfa"/>
+    </marker>
+  </defs>
+
+  <!-- Sender side -->
+  <rect x="20" y="20" width="220" height="60" fill="#0f172a" stroke="#38bdf8" stroke-width="1.5" rx="6"/>
+  <text x="130" y="45" text-anchor="middle" fill="#bfdbfe" font-size="14" font-weight="700">Sender</text>
+  <text x="130" y="65" text-anchor="middle" fill="#cbd5e1" font-family="Menlo, monospace" font-size="11">builds tlm-fields layout</text>
+
+  <rect x="20" y="115" width="220" height="60" fill="#1e3a8a" stroke="#38bdf8" stroke-width="1.5" rx="6"/>
+  <text x="130" y="138" text-anchor="middle" fill="#bfdbfe" font-family="Menlo, monospace" font-size="12">FNV-1a-64</text>
+  <text x="130" y="160" text-anchor="middle" fill="#fbbf24" font-family="Menlo, monospace" font-size="14" font-weight="700">0x85776dcc088f370f</text>
+
+  <line x1="130" y1="80" x2="130" y2="113" stroke="#38bdf8" stroke-width="2" marker-end="url(#dispArrow)"/>
+
+  <!-- Equal sign -->
+  <text x="360" y="155" text-anchor="middle" fill="#34d399" font-size="48" font-weight="800">=</text>
+
+  <!-- Receiver side -->
+  <rect x="480" y="20" width="220" height="60" fill="#0f172a" stroke="#a78bfa" stroke-width="1.5" rx="6"/>
+  <text x="590" y="45" text-anchor="middle" fill="#ddd6fe" font-size="14" font-weight="700">Receiver</text>
+  <text x="590" y="65" text-anchor="middle" fill="#cbd5e1" font-family="Menlo, monospace" font-size="11">builds tlm-fields layout</text>
+
+  <rect x="480" y="115" width="220" height="60" fill="#581c87" stroke="#a78bfa" stroke-width="1.5" rx="6"/>
+  <text x="590" y="138" text-anchor="middle" fill="#ddd6fe" font-family="Menlo, monospace" font-size="12">FNV-1a-64</text>
+  <text x="590" y="160" text-anchor="middle" fill="#fbbf24" font-family="Menlo, monospace" font-size="14" font-weight="700">0x85776dcc088f370f</text>
+
+  <line x1="590" y1="80" x2="590" y2="113" stroke="#a78bfa" stroke-width="2" marker-end="url(#dispArrow2)"/>
+
+  <!-- Hot path note -->
+  <rect x="170" y="200" width="380" height="34" fill="#064e3b" stroke="#34d399" stroke-width="1.5" rx="6"/>
+  <text x="360" y="222" text-anchor="middle" fill="#a7f3d0" font-family="Menlo, monospace" font-size="13" font-weight="600">if (req-&gt;id == known_id) { cast directly }</text>
+</svg>

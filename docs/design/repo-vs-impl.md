@@ -1,0 +1,106 @@
+# FSS — current state (as of 2026-05-29)
+
+**This is the active status pointer for the FSS reference repo.**  Detailed design notes follow in `repo-vs-impl.md`, `open-issues.md`, and the spec at `docs/spec/`.
+
+## Where the codebase is
+
+- **Spec**: `docs/spec/` (7 flat files: README + `01-carrier.md` through `06-conformance.md`).  Normative.
+- **Atoms**: `atoms/` (top-level).  4 namespaces: `fss::`, `txn::`, `config::`, `sim::`.  Each atom is a Jsonnet data record (`*.libsonnet`).
+- **Carrier shapes**:
+  - `known_carriers/` — externally-defined protocols where FSS just packages the carrier.  Currently: `tlm/transaction.jsonnet` (IEEE 1666.1).
+  - `core_protocols/` — FSS-defined protocols.  Currently: `config/param_request.jsonnet`, `sim-events/event.jsonnet`.
+- **Tooling**: `tools/fss_compile.py` resolves a carrier shape to the canonical CBOR meta and computes the FNV-1a-64 carrier id.  Standalone.
+- **Code**: `abi/` (header-only C ABI: carrier, endpoint, transport_abi, artefact_abi); `transports/inproc/` (in-process transport); `languages/systemc/` (SystemC artefact wrapper).  ctest 2/2 green.
+
+## Normative carrier ids (working candidate)
+
+Computed by `tools/fss_compile.py`:
+
+| Carrier shape           | Id                  |
+|-------------------------|---------------------|
+| `tlm::transaction`      | `13d97810204b1b55`  |
+| `config::param_request` | `67d37ad83d4c4206`  |
+| `sim::event`            | `2b40a044b78453c3`  |
+| `fss::bind`             | `a77eea52894cb077`  |
+
+Hash function `FNV-1a-64` is the working candidate; subject to change before standardisation, at which point the ids change with it.
+
+## Open work blocks (substantial)
+
+1. Hand-written accessors are the intended approach for C bindings.  The guard to add is a test that checks each binding's field offsets against `fss_compile.py` output.
+2. Carrier-id validation in dispatch (receivers should check `carrier->id` before dispatching).
+3. Simulation-lifecycle protocol design — multi-message phase choreography for `sim-events`; needs psystemc support for mid-elaboration pause.
+4. Wire transports — currently only in-process; zenoh and FMI-binary are next.
+5. Typed `config::ParamValue` shapes (currently opaque bytes; typed shapes deferred to a sub-meta).
+6. Multi-artefact-per-library hook (`fss_artefact_manifest()` forward-compat).
+
+---
+
+# What goes in the FSS standard vs everywhere else
+
+Concrete answer to "if I clone the standard, what's in it?"
+
+## The standard (tiny, slow, normative)
+
+```
+spec/                  ★ NORMATIVE — 7 markdown files (01-carrier … 06-conformance)
+atoms/core/            ★ NORMATIVE — the core:: namespace (Extensions; the reserved namespace)
+```
+
+The normative core is the carrier mechanism, the CDDL flat-layout
+profile, the atom-definition shape + qname convention, protocol identity
+(the canonical-meta hash + sub-meta exclusion), and the `core::` reserved
+namespace.  ~670 lines of spec plus a one-atom namespace.  It depends on
+RFC 8610 (CDDL) and RFC 8949 (CBOR); it invents no schema or wire format
+of its own.
+
+Everything below depends on the standard; the standard depends on
+nothing.  That asymmetry is what makes it a standard.
+
+## Atom registries (semantics, evolve independently)
+
+The atom namespaces beyond `fss::` (`txn::`, `config::`, `sim::`, and
+any community namespace) are catalogues of named field shapes.  They use
+the normative atom shape but are not themselves frozen — anyone may
+publish a namespace.  This repo curates a few; it is not authoritative
+over all of them.
+
+## Carrier shapes (compositions)
+
+- `known_carriers/<name>/` — externally-defined protocols where FSS only
+  packages the carrier shape + magic id (e.g. `tlm/` for IEEE 1666.1).
+- `core_protocols/<name>/` — FSS-defined protocols where FSS owns both the
+  shape and the behavioural spec (`config/`, `sim-events/`).
+
+Each is a Jsonnet composition over atoms plus a `README.md` (atom table,
+Mermaid sequence diagrams, prose).  Two ends of a binding compile the
+same composition independently and compute the same id — no registry
+exchange, no negotiation.
+
+## Tooling
+
+- `tools/fss_compile.py` — resolves a composition via `jsonnet`, builds
+  the canonical CBOR meta, applies the sub-meta exclusion, computes the
+  carrier id.  Standalone reference compiler.
+- `transport/gen-typed-c/` — Rust CDDL→C codegen; removed (in git history), codegen deferred indefinitely (open issue #10).  Hand-written accessors are the intended approach.
+
+## Runtime / transports / language bindings
+
+- `abi/` — normative C ABI for the binary-loader transport family
+  (carrier, endpoint, transport vtable, artefact entry points).
+- `transports/<name>/` — one per wire (in-proc today; Zenoh,
+  FMI-binary next).
+- `languages/<lang>/` — one per language binding (SystemC
+  today; Rust, Python, FMI next).
+
+Languages and transports never see each other; both are clients of the
+C ABI.  A network transport reaches an artefact via a process runner
+that consumes it through the in-proc ABI and forwards carriers over the
+wire — so cross-process variation does not multiply per-language work.
+
+## Property worth keeping
+
+The normative core is small and stays small.  Atom registries, carrier
+shapes, codegen, and transport glue all move at their own pace outside
+it.  Keep that boundary sharp: if something changes often, it does not
+belong in the normative core.

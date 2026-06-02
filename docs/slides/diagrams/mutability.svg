@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 240" font-family="-apple-system, sans-serif">
+  <defs>
+    <marker id="mArrow1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="mArrow2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#a78bfa"/>
+    </marker>
+  </defs>
+
+  <!-- Lifelines -->
+  <line x1="60"  y1="38" x2="60"  y2="220" stroke="#475569" stroke-width="1" stroke-dasharray="3,3"/>
+  <line x1="290" y1="38" x2="290" y2="220" stroke="#475569" stroke-width="1" stroke-dasharray="3,3"/>
+
+  <!-- Header boxes -->
+  <rect x="15"  y="10" width="90" height="32" fill="#1e3a8a" stroke="#38bdf8" rx="4"/>
+  <text x="60"  y="32" text-anchor="middle" fill="#bfdbfe" font-size="13" font-weight="700">initiator</text>
+
+  <rect x="245" y="10" width="90" height="32" fill="#581c87" stroke="#a78bfa" rx="4"/>
+  <text x="290" y="32" text-anchor="middle" fill="#ddd6fe" font-size="13" font-weight="700">target</text>
+
+  <!-- Request arrow -->
+  <line x1="60"  y1="68" x2="285" y2="68" stroke="#38bdf8" stroke-width="2" marker-end="url(#mArrow1)"/>
+  <text x="172" y="60" text-anchor="middle" fill="#cbd5e1" font-family="Menlo, monospace" font-size="12">carrier req</text>
+
+  <!-- Mutation note -->
+  <rect x="200" y="85" width="135" height="65" fill="#064e3b" stroke="#34d399" stroke-width="1.5" rx="4"/>
+  <text x="267" y="105" text-anchor="middle" fill="#a7f3d0" font-size="12" font-weight="700">mutate fields:</text>
+  <text x="267" y="123" text-anchor="middle" fill="#cbd5e1" font-family="Menlo, monospace" font-size="11">status</text>
+  <text x="267" y="140" text-anchor="middle" fill="#cbd5e1" font-family="Menlo, monospace" font-size="11">data buffer</text>
+
+  <!-- Return arrow -->
+  <line x1="285" y1="180" x2="65" y2="180" stroke="#a78bfa" stroke-width="2" marker-end="url(#mArrow2)"/>
+  <text x="172" y="172" text-anchor="middle" fill="#cbd5e1" font-family="Menlo, monospace" font-size="12">return</text>
+
+  <!-- Sees mutations -->
+  <text x="60"  y="208" text-anchor="middle" fill="#a7f3d0" font-size="12" font-style="italic">sees mutations</text>
+</svg>

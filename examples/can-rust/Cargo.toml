@@ -1,0 +1,16 @@
+[package]
+name = "can_target"
+version = "0.1.0"
+edition = "2021"
+description = "Clean, FSS-independent CAN target model (Rust)"
+publish = false
+
+# No dependencies: a standalone, offline-buildable corpus model.
+
+[lib]
+name = "can_target"
+path = "src/lib.rs"
+
+[[bin]]
+name = "can_target_selftest"
+path = "src/main.rs"

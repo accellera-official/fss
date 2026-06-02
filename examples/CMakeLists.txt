@@ -1,35 +1,32 @@
-# Top-level examples switchboard.  Each subdirectory has its own
-# CMakeLists.txt that declares its dependencies; we only descend into
-# one if its dependencies are available.
+# Active examples.
 
-add_subdirectory(in-proc-plugin)
+add_subdirectory(harness_sc_only)
 
-if(FSS_FETCH_ZENOH)
-    add_subdirectory(tlm-pingpong)
+if(TARGET fss_inproc)
+    add_subdirectory(fss_load_probe)
 else()
-    message(STATUS "examples/tlm-pingpong skipped — set FSS_FETCH_ZENOH=ON to enable")
+    message(STATUS "examples/fss_load_probe skipped — fss_inproc not built")
 endif()
 
-if(FSS_FETCH_SYSTEMC OR FSS_FETCH_QBOX)
-    add_subdirectory(qbox-systemc)
+if(FSS_FETCH_SYSTEMC OR TARGET systemc)
+    add_subdirectory(fss_sc_spi_memory)
 else()
-    message(STATUS "examples/qbox-systemc skipped — set FSS_FETCH_SYSTEMC=ON to enable")
+    message(STATUS "examples/fss_sc_spi_memory skipped — set FSS_FETCH_SYSTEMC=ON to enable")
 endif()
 
-if(FSS_FETCH_FMI)
-    add_subdirectory(fmi-binary)
+# Clean, FSS-independent CAN corpus: the same CAN shape (id + payload) in
+# four languages, none aware of the others.  An FSS federation wires them
+# together later; each must run standalone first.  Naming: can-<lang>/.
+#   can-fmi/     FMI 3.0 / LS-BUS CAN (initiator + target + importer harness)
+#   can-systemc/ SystemC CAN (initiator + target + sc_main harness)
+#   can-python/  Python CAN target + self-test
+#   can-rust/    Rust CAN target crate + self-test
+if(FMI_HEADERS_DIR AND FMI_LS_BUS_HEADERS_DIR)
+    add_subdirectory(can-fmi)
 else()
-    message(STATUS "examples/fmi-binary skipped — set FSS_FETCH_FMI=ON to enable")
+    message(STATUS "examples/can-fmi skipped — set FSS_FETCH_FMI=ON (needs FMI 3.0 + LS-BUS headers)")
 endif()
 
-if(FSS_FETCH_FMI AND (FSS_FETCH_SYSTEMC OR FSS_FETCH_QBOX))
-    add_subdirectory(systemc-fmi)
-else()
-    message(STATUS "examples/systemc-fmi skipped — needs FSS_FETCH_SYSTEMC=ON AND FSS_FETCH_FMI=ON")
-endif()
-
-if(FSS_FETCH_FMI AND (FSS_FETCH_SYSTEMC OR FSS_FETCH_QBOX) AND FSS_FETCH_ZENOH)
-    add_subdirectory(systemc-fmi-zenoh)
-else()
-    message(STATUS "examples/systemc-fmi-zenoh skipped — needs SYSTEMC + FMI + ZENOH")
-endif()
+add_subdirectory(can-systemc)  # self-skips if SystemC absent
+add_subdirectory(can-python)   # self-skips if python3 absent
+add_subdirectory(can-rust)     # self-skips if cargo absent

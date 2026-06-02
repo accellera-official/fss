@@ -1,0 +1,74 @@
+# 06 — Conformance
+
+A **conforming FSS implementation** correctly implements the
+normative parts of this spec.  This section enumerates them.
+
+## Normative requirements
+
+A conforming implementation MUST:
+
+1. **Carrier struct** — accept and produce 40-byte carrier headers
+   with the field layout in [01-carrier.md](01-carrier.md): `id`,
+   `data_ptr`, `data_size`, `meta_ptr`, `meta_size`.
+
+2. **Meta format** — produce and parse meta regions as canonical
+   CBOR (RFC 8949 §4.2 deterministic encoding) in the entry shape
+   defined by [01-carrier.md](01-carrier.md) §Entry shape.
+
+3. **Field types** — support the full CDDL flat-layout profile and the
+   FSS `layout` constructs in [02-encodings.md](02-encodings.md).
+   Implementations MUST NOT extend the profile or define new `layout`
+   constructs.
+
+4. **Identity computation** — compute the carrier id as the
+   canonical-meta hash, applying the sub-meta exclusion rule.  Treat
+   ids as opaque except for equality.
+
+5. **Atom registry** — when constructing meta entries, use qnames
+   exactly as registered in `atoms/`; do not redefine
+   registered atoms with different types or widths.
+
+6. **Hash function** — once the standard fixes a hash function,
+   use it.  Until then, the working candidate is **FNV-1a-64**;
+   implementations targeting interoperability with the FSS reference
+   stack SHOULD use FNV-1a-64.
+
+## Informative
+
+The following parts of the spec are informative; conforming
+implementations may follow other conventions provided they remain
+interoperable at the carrier level:
+
+- The transport ABI vtable shape ([05-abi-conventions.md](05-abi-conventions.md) §Transport).
+- The artefact entry-point ABI ([05-abi-conventions.md](05-abi-conventions.md) §Artefact).
+- The endpoint struct ([05-abi-conventions.md](05-abi-conventions.md) §Endpoint).
+- Per-field annotations beyond `mutable` (`mutable_by`, `read_by`,
+  `phase`) — semantically meaningful, but their absence is not a
+  conformance violation.
+
+## Working-candidate values
+
+The following spec values are subject to change before standardisation:
+
+- Hash function: FNV-1a-64 (working candidate).
+- The `core::` namespace contents beyond `core::Extensions`.
+- The temporal-annotation vocabulary (only the three listed roles
+  and three listed phases for now).
+
+Implementations targeting interoperability with the FSS reference
+stack MUST track the working candidate; once standardisation is
+complete, implementations MUST follow the standardised values.
+
+## Out of scope
+
+This spec does NOT define:
+
+- Specific protocols.  Protocols are defined under `core_protocols/`
+  with their own CDDL + READMEs, and may evolve independently of
+  the spec.
+- Specific transports.  Transports follow the informative
+  conventions in [05-abi-conventions.md](05-abi-conventions.md).
+- Language bindings.  C is the reference; Rust, Python, etc. are
+  free to define their own equivalents.
+- Discovery, configuration, lifecycle, time advancement.  These
+  are protocol concerns, not spec concerns.

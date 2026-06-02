@@ -1,0 +1,31 @@
+# FSS Specification
+
+FSS — Federated Simulation Standard — defines a minimal mechanism for
+inter-simulator communication: a carrier (the data envelope), a
+flat-layout profile over CDDL for typing fields, an atom registry
+mechanism for naming reusable semantic field shapes, and conventions
+for composing atoms into protocols.  This document set is the
+normative spec.
+
+## Sections
+
+| File                                           | Subject                                                              |
+|------------------------------------------------|----------------------------------------------------------------------|
+| [01-carrier.md](01-carrier.md)                 | Carrier struct, meta format, id computation.                         |
+| [02-encodings.md](02-encodings.md)             | Field types: the CDDL flat-layout profile.                           |
+| [03-atoms.md](03-atoms.md)                     | Formal atom structure and naming convention.                         |
+| [04-protocols.md](04-protocols.md)             | Atom composition, magic ids, behavioural specification.              |
+| [05-abi-conventions.md](05-abi-conventions.md) | Reference shapes for the transport ABI and artefact ABI (informative). |
+| [06-conformance.md](06-conformance.md)         | What conforming implementations must do.                             |
+
+## Reading order
+
+01 → 02 → 03 → 04 establishes the data layer end-to-end.  05 and 06
+are about implementation conventions and conformance.  Each section
+is self-contained; there are no forward dependencies on later docs.
+
+## Status
+
+Working draft.  Specific values noted as **WORKING CANDIDATE** (e.g.
+the hash function `FNV-1a-64`) are subject to change before the
+standard is finalised.

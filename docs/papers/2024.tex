@@ -1,0 +1,622 @@
+\documentclass[conference, onecolumn, a4paper]{IEEEtran}
+%\documentclass{article}
+\usepackage[english]{babel}
+\usepackage{listings}
+
+\usepackage{tikz}
+\usepackage{circuitikz}
+
+\usepackage{textcomp}
+\usepackage{siunitx}
+\usepackage{flushend}
+\usepackage[cmex10]{amsmath}
+\usepackage{xspace}
+%additions
+\usepackage{siunitx}
+\usepackage{graphicx}
+\usepackage{subfig}
+\usepackage{wrapfig}
+\usepackage{array,booktabs,tabularx,ragged2e}
+\usepackage{colortbl}
+\usepackage{color}
+\usepackage{multicol}
+\newcommand{\eg}{e.\,g.\xspace}
+\newcommand{\ie}{i.\,e.\xspace}
+
+\usepackage[hyphens]{url}
+\usepackage[pdfborder={0 0 0}, colorlinks=false]{hyperref} 
+\hyphenation{op-tical net-works semi-conduc-tor}
+\newcommand\lword[1]{\leavevmode\nobreak\hskip0pt plus\linewidth\penalty50\hskip0pt plus-\linewidth\nobreak\textbf{#1}}
+
+%These lines are needed to mimmick DVCON EU's Word template as much as possible
+\usepackage{fancyhdr}
+\usepackage[left=2.3cm,right=2.1cm,top=1.5cm,bottom=0.1cm,headheight=87pt,includeheadfoot]{geometry}
+\pagestyle{fancy}
+\renewcommand{\headrulewidth}{0pt}
+\setlength{\headsep}{-0.7cm}
+%\lhead{\includegraphics[scale=0.45]{../figures/DVConEurope_logo.png}}
+\lhead{\includegraphics[scale=0.3,trim={0 1cm 0 4cm},clip ]{dvcon-europe-logo.png}}
+\rhead{}
+\cfoot{\thepage}
+
+\newcommand{\subparagraph}{}
+\usepackage{titlesec}
+\titleformat{\section}{\centering\scshape}{\thesection.}{0.5cm}{}
+\begin{document}
+%
+% MG's proposed overview....
+%
+%* PART 1 simulation phases
+%  - what is a phase?
+%  - define related terms
+%* PART 2 The phasing problem
+%  - the nature of the modeling problem. I.e. requirements
+%  - Why choosing a single set of phases for any one modeling paradigm, much less all of them is problematic.
+%  - Now the notion of a system encompasses many more things that we previously thought -- e.g. mechanical models, digital twins, etc.
+%* PART 3 A survey of existing solutions
+%  -  SystemC
+%  - "classic" UVM
+%  - IEEE-UVM
+%  -  other modeling tools?  E.g., some of the tools you mentioned in your FSS presentation at DVCon
+%* Some possible solutions, including pros and cons of each
+%  - a few "universal" phases
+%  - user-defined phases
+%  - many pre-defined phases
+%  - others?
+%* A call for other ideas
+
+
+%
+% Current overview
+%
+%  1/ Define Phases (v Tags, as the only real 'literature' on the subject
+%    (MG : Part 1)
+%  2/ How Phases are used in simulators today, UVM, SystemC, ...
+%    (MG: Part 3)
+%  3/ Issues with haveing one set of defined phases
+%    (MG : Part 2)
+%
+%  4/ Extending to 'dynamic' phases
+%  5/ some examples
+%  7/ Conclusion
+
+
+
+% paper title
+% can use linebreaks \\ within to get better formatting as desired
+\title{Simulation Phases\\
+\Large{What are the phases of simulation, and should they be dynamic?}
+}
+
+% author names and affiliations
+% use a multiple column layout for up to three different
+% affiliations
+%\author{\IEEEauthorblockN{Michael Shell}
+%\IEEEauthorblockA{School of Electrical and\\Computer Engineering\\
+%Georgia Institute of Technology\\
+%Atlanta, Georgia 30332--0250\\
+%Email: http://www.michaelshell.org/contact.html}
+%\and
+%\IEEEauthorblockN{Homer Simpson}
+%\IEEEauthorblockA{Twentieth Century Fox\\
+%Springfield, USA\\
+%Email: homer@thesimpsons.com}
+%\and
+%\IEEEauthorblockN{James Kirk\\ and Montgomery Scott}
+%\IEEEauthorblockA{Starfleet Academy\\
+%San Francisco, California 96678-2391\\
+%Telephone: (800) 555--1212\\
+%Fax: (888) 555--1212}}
+\author{
+  \IEEEauthorblockN{Mark Burton}
+  \IEEEauthorblockA{Qualcomm France SARL\\
+  \emph{mburton}@qti.qualcomm.com}
+  \\
+  \IEEEauthorblockN{Mark Glasser}
+  \IEEEauthorblockA{\emph{glassermark}@gmail.com}
+  \\
+  \IEEEauthorblockN{Karsten Einwich}
+  \IEEEauthorblockA{Coseda Technologies\\
+  \emph{karsten.einwich}@coseda-tech.com}
+  \\
+  \IEEEauthorblockN{Ramzi Karoui}
+  \IEEEauthorblockA{ZettaScale\\
+  \emph{ramzi.karoui}@zettascale.tech}
+}
+
+% conference papers do not typically use \thanks and this command
+% is locked out in conference mode. If really needed, such as for
+% the acknowledgment of grants, issue a \IEEEoverridecommandlockouts
+% after \documentclass
+%
+% for over three affiliations, or if they all won't fit within the width
+% of the page, use this alternative format:
+ 
+%\author{\IEEEauthorblockN{Michael Shell\IEEEauthorrefmark{1},
+%Homer Simpson\IEEEauthorrefmark{2},
+%James Kirk\IEEEauthorrefmark{3}, 
+%Montgomery Scott\IEEEauthorrefmark{3} and
+%Eldon Tyrell\IEEEauthorrefmark{4}}
+%\IEEEauthorblockA{\IEEEauthorrefmark{1}School of Electrical and Computer Engineering\\
+%Georgia Institute of Technology,
+%Atlanta, Georgia 30332--0250\\ Email: see http://www.michaelshell.org/contact.html}
+%\IEEEauthorblockA{\IEEEauthorrefmark{2}Twentieth Century Fox, Springfield, USA\\
+%Email: homer@thesimpsons.com}
+%\IEEEauthorblockA{\IEEEauthorrefmark{3}Starfleet Academy, San Francisco, California 96678-2391\\
+%Telephone: (800) 555--1212, Fax: (888) 555--1212}
+%\IEEEauthorblockA{\IEEEauthorrefmark{4}Tyrell Inc., 123 Replicant Street, Los Angeles, California 90210--4321}}
+
+% use for special paper notices
+%\IEEEspecialpapernotice{(Invited Paper)}
+
+% What about system5 and systemd ?
+
+% make the title area
+\maketitle
+\thispagestyle{fancy}
+\begin{bfseries}
+%\boldmath
+\textit{Abstract} ---
+%The scope and scale of designs continues to increase. In addition to electronic elements, systems now include mechanical, fluid, thermal, aerodynamic, and other kinds of elements. The increase in system complexity is reflected in the complexity of simulation models, making it difficult to answer the question:
+There are decades of research and development into simulation, yet, while the importance of (increasingly) complex simulation including diverse system components from fluid to electronics is well understood, there seems to be a simple question for which there is no clear answer:
+\begin{quote}
+    \emph{``What are the phases of simulation?''}
+\end{quote}
+
+Well, as Benjamin Franklin is often miss-quoted as saying 'Nothing is certain except [birth] death and taxes'. Maybe there-in lies the answer to the question. After all, all we can really be certain of is that simulators will start, run and stop.
+
+In asking this question, and looking into the various methods used by different simulation environments, what has become rather apparent is that, in general, all of them have grown in some way organically, independently, and - probably - with no specific underlying theoretical basis. Our aim here is at least to provide a framework from which future developments can be viewed.
+
+This paper wont give answers, nor code, but draws the conclusion that in the same way that simulation events passed from a static ordering to use a dynamic mechanism, dynamic phasing should be considered for simulators and federations of simulators.
+
+\end{bfseries}
+
+% IEEEtran.cls defaults to using nonbold math in the Abstract.
+% This preserves the distinction between vectors and scalars. However,
+% if the conference you are submitting to favors bold math in the abstract,
+% then you can use LaTeX's standard command \boldmath at the very start
+% of the abstract to achieve this. Many IEEE journals/conferences frown on
+% math in the abstract anyway.
+
+% no keywords
+
+% For peer review papers, you can put extra information on the cover
+% page as needed:
+% \ifCLASSOPTIONpeerreview
+% \begin{center} \bfseries EDICS Category: 3-BBND \end{center}
+% \fi
+%
+% For peerreview papers, this IEEEtran command inserts a page break and
+% creates the second title. It will be ignored for other modes.
+\IEEEpeerreviewmaketitle
+
+%* simulation phases
+%  - what is a phase?
+%  - define related terms
+%* The phasing problem
+%  - the nature of the modeling prg135oblem. I.e. requirements
+%  
+
+
+
+%
+%\input{introduction}
+\section{Phases}
+Simulation phasing breaks into three groups of phases: preparation, execution, and termination.  Further subdivisions of those groups is somewhat arbitrary, and is based on dependencies.
+
+What are phases, and why have them?
+\begin{quote}
+\bf
+    The role of the phases is to enforce ordering of operations and to ensure that dependencies are satisfied.
+\end{quote}
+
+Before defining terms, lets be clear - everybody disagrees on simulator terminology. Your humble authors were unable to come up with better terms. Defining simulation phases is similarly difficult. We might wish to think about simulations containing multiple (heterogeneous) components that are in different ``Phases''. Lets lean on our friends in the physics department, a simulation - like a material - may contain many different components, but together lets say they are all at one ``State''; though, individually they may be in different ``Phases''.  In short, lets use ``Phases'' when referring to the state of a single homogeneous simulation environment (or component of a wider ``federated'' simulation), and ``State'' when referring to a heterogeneous overall (federated) simulation. Please note, this terminology is arbitrary.
+
+Different simulation environments use different terminology here, so whatever naming convention we choose may not be universal. Simulation environments with solvers are often said to have state (in the solver) for instance.
+
+Another common distinction is to consider the simulator itself to have phases and individual models inside the simulator to have state.  The distinction between model and simulator is one of the the focuses of this paper. However for this paper we will use model and simulation state to distinguish between them.
+
+More formally, others have talked about ``tags'' \cite{MOC} (stepping away from controversy perhaps). Tags relate to modelled time points, rather than simulation phases. If the reader is so inclined, an abbreviation of this paper could be to simply point out that there are tags which span multiple (or indeed all) models, and those tags are often associated with the simulator phases. Different simulators then treat those tags effectively as a model of computation in their own right. This paper makes the following claims:
+\begin{enumerate}
+    \item Simulation phases can be treated as tags in that they adhere to a model of computation in the same way.
+    \item In general, a tag system defines a dynamic model of computation, and simulation phases can be considered similarly.
+    \item The same rules apply to combining simulators themselves, as any other tag system.
+    \item Simulation Phases additionally have ``collaborative'' semantics not associated with model time points
+\end{enumerate}
+
+Effectively the model of computation, used by one simulator for it's phases, can be combined with those of other simulators; and this is in addition to the combination of the model(s) of computation offered by the different simulators for it's models. The combined tag system that results we define as having 'State'.
+
+Phases are typically ``global'' (within a simulator), and there is agreement about their semantics. Just as when combining models there must be agreement about the meaning of time points, so there must be agreement about semantics when combining ``phases'' to form a wider ``State''. This will be discussed later in the paper.
+
+The point that phases adhere to a dynamic model of computation is important. Today ``phases'' are typically statically scheduled by a central simulator. Moving to a dynamic notion is a key to federating simulation, but also may help in alleviating some of the issues with phases.
+
+Finally, unlike model ``tags'', an emerging property of phases is that they are collaboratively entered into and exited from, by all those participating. This notion of ``collaboration'' is missing from normal simulation semantics (and models of computation). In principle all those models within a simulator that need to be activated and process during a ``Phase'' would be allowed to do so, and the simulator would not move on to another ``Phase'' until all those models had completed their activity. This does not limit the models of computation: Phases (and the associated actions carried out by models and simulators) could potentially happen sequentially or in parallel, the limitation is only at the beginning and end of a Phase.
+
+\section{Its just a Phase}
+
+%In general, ``Phases'' are some means by which a simulation environment indicates to all the components of a system that a certain execution step has been completed (or is about to start). The critical thing here is that ``Phases'' are centrally controlled. 
+%\begin{quote}
+%\bf
+%    Phases are a ``global'' means of co-ordination for homogeneous simulation.\\
+%    States are a ``global'' means of co-ordination for heterogeneous simulations.\\
+%    There in lies the problem.
+%\end{quote}
+
+Invariably, as simulation environments mature, dependencies grow, and phases are added. Phases get introduced to co-ordinate more or less globally between the components of a simulation. As systems become more complex, phases are used to simplify the execution steps of a simulation environment, requiring everybody to agree on what should happen in each phase. Before long, in the life of a simulation environment, two requirements emerge first the ability to co-ordinate between components, and second to perform some global tasks. Often these both get conflated into the ``Phases'' solution. Having a global approach to triggering components to perform some sort of action is clearly appealing from a purely programming perspective. The result of an organic approach can be seen inside QEMU~\cite{bellard2005qemu} - nobody seems to fully understand the phases and dependencies, as different parts were added at different times for different purposes, it may be time for change!
+
+The (single) simulation environment typically dictates when phases happen, based on it's knowledge of the state of all the components. As those simulation environments become heterogeneous, federating a number of simulation environments together, the issue becomes co-ordination.
+
+
+The challenge is to define a good set of phases, and equally to select the correct phase for a specific use case; further, to do so without knowledge of the specific models that will be written.
+To take a concrete case: Imagine a device to be tested (DUT). Clearly, before running the test, the DUT needs to be instantiated; then some DUT elaboration actions like determining vector sizes may need to be performed; next some failure conditions may need to be set; subsequently some test infrastructure will need to be constructed; then invariably debug and tool connections will need to be established. The list goes on, constructing ``phases'' for each of these actions soon explodes.
+
+In the "young" SystemC~\cite{systemc} language, the defined phases were:
+\begin{enumerate}
+    \item constructors
+    \item before\_end\_of\_elaboration
+    \item end\_of\_elaboration
+    \item start\_of\_simulation
+    \item end\_of\_simulation
+\end{enumerate}
+The class constructors chained together to build all the components and connections effectively form a phase, though we typically don't call it that.  Phases 1 through 3 are preparation, 4 is execution, and 5 is termination.
+
+%Karsten, is this what you meant?
+%I fully agree with thism paragraph (Karsten)
+Note how SystemC provides a boundary between module construction and simulation preparation at \lword{``before\_end\_of\_elaboration''}. In the context of SystemC this is often a critical border between when structure like modules, channels and ports can be created, while after this border the ports must be connected.
+
+%add this here? Karsten - is this right?
+%I do not see this as a special analogue problem - I would rephrase: 
+This goes wrong, of course, when we run out of \lword{before\_end\_of\_elaboration} phases, for instance when a model is written independently of it's test bench. This is especially the case if components require own elaboration/configuration action in dependency of context. An example could be a module with a vector port, whereby the vector size depends on module parameter. Thus the vector size to be calculated during elaboration and ideally propagated to the bound vector signal.
+%This can especially be a problem for analogue models, if a special circuit element needs to be instantiated from the test bench but depends on the availability of the modules, ports and channels in the model being tested.
+
+
+%An example is may, if we have models, which do instantiations independency of their usage – typically done in before_end_of_elaboration() and then we apply a testbench or debug tools which require to instantiate also may some modules or channels (especially for analog, we need sometimes some special circuitry e.g. a load resistance to be instantiated from the tb) in dependency of available modules, ports and channels. In this example the model before_of_end_of_elaboration callbacks should be executed before the testbench ones.
+%We have other cases where we do a kind of own “mini” elaboration  e.g. for elaborating the size of an sc_vector which allows us to provide modules which adopt the vector size from the context.
+
+And yes, true to form, SystemC 3.0 has added a ``suspended'' phase with associated callbacks (which probably sits awkwardly in the ``execution''/''termination'' boundary). 
+
+Notice how these phases dont really say anything about the models being simulated, they are totally, selfishly, self-centred on the simulator and it's ``state''. Simulation phases are not likely to be empathetic, they would rather be dictatorial, verging on abusive. Models must adhere to SystemC's notion of ``phases'', SystemC does not adapt to the models requirements.
+
+SystemC Analogue and Mixed Signal (AMS)~\cite{systemc-ams} has its own callbacks for specific purposes. 
+SystemC AMS first sets up the equation system or scheduling graph depending on the structure (e.g. an electrical network has modules for resistors, capacitors, etc which are connected by channels). During elaboration the structure is analysed and the equation system is set up, dynamically creating a (SystemC) process in which the SystemC  AMS cluster will run. With the current SystemC version this is done in \lword{end\_of\_elaboration} – previously this had to be done in \lword{before\_end\_of\_elaboration} in order to guarantee some dummy structures and work round the constraints of SystemC - this lead to chasing the 'last' \lword{before\_end\_of\_elaboration} phase.
+
+The SystemC AMS phases must be integrated into the SystemC phases. This correlation between the phases is represented in figure~\ref{fig:syscams}:
+
+\begin{figure}
+    \centering
+    \includegraphics[width=0.5\linewidth]{image002.jpg}
+    \caption{SystemC and SystemC AMS phases}
+    \label{fig:syscams}
+\end{figure}
+Ideally, the SystemC AMS elaboration phases are executed after the corresponding  SystemC phases, to ensure, that the SystemC phase call
+backs can be used to execute combined actions for SystemC and SystemC AMS.
+
+Meanwhile, UVM~\cite{uvm} has the following set of phases (take a deep breath):
+\begin{multicols}{3}
+\begin{enumerate}
+\item  build
+\item  connect
+\item  end\_of\_elaboration
+\item  start\_of\_simulation
+\item  run
+\item  pre\_reset
+\item  reset
+\item  post\_reset
+\item  pre\_configure
+\item  configure
+\item  post\_configure
+\item  pre\_main
+\item  main
+\item  post\_main
+\item  pre\_shutdown
+\item  shutdown
+\item  post\_shutdown
+\item  extract
+\item  check
+\item  report
+\item  final
+\end{enumerate}
+\end{multicols}
+
+Phases 1 to 4 are preparation, phases 5 to 17 are execution, and phases 18 to 21 are termination. The preparation and termination phases are "function" phases, meaning they do not consume time. The execution phases are SystemVerilog tasks, meaning they can consume time. There is a nuance here that is not obvious. The \lword{run\_phase} operates concurrently with phases 6 to 17.  You can step through phases 6 to 17 while \lword{run\_phase} is still live and operating.
+
+You would be forgiven for asking, where is the kitchen sink phase, never fear, that's covered too as you can also have user defined phases! This is a Phase system with feelings!
+
+It's unlikely that anybody uses all of these phases, but they are all probably used by somebody, somewhere.
+
+For reference, and, again, to see the effect of time on a simulator original UVM phases, those that were in the first iteration of the package, were:
+\begin{enumerate}
+\item build
+\item connect
+\item end\_of\_elaboration
+\item start\_of\_simulation
+\item run
+\item extract
+\item check
+\item report
+\end{enumerate}
+
+The additional phases came in later when the committee decided to revisit the question.  The IEEE standard for UVM contains the longer list of phases
+
+Again, the role of the phases is to enforce ordering of operations and to ensure that dependencies are satisfied.
+If we had only one device, and thus no dependencies we wouldn't need phases.  The only reason to have them is so that operations in phase x can be confident that all the operations in phase x-1 have already completed.  For example, in the UVM connect phase you can rely on the fact that the components are all built so you don't end up trying to connect to a phantom component.
+
+For most people, most of the time, the ``classical'' UVM phases are perfectly adequate. But then, people solve problems. Occasionally, putting things in the connect phases that are not connections because they need to run after the build is done, but before the simulation starts running. Or  occasionally using \lword{end\_of\_elaboration} or \lword{start\_of\_simulation} to deal testbench-specific ordering/dependency issues. Of course - there is only so far that game can take us. In the end, relying on a set of phases invariably will lead to ``running out of phases''.
+
+As mentioned above, to handle the kitchen sink, and prevent the ``running out of phases'' nightmare, UVM has a facility for users to create their own phases and insert them into the phase graph.  It even supports multiple independent phase graphs, called domains.  The graphs have petri net semantics.  When a phase terminates all of its children phases start executing.  If a phase has multiple parents, it waits until all the parents have finished before it starts executing, creating a fork-join semantic.
+
+But, when we get to the execution phases is when things get interesting.  In SystemC, the devices run and that's it.  They are responsible for taking care of their own internals -- like reset or warm restart, etc.  Maybe that's all that's necessary.  Many UVM users are using older versions of UVM with the classic phases and don't seem to run into any issues they were unable to resolve within the UVM framework. But the newer UVM contains many ``phases'' that can happen during execution. One must ask the question, are these physical effects that should be simulated, or are they fascists of the simulation itself? Reset, for instance, would seem to be a real thing that should be ``simulated'' as any other model activity. 
+
+\section{One set of phases to rule them all?}
+%- Why choosing a single set of phases for any one modeling paradigm, much less all of them is problematic.
+%  - Now the notion of a system encompasses many more things that we previously thought -- e.g. mechanical models, digital twins, etc.
+So, phases are painful, and different simulation environments have invariably ended up with ``the kitchen sink'' of phases. Every paper starts with the same cliche, things are becoming more complex. For modelling there is a trend towards larger systems of (heterogeneous) simulations being ``federated'' together. And thus the phase/state problem is born. How can an integrator handle the differences between phases, even if (as seems unlikely) they understand what all the different phases mean, and what the restrictions are. It would seem highly likely that there will be conflicts between them, or, at the very least, inabilities on behalf of one simulation environment or another to respond to some of those phases (especially where phases have been used as global trigger for a specific task).
+
+Maybe this is all laziness. Maybe phases are an easy (and seemingly universal) way to order things during simulation, but, in the end always cause issues, leading to the ``I've run out of phases'' nightmare, at which point, new phases get added to simulators - rinse and repeat! Nobody ever agrees on what the Phases should actually be used for, so everybody wants their own Phases.
+Of course, if we could all agree on a specific set of phases, a united nation of phases, then the problem would be solved. But we don't even seem to be able to agree on a set of phases within a simulation environment - and we have seen how ``running out of phases'' just seems to be a ubiquitous problem in modelling.
+Without a clear understanding of what is guaranteed by each Phase, their use becomes difficult, increasing the pressure on phase expansion.
+
+\section{Phasers to stun!}
+
+In practice we have seen 3 approaches to phases. An ad-hoc collection of phases (e.g. within Qemu), a (more) constrained approach in which models must fit to the available phases (e.g. within SystemC), or the ability for models to define their own phases within a framework of existing phases (e.g. within UVM).
+
+This extensible approach seems to push the problem to the integrator, who must then understand the phasing requirements of each individual component. However, another view of the same scenario would be that models that are dependent upon each other must know of each-other, and should be able to co-ordinate between themselves.
+
+\begin{quote}
+\bf
+    The role of the phases is to enforce ordering of operations and to ensure that dependencies are satisfied.
+\end{quote}
+
+Ensuring dependencies are satisfied and, indeed order is maintained, isn't always the prerogative of a central governing authority. Individuals can, if they agree to co-operate too (\cite{Dunn_1995}). This shifts the problem to deciding and agreeing a set of ubiquitous global phases to more localised arrangements.
+
+The question is whether a more localised framework is feasible, scales and allows models to be composed together. In essence, can the UVM notion of extensible phase be used universally to connect different environments. Or, put another way, can the simulation phases be treated as a model of computation in their own right?
+
+This would 'complete' the spectrum of phase systems, from rigidly defined on the one hand to a complete dynamic system on the other.
+
+Just as matter has more than 3 states (\cite{wahab2005solid}), the expectation is that simulations will have many states, and that models and individual simulators may have multiple Phases (\cite{Einstein:1924:QEI}). However,the suggestion made here is that additional phases need to be understood, the guarantees they make, and the ordering they require should be negotiated only between components, rather than treated globally. This is the notion of a ``Dynamic'' phase system. 
+
+To control a simulator, is to control how it advances through it's ``Phases''. To synchronise between simulators, or indeed models, requires some control over that progression.
+Hence the ability to hold a simulation in a Phase, neither executing, nor terminated, is critical.
+
+Note that in almost all phases that we have seen, simulation time ceases to advance during a phase. The exception is a ``run'' phase itself, and the extensible phases in UVM. Hence it seems reasonable to use phases as a means to control the advance of simulation time.
+
+There are multiple notions of time.
+Wall clock time always advances. Much as the authors have tried, there seems no way to turn back time~\cite{turnback} (if we neglect analog simulators which may permit a time rollback or iteration within a limited time interval). Simulation time, Local time, Quantum time, and other notions of time that simulators use, on the other hand, are in the control of the simulator and/or it's components. 
+
+In general a phase could affect any of these ``times'' more or less locally, or, affect the advancement of simulation time globally.
+
+\begin{itemize}
+    \item Suspend the simulation activity (stop time)
+    \item Allow simulation to continue, but without time advancing
+    \item Cause time to advance
+\end{itemize}
+A model could Demand, Request, Accept or Refuse to enter a phase, and hence cause or prevent the advancement of time. In this way, the movement between Phases is ``collaborative''.
+
+
+% Is a Phase a local thing - OR Is a Phase a more global, in that, a simulator doesn't 'care' what a Phase is, but if somebody says Im in that Phase, and I wont move on till I'm done - then, is there some global notion that the whole simulator is in that 'state' (e.g. other models are not alowed to move on either, even if they dont even know about that Phase ?????
+% Somehow this is where the analysis seems to break donw ?
+%aaahhh - inspiration strikes - it's all about the idea that Phases dont alow time to progress - so - some editing the above needed...
+
+Some examples may help to clarify what is being proposed as a 'dynamic' phased system:
+
+
+Typically a memory is pre-loaded in simulation with a binary images, such that the CPU can execute that code. 
+In SystemC this is often achieved during the \lword{``end\_of\_elaboration''} phase, where models have been constructed and connected, but the simulation has not yet started.
+
+%\begin{figure}[!ht]
+\begin{wrapfigure}{l}{0.35\textwidth}
+\centering
+\resizebox{0.3\textwidth}{!}{
+\begin{circuitikz}
+\tikzstyle{every node}=[font=\normalsize]
+\draw [line width=1pt , rounded corners = 6.0] (3.75,15.25) rectangle  node {\normalsize Loader} (5.75,14);
+\draw [line width=1pt , rounded corners = 6.0] (3.75,17) rectangle  node {\normalsize Router/Bus} (11,15.75);
+\draw [line width=1pt , rounded corners = 6.0] (3.75,19.75) rectangle  node {\normalsize CPU} (6,17.5);
+\draw [line width=1pt , rounded corners = 6.0] (7.25,15.25) rectangle  node {\normalsize Memory1} (8.75,12.75);
+\draw [line width=1pt , rounded corners = 6.0] (9,15.25) rectangle  node {\normalsize Memory2} (10.5,12.75);
+\draw [<->, >=Stealth] (5,17.5) -- (5,17);
+\draw [<->, >=Stealth] (5,15.75) -- (5,15.25);
+\draw [<->, >=Stealth] (8,15.75) -- (8,15.25);
+\draw [<->, >=Stealth] (9.75,15.75) -- (9.75,15.25);
+\end{circuitikz}
+}
+
+\label{fig:Trivial system simulation}
+\end{wrapfigure}
+
+In principle, the dependencies can be treated locally.
+The ``loader'' need only wait for its connection to the ``router'' to be established, and likewise for the ``router'' and ``memory''. During this time, the router could consider itself in a ``loading'' phase. The ``CPU'' can start execution as soon as the ``router'' is satisfied that its ``loading'' phase has finished and permits the simulation to advance (a decision which is collaboratively arrived at by those models connected to the router). Hence the ``router'' could orchestrate this local part of the system. Note that the ``loading'' phase, which does not represent any simulate-able physical activity in the system, it is mealy there to enable simulation, would typically not allow the advance of simulation time.
+
+%In other words - the proposal here would be to move the ``global'' phase to being ``local'' and ``dynamic''. To add to the complexity of the local components in order to relieve the global problem.
+
+While, in general, this seems feasible, it adds complexity. Further it relies upon being able to find connected devices, and discovering their status.  
+
+% If we like this example, move it to the analysis section....
+%However, as pointed out above, the alternative, a set of pre-defined phases, even in this simple case has issues:  Again, in SystemC, assuming we have used \lword{``end\_of\_elaboration''} to pre-load the memory, starting the CPU could be held back until \lword{``start\_of\_simulation''}. This is problematic as some CPU simulations would like to pre-load the instruction memory for efficiency prior to the start of simulation. This then needs a ``after \lword{end\_of\_elaboration} but before \lword{start\_of\_simulation}'' phase, and we are back to our old friend, running out of phases.
+
+To take another example, other simulation environments have ``phases'' which are used for other ``meta'' configuration activity. For instance, one could imagine a ``Special Debug Mode'' configuration option, which would need to be transmitted to all the models in a system. This should be done prior to any other activity such that debug can be captured. To achieve this in a ``dynamic'' way, the simulation environment would require a means by which one element (model or tool) could ``discover'' others (in this case receptive to the ``Special Debug Mode'').
+
+
+
+%\section{Time Synchronisation}
+%As one final example, time synchronisation is arguably the most tricky simulation problem. 
+%Of course, if you wait long enough, the problem always comes back to time. 
+
+%To control a simulator, is to control how it advances through it's ``Phases''. To synchronise between simulators, or indeed models, requires some control over that progression.
+%Hence the ability to hold a simulation in a Phase, neither executing, nor terminated, is critical.
+
+%For simplicity, we'll refer to this as a ``suspended'' phase. Again, of course, this state must be collaboratively entered into and collaboratively exited from.
+
+
+%here is a (non exclusive) list of different times used in different simulators:
+%\begin{itemize}
+%    \item {\bf Wall clock} The time according to your watch.
+%    \item {\bf simulation time} The time according to some central time server in your simulator
+%    \item {\bf local time} The time according to a component of your simulation
+%    \item {\bf quantum time} Quantum's divide up time into "quantums" (periods of time). They can be fixed or dynamic, more or less global. The 'quantum time' is the offset from the current quantum time. Quantum time is a variant of 'local time', typically with reference to a 'global' quantum.
+%\end{itemize}
+
+%Some simulation frameworks assume (simulation) time starts at zero, and that connections and other construction phases occur while time is held at zero. Other time services include requests to start, stop, pause, advance time etc. Different simulation environments have different terminology. 
+
+%Lets simplify things somewhat. 
+%The intent is to be able to apply this to time synchronisation. The complexity is that 
+%The question is, can the notion of time be treated in a similar way to other ``Phases'', being both locally defined, and dynamic.
+
+%There are multiple notions of time.
+%all clock time always advances. Much as the authors have tried, there seems no way to turn back time~\cite{turnback}. Simulation time, Local time, Quantum time, and other notions of time that simulators use, on the other hand, are in the control of the simulator and/or it's components. 
+%In principle they are either advancing, or not (some simulators allow backwards movement of simulation time, thats not relevant here).
+%If we consider the binary "Running" or "Suspended", then a simulator may itself be running or supended, and the components within it, similarly running or suspended.
+
+%Hence in general, a simulator may suspend one or more of it's ``times'', and in so doing suspend all it's (local) components. A component might ask a simulator to suspend, or continue. Hence, for the sake of analysis, we could define the following:
+%\begin{itemize}
+%    \item A simulator is suspended when all it's components agree to suspend.
+%    \item A component may request to suspend a simulator (we'll assume implicit agreement to suspend), agree to suspend, or refuse to suspend.
+%\end{itemize}
+
+%This maps neatly onto the collaborative principle of Phases, components collaboratively decide when time should be allowed to advance.
+
+Equally, it is possible to analyse a simulator such as SystemC in terms of the phases and the degree of collaboration it offers. For instance, while the initial simulation phases are effectively centrally orchestrated, (these could be viewed as a collection of phases that are agreed and subscribed to by all models in a SystemC simulation environment), the \lword{``suspend''} phase is rather different. Individual models can request that the simulator enters a suspend phase (in which time will not advance). However, models may specifically enter an \lword{``unsuspendable''} phase in which they deny the simulator from entering the suspend phase, and specifically, while in the \lword{``unsuspendable''} phase, allow time to advance.
+
+
+% \begin{itemize}
+%     \item all components enter an \lword{``elaboration''} phase which prevents simulation time from advancing.
+%     \item components may request to be notified when all components have finished their ``elaboration'' phase, at which point they can execute a \lword{``before\_end\_of\_elaboration''} phase
+%     \item similarly components may request again, and again for both the \lword{end\_of\_elaboration\ phases} and \lword{start\_of\_simulation} phases.
+%     \item Once a component has finished all of the phases it cares about, it, essentially, moves from ``requesting to suspend'' to ``agreeing to suspend''.
+% \end{itemize}
+
+% Of course SystemC has no explicit means by which this happens, rather its built into the SystemC kernel which essentially keeps all models in lock-step. Further more there are some additional restrictions in SystemC, for instance, connectivity can only be established before the \lword{end\_of\_elaboration} phase. 
+
+
+
+
+%While, in general, this seems feasible, it adds complexity, and requires services from the simulation environment. 
+
+%However, if the simulation permits the dynamic creation of models, then this ``Phase'' would need to be re-entrant - but only for new models. Organising this, while feasible, seems to have the same issue of increased local complexity.
+
+%Re-considering the ``Phase'' approach as a set of services and a dynamic ordering mechanism based on those services begs the question, what services must be provided and by whom.
+
+
+%conclusion.....
+
+%We postulate just three ``services'':
+%    \begin{itemize}
+%        \item The ability for one component to find other components that it may %depend upon
+%        \item The ability for a component to be notified about the status (Phase) of %components and of the simulation environment itself.
+%        \item The ability to prevent the simulation from advancing from one Phase to %another (collaboratively agreement to advance).
+%    \end{itemize}
+
+%Just as matter has more than 3 states (\cite{wahab2005solid}), the expectation is that simulations will have many states, and that models and individual simulators may have multiple Phases (\cite{Einstein:1924:QEI}). However,the suggestion made here is that additional phases need to be understood and negotiated only between components, rather than treated globally. 
+
+
+%Hence we postulate 3 'universal' states, but expect that individual components could define their own phases %within these, and those ``user defined'' phases would need to be agreed upon by collaborating components.
+%    \begin{itemize}
+%        \item{Preparation}
+%        \item{Execution}
+%        \item{Terminated}
+%    \end{itemize}
+
+% \section{Time Synchronisation}
+
+% Of course, if you wait long enough, the problem always comes back to time. Arguably the most tricky simulation problem is, indeed, synchronisation, so it's treated here separately.  To control a simulator, is to control how it advances through it's ``Phases''. To synchronise between simulators, or indeed models, requires some control over that progression.
+% Hence the ability to hold a simulation in a Phase, neither executing, nor terminated, is critical.
+
+% %For simplicity, we'll refer to this as a ``suspended'' phase. Again, of course, this state must be collaboratively entered into and collaboratively exited from.
+
+
+% %here is a (non exclusive) list of different times used in different simulators:
+% %\begin{itemize}
+% %    \item {\bf Wall clock} The time according to your watch.
+% %    \item {\bf simulation time} The time according to some central time server in your simulator
+% %    \item {\bf local time} The time according to a component of your simulation
+% %    \item {\bf quantum time} Quantum's divide up time into "quantums" (periods of time). They can be fixed or dynamic, more or less global. The 'quantum time' is the offset from the current quantum time. Quantum time is a variant of 'local time', typically with reference to a 'global' quantum.
+% %\end{itemize}
+
+% %Some simulation frameworks assume (simulation) time starts at zero, and that connections and other construction phases occur while time is held at zero. Other time services include requests to start, stop, pause, advance time etc. Different simulation environments have different terminology. 
+
+% %Lets simplify things somewhat. 
+% %The intent is to be able to apply this to time synchronisation. The complexity is that 
+% The question is, can the notion of time be treated in a similar way to other ``Phases'', being both locally defined, and dynamic.
+
+% There are multiple notions of time.
+% Wall clock time always advances. Much as the authors have tried, there seems no way to turn back time~\cite{turnback}. Simulation time, Local time, Quantum time, and other notions of time that simulators use, on the other hand, are in the control of the simulator and/or it's components. 
+% %In principle they are either advancing, or not (some simulators allow backwards movement of simulation time, thats not relevant here).
+% %If we consider the binary "Running" or "Suspended", then a simulator may itself be running or supended, and the components within it, similarly running or suspended.
+
+% Hence in general, a simulator may suspend one or more of it's ``times'', and in so doing suspend all it's (local) components. A component might ask a simulator to suspend, or continue. Hence, for the sake of analysis, we could define the following:
+% \begin{itemize}
+%     \item A simulator is suspended when all it's components agree to suspend.
+%     \item A component may request to suspend a simulator (we'll assume implicit agreement to suspend), agree to suspend, or refuse to suspend.
+% \end{itemize}
+
+% This maps neatly onto the collaborative principle of Phases, all be it with a reasonably rich notion of collaboration in this case.
+
+
+% Hence, to take the example of SystemC again, we could analyse the current language's initial simulation phases as a collaborative negotiation:
+
+% \begin{itemize}
+%     \item all components assert ``request to suspend'' at the beginning of simulation, such that the simulator  does not advance.
+%     \item all components execute an ``elaboration'' phase.
+%     \item components may request to be notified when all components have finished their ``elaboration'' phase, at which point they can execute a \lword{``before\_end\_of\_elaboration''} phase
+%     \item similarly components may request again, and again for both the \lword{end\_of\_elaboration\ phases} and \lword{start\_of\_simulation} phases.
+%     \item Once a component has finished all of the phases it cares about, it, essentially, moves from ``requesting to suspend'' to ``agreeing to suspend''.
+% \end{itemize}
+
+% Of course SystemC has no explicit means by which one component can request the current status of another, rather everything passes through a single central simulation kernel, which essentially keeps all models in lock-step. Further more there are some 'restrictions' in SystemC, for instance, connectivity can only be established before the \lword{end\_of\_elaboration} phase. 
+
+
+\section{Dynamic Phasing}
+
+So maybe global simulation phases are the wrong thing to talk about. Maybe it's better to focus, especially in today's world of federated simulation, on individual components phases and how components interact with each other.
+%Is it possible to construct a (federated) simulation using a simple and defined set of ``simulation servcies'': Being informed when a component is connected, being informed when a component asks the simulator to suspend, finding the names of the components your connected to, etc...?
+The communication of phases, how time is handled all require some degree of service from the simulation environment.
+One could imagine that this would cover publish and subscribe style services (which would be useful for the ``Special Debug Mode'' example), ``Store and Query'', or indeed ``Request and Reply''. Furthermore, much like in quantum physics, federated simulation interactions result in state entanglement, requiring each component to replicate its state across the network in an atomic, coherent, and deterministic manner. Any communication technology supporting this federation must address these inherent challenges of distributed processing. Difficult decisions, akin to Cornelian dilemmas, must be made to maintain strong consistency or, accept eventual consistency in all circumstances \cite{ZenohConsistency}. 
+These paradigms and challenges are typically handled in distributed data service systems, such as \cite{zenohZenohFlow060rc}.
+
+SystemC uses fixed phasing.  The graph representing the schedule of phases is predetermined and it is up to the model builders to fit their model's behaviour into the predefined set of phases.  UVM also has a fixed set of phases.  It also provides the capability to add new phases.  Model builders can define whatever phases they wish with whatever semantics they wish for each new phase.  However, the phase definitions must all be in place before run-time.
+
+We believe that a fully dynamic phasing system would be preferable.  In this system only an initial and final phase are defined before the simulation begins.  As the simulation proceeds, each component tells the phasing executive which phase it wants to execute.  It can provide some constraints, such as the new phase must execute before or after some other phase (or phases).  The executive uses the information provided by the components to construct a phase schedule.  It then executes the schedule. Execution of the schedule may cause components to add new phases to the schedule.  The cycle continues until there are no more phases to execute.
+
+\section{Conclusion}
+
+This paper tries to give a framework by which simulation environment can judge themselves, but those environments, and the components written in them will not change. This is merely theoretical.
+
+Meanwhile the ``federated phasing problem'' is about connecting simulators together. The question of federation is pressing, and perhaps there are solutions.
+
+Allowing for dynamic phases, and relying on simulation services to find and manage dependencies requires the cooperation of the different components. In this case, those components are, themselves, simulation environments. However as we are, industrially, in a state where few simulation environments interconnect, enforcing this approach now seems more achievable.
+
+Federated simulations will be able to find other components on which they depend, especially those that they are connect to. Federation environments will have to ensure this. 
+%Components will at least inform about whether they are being constructed, running or stopped.
+Collaboration between components that are aware of each other must also be possible, to organise specific ``Phases'' between themselves. Those may affect global simulation time. Phases may need to be swiftly transmitted locally, or broadcast globally.
+%Further federated simulation environments will need to provide time synchronisation such that components can ascertain some notion of global time, as well as the ability to assert that they are suspended, would agree to suspend, or would refuse to suspend.
+
+Doing this seems achievable, has limited scope, and, perhaps, will provide a framework in which federation can be achieved!
+
+%Random thoughts and stuff:
+%The UVM example brings up other ‘phases’ - reset, shutdown, extract/check/report/final….. it seems to me these ‘extra phases’ are rather simulation specific. They feel more like “simulation API callbacks” than “Phases”. - I mean, at some point the simulator could ask that the models “report” or “check” or whatever…. Calling these “phases” seems odd.
+
+%Having said that perhaps the “termination” generic phase isn’t quite so “terminal” and what UVM is kind-a saying is “Pause, report, check…. Whatever … and then (potentially) continue or stop”
+%e.g. from Paused you can then either terminate completely or continue…..
+
+%The reason I'm advocating for user-defined phases in a connected graph is that it give someone integrating models from disparate domains a fighting chance of getting them to work together.  I have no idea what the ordering/dependency issues are when integrating, say a fluid model, a mechanical model, and an SoC model, or who-knows-what.  Perhaps people would not use this capability very often.  But when they need it it's there.
+
+%That's enough for now.  
+
+%I'm amazed that the simple question you asked at DVCon -- "what is the minimum set of phases you need" -- could stir up such controversy. 
+
+%I look forward to your response.
+
+
+
+%\input{relatedwork}
+%\input{approach}
+%\input{implementation}
+%\input{proofcore}
+%\input{simulation}
+%\input{merging}
+%\input{conclusion}
+%\input{Acknowledgements}
+
+\bibliography{export}
+\bibliographystyle{IEEEtran}
+\end{document}
