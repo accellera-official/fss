@@ -17,21 +17,49 @@ The byte mapping below is the FSS contribution.
 An atom's `wire` MUST be one of the following CDDL fragments.  The set
 is closed: a conforming compiler rejects anything else.
 
-| `wire` (CDDL)   | bytes       | data-region interpretation                       |
-|-----------------|-------------|--------------------------------------------------|
-| `uint .size N`  | N           | unsigned integer, little-endian                  |
-| `int .size N`   | N           | signed integer, two's-complement, little-endian  |
-| `float32`       | 4           | IEEE 754 binary32, little-endian                 |
-| `float64`       | 8           | IEEE 754 binary64, little-endian                 |
-| `bool`          | 1           | `0` is false; any non-zero byte is true          |
-| `bstr`          | `byte_size` | opaque byte sequence                             |
-| `tstr`          | `byte_size` | UTF-8; need not be NUL-terminated                |
+| `wire` (CDDL)   | bytes                    | data-region interpretation                                                               |
+|-----------------|--------------------------|------------------------------------------------------------------------------------------|
+| `uint`          | `byte_size` (REQUIRED)   | unsigned integer, little-endian; width fixed by the composition entry                   |
+| `int`           | `byte_size` (REQUIRED)   | signed integer, two's-complement, little-endian; width fixed by the composition entry   |
+| `uint .size N`  | N                        | unsigned integer, little-endian; width fixed                                             |
+| `int .size N`   | N                        | signed integer, two's-complement, little-endian; width fixed                            |
+| `float32`       | 4                        | IEEE 754 binary32, little-endian                                                         |
+| `float64`       | 8                        | IEEE 754 binary64, little-endian                                                         |
+| `bool`          | 1                        | `0` is false; any non-zero byte is true                                                  |
+| `bstr`          | `byte_size` (REQUIRED)   | opaque byte sequence                                                                     |
+| `tstr`          | `byte_size` (REQUIRED)   | UTF-8; need not be NUL-terminated                                                        |
+
+**Width-agnostic role types.** Plain `uint` and `int` (without `.size`) are
+**width-agnostic**: the byte width is not fixed by the atom but is REQUIRED in
+the composition entry's `byte_size`.  This lets one shared role atom serve
+different widths per carrier — for example `txn::Locator` is `byte_size 8` in
+TLM (a 64-bit memory address) and `byte_size 4` in a CAN frame (a 32-bit
+message id), under the same qname.  Use `uint .size N` / `int .size N` only
+when the width is an intrinsic property of the field, not of the protocol.
 
 `.size N` constrains an integer's value range in CDDL (RFC 8610 §3.8.1);
 FSS additionally fixes `N` as the field's exact width in the data region
 (the idiom of RFC 8610's own `audio_sample = uint .size 3` example).
-`bstr` and `tstr` are variable-width — the meta entry MUST carry an
-explicit `byte_size`.
+`bstr`, `tstr`, `uint`, and `int` are variable-width — the meta entry MUST
+carry an explicit `byte_size`.
+
+## Deferred enum encoding
+
+An atom MAY declare `default_encoding: { Meaning: wire_value, ... }` — the
+shared *meaning vocabulary* plus a canonical wire encoding.  A composition
+entry MAY override with `encoding: { ... }` to match a foreign struct's exact
+byte values while keeping the shared meaning names.  The **effective encoding**
+(override if present, else `default_encoding`) is recorded in the carrier
+meta — making the carrier self-describing — and therefore contributes to the
+carrier id.
+
+Two carriers that share an atom's meaning names but differ in wire encoding are
+still bridgeable: a bridge translates through the meaning names without loss.
+
+Example: `txn::Operation` declares `default_encoding: { Read: 0, Write: 1,
+Ignore: 2 }`.  The CAN frame composition overrides to `encoding: { Write: 0,
+Read: 1 }` to match the FMI-LS-BUS rtr byte value, while retaining the
+`Read`/`Write` meaning vocabulary shared across protocols.
 
 ## FSS layout constructs
 

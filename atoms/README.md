@@ -33,12 +33,18 @@ Anticipated future namespaces (added when concrete consumers appear):
 ## Adding an atom
 
 1. Pick a namespace; create a new one if no existing namespace fits.
-   Reserve `fss::` for FSS-internal atoms.
-2. Choose the qname, `wire` type, and version (start at `1`).
+   Reserve `core::` for FSS format primitives.  (Prefer reusing a shared
+   `txn::` role over minting a near-duplicate atom; a field that is genuinely
+   protocol-specific and not reusable vocabulary is defined *inline* in its
+   carrier composition, not here — cf. `tlm::GpOption`, `can::Ide`.)
+2. Choose the qname, `wire` type, and version (start at `1`).  A shared role
+   atom uses a width-agnostic `wire` (`uint`/`int`) and takes its width from
+   each carrier's `byte_size`.
 3. Create `atoms/<namespace>/<LeafName>.libsonnet` with the
    atom object literal (fields: `qname`, `version`, `wire`,
-   `description`, optional `allowed_values`, `mutable_by`, `read_by`,
-   `phase`).
+   `description`, optional `default_encoding` (the meaning→wire-value map for
+   an enum; a composition MAY override it per carrier), `mutable_by`,
+   `read_by`, `phase`).
 4. Add an entry to the namespace barrel `atoms/<namespace>.libsonnet`:
    `LeafName: import '<namespace>/<LeafName>.libsonnet',`.
 5. Add the human-readable entry to the namespace's `README.md`.

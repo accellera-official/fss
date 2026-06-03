@@ -14,23 +14,30 @@ CBOR meta (`fss/known_carriers/can_id.h`) from the composition.
 
 ## Atom composition
 
-Faithful FMI-LS-BUS CanTransmit semantic fields (no FMI op-header):
+The id, operation, length, and data fields are shared `txn::` roles.  The
+only CAN-specific field is the identifier-extension flag (`can::Ide`); it is
+not reusable vocabulary, so it is defined **inline** in `frame.jsonnet`
+(cf. `tlm::GpOption`) rather than as a registry atom — CAN adds no shared
+vocabulary.  `txn::Operation` uses an `encoding` override so that `rtr` maps
+as `Write=0` (data frame) / `Read=1` (remote frame), faithful to the
+FMI-LS-BUS byte value.
 
-| Offset | Size | Atom              |
-|--------|------|-------------------|
-| 0      | 4    | `can::Id`         |
-| 4      | 1    | `can::Ide`        |
-| 5      | 1    | `can::Rtr`        |
-| 6      | 2    | `can::DataLength` |
-| 8      | 8    | `can::Data` (inline; 8 bytes; `can::DataLength` bytes are valid) |
-| —      | —    | `core::Extensions` (sub-meta; no data bytes) |
+| Offset | Size | Atom                          | Notes |
+|--------|------|-------------------------------|-------|
+| 0      | 4    | `txn::Locator`                | CAN message identifier |
+| 4      | 1    | `can::Ide` (inline)           | Standard=0 (11-bit), Extended=1 (29-bit) |
+| 5      | 1    | `txn::Operation`              | enc:{Write=0, Read=1} (rtr: data=Write, remote=Read) |
+| 6      | 2    | `txn::Length`                 | valid byte count in txn::Data (0..8) |
+| 8      | 8    | `txn::Data` (inline; 8 bytes) | classic CAN ≤8 bytes; txn::Length bytes valid |
+| —      | —    | `core::Extensions` (sub-meta; no data bytes) | |
 
 Total core data region: 16 bytes.
 
-Per-field mutability, role, and phase are intrinsic to each atom; see
-[`atoms/can/`](../../atoms/can/) for the atom catalogue.
+Per-field mutability, role, and phase are intrinsic to each atom; the shared
+roles live in [`atoms/txn/`](../../atoms/txn/) (the one CAN-specific field is
+inline in `frame.jsonnet`).
 
-`can::Data` is inline (not a local-ptr) because classic CAN payload is small
+`txn::Data` is inline (not a local-ptr) because classic CAN payload is small
 and fixed (≤8 bytes).
 
 `core::Extensions` permits hops to wrap the carrier without changing the

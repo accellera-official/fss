@@ -147,25 +147,26 @@ local core = import '{_ATOMS_DIR}/core.libsonnet';
 {{
   name: 'test::tlm_ext',
   atoms: [
-    {{ atom: txn.Address64,        byte_offset:  0 }},
-    {{ atom: txn.Command,          byte_offset:  8 }},
-    {{ atom: txn.Length32,         byte_offset: 12 }},
+    {{ atom: txn.Locator,          byte_offset:  0, byte_size: 8 }},
+    {{ atom: txn.Operation,        byte_offset:  8, byte_size: 4 }},
+    {{ atom: txn.Length,           byte_offset: 12, byte_size: 4 }},
     {{ atom: txn.Data,             byte_offset: 16,
        layout: 'fss:local-ptr',
-       attrs:    {{ length_at: 'txn::Length32' }} }},
-    {{ atom: txn.Status,           byte_offset: 24 }},
+       attrs:    {{ length_at: 'txn::Length' }} }},
+    {{ atom: txn.Status,           byte_offset: 24, byte_size: 4 }},
     {{ atom: txn.StreamingWidth,   byte_offset: 28 }},
     {{ atom: txn.ByteEnable,       byte_offset: 32,
        layout: 'fss:local-ptr',
        attrs:  {{ length_at: 'txn::ByteEnableLength' }} }},
     {{ atom: txn.ByteEnableLength, byte_offset: 40 }},
     {{ atom: txn.DmiAllowed,       byte_offset: 44 }},
-    {{ atom: {{ qname: 'tlm::GpOption', version: 1, wire: 'uint .size 4',
+    {{ atom: {{ qname: 'tlm::GpOption', version: 1, wire: 'uint',
+                default_encoding: {{ MinPayload: 0, FullPayload: 1, FullPayloadAccepted: 2 }},
                 mutable_by: 'initiator', read_by: 'target', phase: 'request' }},
-       byte_offset: 48 }},
+       byte_offset: 48, byte_size: 4 }},
     {{ atom: core.Extensions, submeta: [
        // An extension field in the SAME data region, beyond the core.
-       {{ atom: txn.Address64, byte_offset: 52 }},
+       {{ atom: txn.Locator, byte_offset: 52, byte_size: 8 }},
     ] }},
   ],
 }}
@@ -173,7 +174,7 @@ local core = import '{_ATOMS_DIR}/core.libsonnet';
 
 def _tlm_shifted_address(address_offset: int) -> str:
     """
-    Synthetic shape: the real TLM core but with txn::Address64 at a
+    Synthetic shape: the real TLM core but with txn::Locator at a
     different byte_offset.
     """
     return f"""
@@ -183,13 +184,13 @@ local core = import '{_ATOMS_DIR}/core.libsonnet';
 {{
   name: 'test::tlm_shifted',
   atoms: [
-    {{ atom: txn.Address64, byte_offset: {address_offset} }},
-    {{ atom: txn.Command,   byte_offset: 8 }},
-    {{ atom: txn.Length32,  byte_offset: 12 }},
-    {{ atom: txn.Data,      byte_offset: 16,
+    {{ atom: txn.Locator,    byte_offset: {address_offset}, byte_size: 8 }},
+    {{ atom: txn.Operation,  byte_offset: 8, byte_size: 4 }},
+    {{ atom: txn.Length,     byte_offset: 12, byte_size: 4 }},
+    {{ atom: txn.Data,       byte_offset: 16,
        layout: 'fss:local-ptr',
-       attrs:    {{ length_at: 'txn::Length32' }} }},
-    {{ atom: txn.Status,    byte_offset: 24 }},
+       attrs:    {{ length_at: 'txn::Length' }} }},
+    {{ atom: txn.Status,     byte_offset: 24, byte_size: 4 }},
     {{ atom: core.Extensions }},
   ],
 }}
@@ -339,6 +340,93 @@ def test_implicit_byte_size_local_ptr():
     record('test_implicit_byte_size_local_ptr', True)
 
 # ---------------------------------------------------------------------------
+# Test 7 — deferred encoding: txn::Operation at byte_size 1 with an encoding
+# override produces a meta entry that carries the encoding dict, and a
+# different id than a shape that uses the default encoding.
+# ---------------------------------------------------------------------------
+
+def _operation_with_encoding_override() -> str:
+    """
+    Tiny shape: txn::Operation at byte_size 1 with encoding {Write:0, Read:1}.
+    Must produce a meta entry that carries that encoding (not the default
+    {Read:0, Write:1, Ignore:2}) and a distinct carrier id from a shape that
+    uses the default encoding.
+    """
+    return f"""
+local txn = import '{_ATOMS_DIR}/txn.libsonnet';
+
+{{
+  name: 'test::op_enc_override',
+  atoms: [
+    {{ atom: txn.Operation, byte_offset: 0, byte_size: 1,
+       encoding: {{ Write: 0, Read: 1 }} }},
+  ],
+}}
+"""
+
+def _operation_default_encoding() -> str:
+    """
+    Tiny shape: txn::Operation at byte_size 1 with no encoding override
+    (uses default_encoding {Read:0, Write:1, Ignore:2}).
+    """
+    return f"""
+local txn = import '{_ATOMS_DIR}/txn.libsonnet';
+
+{{
+  name: 'test::op_default_enc',
+  atoms: [
+    {{ atom: txn.Operation, byte_offset: 0, byte_size: 1 }},
+  ],
+}}
+"""
+
+def test_encoding_deferral():
+    """
+    1. The override shape's layout must show enc={Write=0, Read=1}.
+    2. The override shape's id must differ from the default-encoding shape's id.
+    """
+    tmp_override = _write_tmp_jsonnet(_operation_with_encoding_override())
+    tmp_default  = _write_tmp_jsonnet(_operation_default_encoding())
+    try:
+        rc1, out1, err1 = run(tmp_override)
+        rc2, out2, err2 = run(tmp_default)
+    finally:
+        os.unlink(tmp_override)
+        os.unlink(tmp_default)
+
+    if rc1 != 0:
+        record('test_encoding_deferral', False, f"override shape exit {rc1}: {err1.strip()}")
+        return
+    if rc2 != 0:
+        record('test_encoding_deferral', False, f"default shape exit {rc2}: {err2.strip()}")
+        return
+
+    # Check encoding appears in layout output.
+    enc_lines = [l for l in out1.splitlines() if 'txn::Operation' in l and 'enc=' in l]
+    if not enc_lines:
+        record('test_encoding_deferral', False,
+               "override shape layout does not show enc= for txn::Operation")
+        return
+    enc_line = enc_lines[0]
+    if 'Write=0' not in enc_line or 'Read=1' not in enc_line:
+        record('test_encoding_deferral', False,
+               f"encoding values wrong in layout: {enc_line.strip()!r}")
+        return
+
+    # Check ids differ.
+    id1 = extract_id(out1)
+    id2 = extract_id(out2)
+    if id1 is None or id2 is None:
+        record('test_encoding_deferral', False, "could not extract ids")
+        return
+    if id1 == id2:
+        record('test_encoding_deferral', False,
+               f"encoding override did not change carrier id ({id1!r})")
+        return
+
+    record('test_encoding_deferral', True)
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -351,6 +439,7 @@ def main():
     test_core_offset_changes_id(tlm_id)
     test_submeta_is_meta_slot()
     test_implicit_byte_size_local_ptr()
+    test_encoding_deferral()
 
     passed = sum(_results)
     total  = len(_results)

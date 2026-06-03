@@ -18,8 +18,8 @@
 
 /* Expected offsets from known_carriers/tlm/transaction.jsonnet. */
 enum {
-    EXP_ADDRESS   =  0,
-    EXP_COMMAND   =  8,
+    EXP_LOCATOR   =  0,
+    EXP_OPERATION =  8,
     EXP_LENGTH    = 12,
     EXP_DATA      = 16,
     EXP_STATUS    = 24,
@@ -46,9 +46,9 @@ int main(void) {
     int fails = 0;
 
     printf("resolve txn:: fields from FSS_TLM_META by qname:\n");
-    check("txn::Address64",        EXP_ADDRESS,   &fails);
-    check("txn::Command",          EXP_COMMAND,   &fails);
-    check("txn::Length32",         EXP_LENGTH,    &fails);
+    check("txn::Locator",          EXP_LOCATOR,   &fails);
+    check("txn::Operation",        EXP_OPERATION, &fails);
+    check("txn::Length",           EXP_LENGTH,    &fails);
     check("txn::Data",             EXP_DATA,      &fails);
     check("txn::Status",           EXP_STATUS,    &fails);
     check("txn::StreamingWidth",   EXP_STREAMING, &fails);

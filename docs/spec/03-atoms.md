@@ -23,15 +23,15 @@ Each atom is registered as an instance of the following shape:
 
 ```jsonnet
 {
-  qname:           '<namespace>::<Name>',  // string
-  version:         1,                       // integer; bumped on incompatible change
-  wire:            '<CDDL fragment>',       // flat-layout profile; see 02-encodings.md
-  description:     '<prose>',
-  allowed_values:  { Name: 0, Other: 1 },   // optional, for enum atoms
-  layout:          '<fss-layout>',          // optional; an FSS construct CDDL can't express
-  mutable_by:      'initiator' | 'target' | 'either',
-  read_by:         'initiator' | 'target' | 'both',
-  phase:           'request' | 'response' | 'both',
+  qname:             '<namespace>::<Name>',  // string
+  version:           1,                       // integer; bumped on incompatible change
+  wire:              '<CDDL fragment>',       // flat-layout profile; see 02-encodings.md
+  description:       '<prose>',
+  default_encoding:  { Name: 0, Other: 1 },  // optional; enum atoms only (see 02-encodings.md §Deferred enum encoding)
+  layout:            '<fss-layout>',          // optional; an FSS construct CDDL can't express
+  mutable_by:        'initiator' | 'target' | 'either',
+  read_by:           'initiator' | 'target' | 'both',
+  phase:             'request' | 'response' | 'both',
 }
 ```
 
@@ -47,8 +47,9 @@ misused).
   (`wire`) changes and width changes are always incompatible.
 - `wire` is the atom's type, authored as a CDDL fragment from the
   closed flat-layout profile in [02-encodings.md](02-encodings.md):
-  `'uint .size 8'` (fixed 64-bit), `'bstr'` (variable bytes), `'tstr'`
-  (UTF-8 string), and so on.  It is the single authored source of the
+  `'uint'` (width-agnostic unsigned; `byte_size` REQUIRED in the
+  composition), `'uint .size 8'` (fixed 64-bit), `'bstr'` (variable bytes),
+  `'tstr'` (UTF-8 string), and so on.  It is the single authored source of the
   field's type; the compiler derives byte width and wire-meta type
   from it.  FSS adds no parallel type vocabulary.
 - `layout` is optional and names an FSS construct CDDL cannot express —
@@ -58,8 +59,11 @@ misused).
   `layout: 'sub-meta'` and has **no `wire`** — it carries a nested meta,
   not data-region bytes.  The pointer layouts are normally a per-protocol
   override, not an atom-intrinsic value.
-- `allowed_values` constrains enum-shaped atoms: a Jsonnet object from
-  symbolic name to encoded integer value.
+- `default_encoding` is optional; present only for enum atoms.  It is a
+  Jsonnet object from symbolic meaning name to canonical wire integer value
+  (see [02-encodings.md](02-encodings.md) §Deferred enum encoding).  A
+  composition entry MAY override with `encoding: { ... }` to match a foreign
+  struct's byte values while retaining the shared meaning vocabulary.
 
 - `mutable_by` / `read_by` / `phase` are intrinsic to the atom.  Most
   atoms have a fixed role (e.g., an address is always set by the initiator,
@@ -75,9 +79,9 @@ Qnames use the form `namespace::Name`:
 - **`namespace`** is lowercase; multi-word names use hyphens
   (`tlm-events::`).  The namespace `core::` is reserved for atoms
   defined by the FSS standard itself.
-- **`Name`** is CamelCase.  A width suffix is appended where width
-  matters semantically (`Address64`, `Length32`); no suffix when
-  width is implementation detail (`Command`, `Status`).
+- **`Name`** is CamelCase and expresses the atom's semantic *role*, not
+  its wire width.  Width is a per-carrier property of width-agnostic
+  atoms (`uint`/`int`), not part of the name.
 - The separator is `::` (C++/Rust namespace style).
 
 Qname strings are the normative identifier in carrier metas.  Two
@@ -99,9 +103,9 @@ atoms/
 ├── txn.libsonnet
 ├── txn/
 │   ├── README.md
-│   ├── Address64.libsonnet
-│   ├── Command.libsonnet
-│   ├── Length32.libsonnet
+│   ├── Locator.libsonnet
+│   ├── Operation.libsonnet
+│   ├── Length.libsonnet
 │   ├── Data.libsonnet
 │   ├── Status.libsonnet
 │   ├── StreamingWidth.libsonnet
@@ -133,6 +137,34 @@ per-atom file in the namespace.
    `LeafName: import '<namespace>/<LeafName>.libsonnet',`.
 5. Add a row to the namespace's `README.md` catalogue with a link to
    the new file.
+
+## Sharing principle
+
+A field SHOULD reuse an existing shared role atom rather than define a
+near-duplicate.  The shared meaning vocabulary — `txn::Locator`,
+`txn::Operation`, `txn::Length`, `txn::Data`, etc. — is the interop key:
+a generic consumer or bridge resolves a field by qname across protocols,
+and tools that understand `txn::Locator` work on any carrier that carries
+it, regardless of wire width or encoding.
+
+**When to share:** an atom SHOULD be reused when the **role** and the
+**meaning vocabulary** match.  Wire width (`byte_size`) and wire encoding
+(`encoding`) MAY differ per carrier — those are deferred to the
+composition, not the atom definition.
+
+**When to define inline:** a field that is genuinely protocol-specific and
+not a reusable semantic concept MUST be defined **inline** in its carrier
+composition (the `atom:` value is an object literal), NOT as a registry
+atom.  Examples:
+
+- `tlm::GpOption` — a TLM memory-management artifact with no meaning on
+  `b_transport`; defined inline in `known_carriers/tlm/transaction.jsonnet`.
+- `can::Ide` — the CAN identifier-extension flag (Standard/Extended); defined
+  inline in `known_carriers/can/frame.jsonnet`.
+
+Consequently, the CAN frame composition adds **no** shared registry atoms:
+its semantic fields are `txn::{Locator, Operation, Length, Data}` plus inline
+`can::Ide` and `core::Extensions`.
 
 ## Versioning
 

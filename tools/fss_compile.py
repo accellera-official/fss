@@ -38,9 +38,23 @@ def fnv1a_64(data: bytes) -> int:
 # An atom's `wire` field is a CDDL fragment from the closed FSS profile.
 # In the flat data region it maps to a fixed byte width:
 #   uint .size N / int .size N  -> N bytes, little-endian
+#   uint / int                  -> width-agnostic role type; byte_size REQUIRED
+#                                  in the composition (the carrier fixes the
+#                                  exact width — e.g. an address is 8 bytes in
+#                                  TLM, 4 in a CAN frame).  Same role/qname,
+#                                  different layout: shared across protocols.
 #   float32 / float64           -> 4 / 8 bytes, IEEE-754 little-endian
 #   bool                        -> 1 byte
 #   bstr / tstr                 -> variable; byte_size REQUIRED in the entry
+#
+# Enumerated meaning / encoding (deferred encoding):
+#   An atom MAY declare `default_encoding: { Meaning: wire_value, ... }` — the
+#   shared *meaning vocabulary* plus a canonical wire encoding.  A composition
+#   entry MAY override with `encoding: { ... }` to match a foreign struct's
+#   exact byte values (e.g. CAN's rtr: Write=0/Read=1) while keeping the shared
+#   meaning names.  The EFFECTIVE encoding is recorded in the meta, so the
+#   carrier is self-describing and a bridge can translate between two carriers
+#   that share an atom's meanings but differ in wire encoding.
 # CDDL describes the data model only; byte offset, width-from-.size, and
 # endianness are the FSS profile's contribution.
 #
@@ -65,8 +79,8 @@ def wire_byte_size(wire: str):
         return 8
     if w == 'bool':
         return 1
-    if w in ('bstr', 'tstr'):
-        return None
+    if w in ('bstr', 'tstr', 'uint', 'int'):
+        return None   # width comes from the composition's byte_size
     raise ValueError(w)
 
 # ---------------------------------------------------------------------------
@@ -228,8 +242,9 @@ def build_meta_entry(entry: dict, source_path: str) -> dict:
             sys.exit(2)
         if derived is None:
             sys.stderr.write(
-                f"fss_compile.py: wire {wire!r} for atom {qname!r} is variable-"
-                f"width; entry requires explicit byte_size in {source_path}\n"
+                f"fss_compile.py: wire {wire!r} for atom {qname!r} has no implicit "
+                f"width; the composition entry requires an explicit byte_size in "
+                f"{source_path}\n"
             )
             sys.exit(2)
         byte_size = derived
@@ -247,6 +262,14 @@ def build_meta_entry(entry: dict, source_path: str) -> dict:
 
     if 'attrs' in entry:
         meta['attrs'] = entry['attrs']
+
+    # Effective enum encoding: composition `encoding` override, else the atom's
+    # canonical `default_encoding`.  Recorded in the meta (and thus the id) so
+    # the carrier self-describes its value semantics; a bridge translates
+    # between carriers that share the meaning names but differ in wire values.
+    encoding = entry.get('encoding', atom.get('default_encoding'))
+    if encoding is not None:
+        meta['encoding'] = encoding
 
     return meta
 
@@ -391,6 +414,8 @@ def main(argv=None):
         attrs_str = ''
         if 'attrs' in m:
             attrs_str = '  ' + ', '.join(f"{k}={v!r}" for k, v in m['attrs'].items())
+        if 'encoding' in m:
+            attrs_str += '  enc={' + ', '.join(f"{k}={v}" for k, v in m['encoding'].items()) + '}'
         print(f"  offset={m['byte_offset']:4d}  size={m['byte_size']:4d}  {m['qname']!s:<32s}  {type_str}{attrs_str}")
     print()
     print(f"CBOR meta:   {len(cbor_bytes)} bytes")

@@ -232,9 +232,9 @@ private:
             const void *m = carrier->meta_ptr; uint64_t ml = carrier->meta_size;
             auto *cache = entry->cache;
             uint32_t off_cmd, off_addr, off_len, off_data, sz;
-            if (!fss_meta_resolve(cache, carrier->id, m, ml, "txn::Command",   &off_cmd,  &sz) ||
-                !fss_meta_resolve(cache, carrier->id, m, ml, "txn::Address64", &off_addr, &sz) ||
-                !fss_meta_resolve(cache, carrier->id, m, ml, "txn::Length32",  &off_len,  &sz) ||
+            if (!fss_meta_resolve(cache, carrier->id, m, ml, "txn::Operation", &off_cmd,  &sz) ||
+                !fss_meta_resolve(cache, carrier->id, m, ml, "txn::Locator",   &off_addr, &sz) ||
+                !fss_meta_resolve(cache, carrier->id, m, ml, "txn::Length",    &off_len,  &sz) ||
                 !fss_meta_resolve(cache, carrier->id, m, ml, "txn::Data",      &off_data, &sz)) {
                 return FSS_SEND_NO_RECEIVER;  /* required field absent — reject */
             }
@@ -332,7 +332,7 @@ private:
      * self is sim_port *.  Dispatches lifecycle events:
      *   EventCode 2 (Started) → start(): elaborate + run.
      *   EventCode 5 (Stopped) → signal_stop(): stop without destroy.
-     * EventCode values from sim::EventCode.allowed_values in
+     * EventCode values from sim::EventCode.default_encoding in
      * atoms/sim/EventCode.libsonnet; not emitted by fss_compile.py. */
     static int sim_receive(void *self, fss_carrier_t *carrier)
     {

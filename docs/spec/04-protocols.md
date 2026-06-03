@@ -20,16 +20,17 @@ A composition entry MUST contain:
 
 | key            | meaning                                                                                          |
 |----------------|--------------------------------------------------------------------------------------------------|
-| `atom`         | The full atom record from the imported barrel (e.g. `txn.Address64`), carrying `qname`, `version`, `wire`, `mutable_by`, `read_by`, `phase`, etc. |
+| `atom`         | The full atom record from the imported barrel (e.g. `txn.Locator`), carrying `qname`, `version`, `wire`, `mutable_by`, `read_by`, `phase`, etc. |
 | `byte_offset`  | Offset within the data region where this atom's bytes begin.                                     |
 
 A composition entry MAY contain:
 
 | key         | when to include                                                                                   |
 |-------------|---------------------------------------------------------------------------------------------------|
-| `byte_size` | REQUIRED for `bstr` and `tstr` (no implicit size).  MUST NOT be present for fixed-width CDDL types (`uint .size N`, `int .size N`, `float32`/`float64`, `bool`) — the `wire` width is authoritative.  MAY be omitted for `fss:local-ptr` / `fss:local-ptr-nul` (implicit 8 = sizeof(void*) on 64-bit); an explicit value overrides.  MUST NOT be present on a `sub-meta` entry (it carries no data bytes). |
+| `byte_size` | REQUIRED for `bstr`, `tstr`, `uint`, and `int` (no implicit size; see [02-encodings.md](02-encodings.md) §CDDL profile).  MUST NOT be present for fixed-width CDDL types (`uint .size N`, `int .size N`, `float32`/`float64`, `bool`) — the `wire` width is authoritative.  MAY be omitted for `fss:local-ptr` / `fss:local-ptr-nul` (implicit 8 = sizeof(void*) on 64-bit); an explicit value overrides.  MUST NOT be present on a `sub-meta` entry (it carries no data bytes). |
 | `layout`    | In-process flat-layout override (e.g. `txn::Data` is a plain `bstr` in the registry but `fss:local-ptr` in the in-process TLM composition), or `sub-meta` for an extension slot.  See [02-encodings.md](02-encodings.md) §FSS layout constructs. |
 | `attrs`     | Layout-specific parameters (`length_at` for `fss:local-ptr`, etc.).                               |
+| `encoding`  | Override the atom's `default_encoding` for this carrier's wire values, while retaining the shared meaning names.  The effective encoding (this field if present, else `default_encoding`) is recorded in the carrier meta and contributes to the carrier id (see [02-encodings.md](02-encodings.md) §Deferred enum encoding). |
 
 The wire-format meta (defined in [01-carrier.md](01-carrier.md) §Entry shape) is the EXPANSION of the composition.  Each wire-format entry carries the full atom-definition info pulled from the imported record, layered with the per-protocol fields above.  A meta-builder (the reference one is `tools/fss_compile.py`) performs this expansion; both ends of a binding expand identically and therefore compute the same id.
 
@@ -41,26 +42,32 @@ local core = import '../../atoms/core.libsonnet';
 {
   name: 'tlm::transaction',
   atoms: [
-    { atom: txn.Address64,        byte_offset:  0 },
-    { atom: txn.Command,          byte_offset:  8 },
-    { atom: txn.Length32,         byte_offset: 12 },
+    { atom: txn.Locator,          byte_offset:  0, byte_size: 8 },   // uint, 8 bytes
+    { atom: txn.Operation,        byte_offset:  8, byte_size: 4 },   // uint, 4 bytes; default enc Read=0/Write=1/Ignore=2
+    { atom: txn.Length,           byte_offset: 12, byte_size: 4 },   // uint, 4 bytes
     { atom: txn.Data,             byte_offset: 16,
-      layout: 'fss:local-ptr',           // byte_size implicit 8
-      attrs:  { length_at: 'txn::Length32' } },
-    { atom: txn.Status,           byte_offset: 24 },
+      layout: 'fss:local-ptr',
+      attrs:  { length_at: 'txn::Length' } },
+    { atom: txn.Status,           byte_offset: 24, byte_size: 4 },   // int, 4 bytes; enc Ok=1/Incomplete=0/…
     { atom: txn.StreamingWidth,   byte_offset: 28 },
     { atom: txn.ByteEnable,       byte_offset: 32,
       layout: 'fss:local-ptr',
       attrs:  { length_at: 'txn::ByteEnableLength' } },
     { atom: txn.ByteEnableLength, byte_offset: 40 },
     { atom: txn.DmiAllowed,       byte_offset: 44 },
-    // tlm::GpOption — TLM memory-management artifact; defined inline
-    // (not a reusable txn:: atom); no meaning on b_transport.
-    { atom: { qname: 'tlm::GpOption', version: 1,
-              wire: 'uint .size 4',
-              allowed_values: { MinPayload: 0, FullPayload: 1,
-                                FullPayloadAccepted: 2 } },
-      byte_offset: 48 },
+    // tlm::GpOption — TLM memory-management artifact; not a reusable txn:: atom;
+    // no meaning on b_transport.  Defined inline (cf. 03-atoms.md §Sharing principle).
+    { atom: {
+        qname:            'tlm::GpOption',
+        version:          1,
+        wire:             'uint',
+        default_encoding: { MinPayload: 0, FullPayload: 1, FullPayloadAccepted: 2 },
+        mutable_by:       'initiator',
+        read_by:          'target',
+        phase:            'request',
+        description:      'TLM-2.0 generic-payload option; DMI/debug-transport only.',
+      },
+      byte_offset: 48, byte_size: 4 },
     { atom: core.Extensions },             // sub-meta: no data bytes
   ],
 }
@@ -184,7 +191,7 @@ they remain in the carrier for downstream hops.
 
 Protocol compositions are authored as Jsonnet (`.jsonnet`), importing
 per-namespace barrel files from `atoms/` and referencing atoms
-by field access (e.g. `txn.Address64`).  The `atom` field in each entry
+by field access (e.g. `txn.Locator`).  The `atom` field in each entry
 holds the full atom record; intrinsic data resolves at compile time.
 
 The atom registry at `atoms/` is shared by two kinds of carrier composition:

@@ -13,10 +13,10 @@
 // with a different id from the in-process form.
 //
 // Field map (byte_offset : atom : size):
-//   0   txn::Address64        8   uint64 — target physical address
-//   8   txn::Command          4   uint32 enum (Read=0, Write=1, Ignore=2)
-//  12   txn::Length32         4   uint32 — data byte count
-//  16   txn::Data             8   fss:local-ptr (points to Length32 bytes)
+//   0   txn::Locator          8   uint64 — target physical address
+//   8   txn::Operation        4   uint32 enum (Read=0, Write=1, Ignore=2)
+//  12   txn::Length           4   uint32 — data byte count
+//  16   txn::Data             8   fss:local-ptr (points to Length bytes)
 //  24   txn::Status           4   int32 tlm_response_status (Ok=1)
 //  28   txn::StreamingWidth   4   uint32 — wrap stride
 //  32   txn::ByteEnable       8   fss:local-ptr (points to ByteEnableLength bytes)
@@ -37,23 +37,23 @@ local core = import '../../atoms/core.libsonnet';
   name: 'tlm::transaction',
   atoms: [
     // Target physical address.
-    { atom: txn.Address64,        byte_offset:  0 },
+    { atom: txn.Locator,          byte_offset:  0, byte_size: 8 },
 
     // Operation code (Read=0, Write=1, Ignore=2).
-    { atom: txn.Command,          byte_offset:  8 },
+    { atom: txn.Operation,        byte_offset:  8, byte_size: 4 },
 
     // Number of bytes in txn::Data.
-    { atom: txn.Length32,         byte_offset: 12 },
+    { atom: txn.Length,           byte_offset: 12, byte_size: 4 },
 
     // Payload bytes.  In-process: pointer outside the carrier's data region.
     { atom: txn.Data,             byte_offset: 16,
       layout: 'fss:local-ptr',
-      attrs:  { length_at: 'txn::Length32' } },
+      attrs:  { length_at: 'txn::Length' } },
 
     // Response code (TLM tlm_response_status; Ok=1, Incomplete=0 initial).
-    { atom: txn.Status,           byte_offset: 24 },
+    { atom: txn.Status,           byte_offset: 24, byte_size: 4 },
 
-    // TLM-2.0 streaming width; equals Length32 for linear transfers.
+    // TLM-2.0 streaming width; equals Length for linear transfers.
     { atom: txn.StreamingWidth,   byte_offset: 28 },
 
     // Byte-enable mask pointer (fss:local-ptr; ByteEnableLength bytes).
@@ -72,16 +72,16 @@ local core = import '../../atoms/core.libsonnet';
     // txn:: atom).  No meaning on b_transport; carried only so the flat/foreign
     // form is a faithful generic-payload image.
     { atom: {
-        qname:          'tlm::GpOption',
-        version:        1,
-        wire:           'uint .size 4',
-        allowed_values: { MinPayload: 0, FullPayload: 1, FullPayloadAccepted: 2 },
-        mutable_by:     'initiator',
-        read_by:        'target',
-        phase:          'request',
-        description:    'TLM-2.0 generic-payload option attribute; selects minimal vs full attribute set on the DMI / debug-transport interfaces only; no meaning for a b_transport transaction.  Carried for faithful generic-payload reconstruction.',
+        qname:            'tlm::GpOption',
+        version:          1,
+        wire:             'uint',
+        default_encoding: { MinPayload: 0, FullPayload: 1, FullPayloadAccepted: 2 },
+        mutable_by:       'initiator',
+        read_by:          'target',
+        phase:            'request',
+        description:      'TLM-2.0 generic-payload option; DMI/debug-transport only, no meaning on b_transport; carried for faithful GP reconstruction.',
       },
-      byte_offset: 48 },
+      byte_offset: 48, byte_size: 4 },
 
     // Extension hook (sub-meta): no data-region bytes; excluded from the
     // id hash per docs/spec/01-carrier.md §Identity.
