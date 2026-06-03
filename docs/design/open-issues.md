@@ -24,7 +24,7 @@ known layout directly) or resolve the needed fields by qname from the
 meta (Path B).  It MUST reject any carrier it can neither recognise
 nor resolve — no reinterpreting unknown bytes at guessed offsets.
 
-Reference implementation: `languages/systemc/include/fss/systemc/artefact.h`
+Reference implementation: `languages/systemc-tlm/include/fss/systemc_tlm/artefact.h`
 (Path A: `FSS_TLM_ID` fast path; Path B: `fss_meta_resolve` for foreign
 carriers; reject on absent/incomplete meta).  Exercised by
 `fss_sc_spi_memory_load` (Path A + Path B + reject path).
@@ -111,8 +111,8 @@ the `c_meta_resolver` test (Path B resolved from the generated meta must equal
 the hand-written Path-A offsets).
 
 The generic, protocol-independent **meta resolver** (`qname → offset`, cached
-by `(id, qname)`) EXISTS at `languages/systemc/include/fss/c/meta.h` +
-`languages/systemc/meta.c`; its first consumer is the SystemC receiver's Path B.
+by `(id, qname)`) EXISTS at `languages/systemc-tlm/include/fss/c/meta.h` +
+`languages/systemc-tlm/meta.c`; its first consumer is the SystemC receiver's Path B.
 Rust/Python get their own when a consumer in those languages needs Path B.
 
 Revisit accessor codegen only if many-protocols × many-languages makes hand-

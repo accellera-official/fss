@@ -1,12 +1,12 @@
-# languages/systemc — SystemC language binding for FSS.
+# languages/systemc-tlm — SystemC-TLM language binding for FSS.
 #
 # Provides:
 #   • systemc_no_main  OBJECT  — SystemC sans sc_main, for static embedding in DLLs
 #   • cci_no_main      OBJECT  — CCI sans process-wide state, optional sibling
-#   • fss_systemc_add_module() — helper to define an FSS module .dylib
+#   • fss_systemc_tlm_add_module() — helper to define an FSS module .dylib
 
 if(NOT TARGET systemc)
-    message(STATUS "languages/systemc: 'systemc' target not found — skipping "
+    message(STATUS "languages/systemc-tlm: 'systemc' target not found — skipping "
                    "(set FSS_FETCH_SYSTEMC=ON)")
     return()
 endif()
@@ -33,7 +33,7 @@ if(FSS_TLM_ID_HEADER_AVAILABLE)
     add_dependencies(fss_c_meta_test fss-tlm-id-gen)
     add_test(NAME c_meta_resolver COMMAND fss_c_meta_test)
 else()
-    message(STATUS "languages/systemc: c_meta_resolver test skipped — FSS_TLM_ID header not generated")
+    message(STATUS "languages/systemc-tlm: c_meta_resolver test skipped — FSS_TLM_ID header not generated")
 endif()
 
 # ---------------------------------------------------------------------------
@@ -44,9 +44,9 @@ if(NOT EXISTS "${_SC_SRC_DIR}/sysc/kernel/sc_simcontext.cpp")
     set(_SC_SRC_DIR "${_SC_SRC_DIR}/src")
 endif()
 if(NOT EXISTS "${_SC_SRC_DIR}/sysc/kernel/sc_simcontext.cpp")
-    message(FATAL_ERROR "languages/systemc: cannot locate SystemC source tree under ${_SC_SRC_DIR}")
+    message(FATAL_ERROR "languages/systemc-tlm: cannot locate SystemC source tree under ${_SC_SRC_DIR}")
 endif()
-message(STATUS "languages/systemc: SystemC source dir = ${_SC_SRC_DIR}")
+message(STATUS "languages/systemc-tlm: SystemC source dir = ${_SC_SRC_DIR}")
 
 # ---------------------------------------------------------------------------
 # Gather SystemC sources: all .cpp excluding sc_main* files, plus QuickThreads
@@ -71,9 +71,9 @@ endif()
 set(_qt_asm "${_SC_SRC_DIR}/sysc/packages/qt/md/${_proc}.s")
 if(EXISTS "${_qt_asm}")
     list(APPEND _SC_SOURCES "${_qt_asm}")
-    message(STATUS "languages/systemc: QT assembly = ${_qt_asm}")
+    message(STATUS "languages/systemc-tlm: QT assembly = ${_qt_asm}")
 else()
-    message(WARNING "languages/systemc: QT assembly not found for arch '${_proc}'")
+    message(WARNING "languages/systemc-tlm: QT assembly not found for arch '${_proc}'")
 endif()
 
 # ---------------------------------------------------------------------------
@@ -165,10 +165,10 @@ endif()
 # ---------------------------------------------------------------------------
 # Helper: define an FSS-deployable SystemC module .dylib.
 # ---------------------------------------------------------------------------
-function(fss_systemc_add_module target)
+function(fss_systemc_tlm_add_module target)
     cmake_parse_arguments(ARG "" "" "SOURCES" ${ARGN})
     if(NOT ARG_SOURCES)
-        message(FATAL_ERROR "fss_systemc_add_module(${target}): SOURCES required")
+        message(FATAL_ERROR "fss_systemc_tlm_add_module(${target}): SOURCES required")
     endif()
 
     # Threads::Threads is an IMPORTED target with directory scope; re-find here
@@ -184,7 +184,7 @@ function(fss_systemc_add_module target)
 
     target_include_directories(${target} PRIVATE
         $<TARGET_PROPERTY:systemc_no_main,INTERFACE_INCLUDE_DIRECTORIES>
-        "${CMAKE_SOURCE_DIR}/languages/systemc/include"
+        "${CMAKE_SOURCE_DIR}/languages/systemc-tlm/include"
         $<TARGET_PROPERTY:fss-known-carrier-tlm,INTERFACE_INCLUDE_DIRECTORIES>
         $<$<BOOL:${FSS_SIM_ID_HEADER_AVAILABLE}>:$<TARGET_PROPERTY:fss-sim-id,INTERFACE_INCLUDE_DIRECTORIES>>)
 

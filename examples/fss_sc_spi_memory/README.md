@@ -5,7 +5,7 @@ FSS-binding form of the `sc_spi_memory` model (see `../sc_spi_memory/`).
 Built as a `.dylib` that statically embeds its own SystemC and CCI kernels.
 The host `dlopen`s it `RTLD_LOCAL` and calls `fss_create` / `fss_destroy` /
 `fss_get_endpoint` from `<fss/artefact_abi.h>`.  See
-`languages/systemc/` for the binding machinery.
+`languages/systemc-tlm/` for the binding machinery.
 
 ## Build & test
 

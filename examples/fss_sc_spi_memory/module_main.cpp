@@ -10,7 +10,7 @@
  * artefact wrapper's dispatch calls b_transport directly on the target
  * socket's fw interface — it does not use the initiator.
  */
-#include "fss/systemc/artefact.h"
+#include "fss/systemc_tlm/artefact.h"
 #include "fss/artefact_abi.h"
 
 #include "spi_memory.h"
@@ -31,7 +31,7 @@ public:
     }
 };
 
-using artefact_t = fss::systemc::artefact<fss_spi_memory_top>;
+using artefact_t = fss::systemc_tlm::artefact<fss_spi_memory_top>;
 
 extern "C" FSS_EXPORT fss_node_t *
 fss_create(fss_transport_t * /*transport*/, const char *name)

@@ -1,7 +1,7 @@
 # fss_sc_spi_memory — FSS-binding wrap of the sc_spi_memory model.
 
-if(NOT COMMAND fss_systemc_add_module)
-    message(STATUS "fss_sc_spi_memory: fss_systemc_add_module not available — skipping")
+if(NOT COMMAND fss_systemc_tlm_add_module)
+    message(STATUS "fss_sc_spi_memory: fss_systemc_tlm_add_module not available — skipping")
     return()
 endif()
 
@@ -14,7 +14,7 @@ endif()
 
 set(_SC_SPI_MEM_DIR "${CMAKE_SOURCE_DIR}/examples/sc_spi_memory")
 
-fss_systemc_add_module(fss_sc_spi_memory
+fss_systemc_tlm_add_module(fss_sc_spi_memory
     SOURCES
         module_main.cpp
         "${_SC_SPI_MEM_DIR}/spi_memory.cpp")

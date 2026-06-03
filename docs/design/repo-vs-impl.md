@@ -10,7 +10,7 @@
   - `known_carriers/` — externally-defined protocols where FSS just packages the carrier.  Currently: `tlm/transaction.jsonnet` (IEEE 1666.1).
   - `core_protocols/` — FSS-defined protocols.  Currently: `config/param_request.jsonnet`, `sim-events/event.jsonnet`.
 - **Tooling**: `tools/fss_compile.py` resolves a carrier shape to the canonical CBOR meta and computes the FNV-1a-64 carrier id.  Standalone.
-- **Code**: `abi/` (header-only C ABI: carrier, endpoint, transport_abi, artefact_abi); `transports/inproc/` (in-process transport); `languages/systemc/` (SystemC artefact wrapper + C meta resolver).  ctest 2/2 green.
+- **Code**: `abi/` (header-only C ABI: carrier, endpoint, transport_abi, artefact_abi); `transports/inproc/` (in-process transport); `languages/systemc-tlm/` (SystemC artefact wrapper + C meta resolver).  ctest 2/2 green.
 
 ## Normative carrier ids (working candidate)
 

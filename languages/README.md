@@ -17,7 +17,7 @@ language is to C.** The ABI *is* C, so:
 | Language | Directory | Binding | Status |
 |---|---|---|---|
 | C | — | none — the ABI is C; a model includes `abi/` headers directly | n/a |
-| C++ / SystemC | `systemc/` | artefact wrapper (`fss/systemc/artefact.h`) + carrier↔`tlm_generic_payload` translation; also hosts the carrier-agnostic Path-B meta resolver (`fss/c/meta.h`) it consumes | working (drives `fss_sc_spi_memory_load` + `c_meta_resolver`) |
+| C++ / SystemC | `systemc-tlm/` | artefact wrapper (`fss/systemc_tlm/artefact.h`) + carrier↔`tlm_generic_payload` translation; also hosts the carrier-agnostic Path-B meta resolver (`fss/c/meta.h`) it consumes | working (drives `fss_sc_spi_memory_load` + `c_meta_resolver`) |
 | Rust | — | demand-driven | **not built** — lands with the first SystemC→Rust federation |
 | Python | — | demand-driven | **not built** |
 | FMI / FMU | — | demand-driven | **not built** |
@@ -33,7 +33,7 @@ is guessing at the shape.  (Rust/Python directories once held `#[repr(C)]` /
 `ctypes` mirror *demos*; they were removed — self-contained loopbacks that
 exercised no FSS interop and tracked a since-superseded ABI.)
 
-The **meta resolver** (`languages/systemc/include/fss/c/meta.h` + `meta.c`) is
+The **meta resolver** (`languages/systemc-tlm/include/fss/c/meta.h` + `meta.c`) is
 the carrier-agnostic Path-B utility (resolve a field's offset by qname from the
 carrier meta, cache by `(id, qname)`) — plain C, not SystemC-specific, but the
 SystemC receiver is its only consumer today, so it lives there.  A second

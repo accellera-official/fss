@@ -6,9 +6,9 @@
 # carrier (those typed accessors live with each carrier under bindings/<lang>/)
 # and of any specific transport.
 
-add_subdirectory(systemc)   # C++ / SystemC binding (artefact wrapper + the
-                            # Path-B meta resolver it consumes; defines
-                            # fss_systemc_add_module).
+add_subdirectory(systemc-tlm)   # C++ / SystemC-TLM binding (artefact wrapper + the
+                                # Path-B meta resolver it consumes; defines
+                                # fss_systemc_tlm_add_module).
 
 add_subdirectory(fmi)       # FMI 3.0 Co-Simulation binding: turns an FMI-LS-BUS
                             # CAN-receiver Network FMU into an FSS artefact endpoint.

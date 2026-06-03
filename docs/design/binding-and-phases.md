@@ -21,7 +21,7 @@ Three things the current design does not handle:
    *as each bind arrives*, inside the artefact, on its kernel thread.
 3. **Atomic create+start.** Today the SystemC artefact constructs `top`
    and runs `sc_start(SC_ZERO_TIME)` inside `fss_create`
-   (`languages/systemc/include/fss/systemc/artefact.h`).  Elaboration is
+   (`languages/systemc-tlm/include/fss/systemc_tlm/artefact.h`).  Elaboration is
    over before `get_endpoint` returns, so there is no window to bind in.
 
 ## The three relationships

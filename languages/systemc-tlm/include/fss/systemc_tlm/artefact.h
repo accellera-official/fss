@@ -1,5 +1,5 @@
 /*
- * fss/systemc/artefact.h — SystemC binding's artefact wrapper.
+ * fss/systemc_tlm/artefact.h — SystemC-TLM binding's artefact wrapper.
  *
  * Turns a sc_module class into an FSS-deployable artefact per the
  * artefact ABI convention in docs/spec/05-abi-conventions.md.  One
@@ -40,8 +40,8 @@
  * (initiator sockets, sc_signal) will be added as the corresponding
  * protocols are wired in.
  */
-#ifndef FSS_SYSTEMC_ARTEFACT_H
-#define FSS_SYSTEMC_ARTEFACT_H
+#ifndef FSS_SYSTEMC_TLM_ARTEFACT_H
+#define FSS_SYSTEMC_TLM_ARTEFACT_H
 
 #include <systemc>
 #include <tlm>
@@ -66,7 +66,7 @@
 #include <string>
 #include <thread>
 
-namespace fss::systemc {
+namespace fss::systemc_tlm {
 
 template <class Module>
 class artefact {
@@ -459,9 +459,9 @@ private:
             }
 
         } catch (const sc_core::sc_report &e) {
-            std::cerr << "[fss::systemc] sc_report: " << e.what() << "\n";
+            std::cerr << "[fss::systemc_tlm] sc_report: " << e.what() << "\n";
         } catch (const std::exception &e) {
-            std::cerr << "[fss::systemc] exception: " << e.what() << "\n";
+            std::cerr << "[fss::systemc_tlm] exception: " << e.what() << "\n";
         }
         /* Ensure host is never left blocking on either cv. */
         {
@@ -505,6 +505,6 @@ private:
     std::condition_variable     elaborated_cv_;
 };
 
-} // namespace fss::systemc
+} // namespace fss::systemc_tlm
 
 #endif
