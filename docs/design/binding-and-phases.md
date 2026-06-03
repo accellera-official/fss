@@ -2,11 +2,12 @@
 
 Design note for the bind mechanism and its relationship to simulation
 phasing.  Grounded in `docs/papers/2024.tex` ("Simulation Phases").
-Status: **approved in principle** (2026-06-01) — all decisions settled
-(§Decisions); not yet in the normative spec.  Increment 1 implemented; a
-later iteration this session pushed the ABI further (lifecycle and bind are
-*both* protocols now, not ABI verbs — §Reference ABI surface), which
-supersedes increment 1's `fss_start` (slated for increment 2 refactor).
+Status: **approved** (2026-06-02) — decisions settled (§Decisions).  Bind
+is a transport **verb** that resolves a peer locator once and establishes a
+channel; lifecycle is a carrier over a channel bound to the `fss/sim` port;
+`send` is channel-based.  Uniform **bind-then-send** for both data and
+control.  (Supersedes the earlier "bind/lifecycle as carriers, send
+locator-addressed" iteration — see §Decisions for why.)
 
 ## Problem
 
@@ -75,82 +76,98 @@ and the boundary is load-bearing:
 A is "bound" when all of *A's* declared connections are bound — a local
 predicate, not a global one.
 
-## Bind as protocol
+## Bind
 
-Bind is a carrier exchange, not an artefact ABI verb — **with one
-irreducible floor.**  You cannot carrier-ify the act of *obtaining the
-handle a carrier is delivered to*: at `fss_create` time there is no
-`receive` to aim at.  So `fss_get_endpoint(node, name)` stays — it is the
-bootstrap that hands the transport the primordial-channel handle; only
-then can a bind-carrier flow.
+Bind establishes a channel from a local endpoint to a named peer, resolving
+the peer locator **once**.  Two irreducible transport primitives bracket it:
+`get_endpoint` (resolve a local handle — the thing carriers reach) and
+`bind` (establish the channel — `connect()`).  Neither can be a carrier: a
+carrier needs a channel to travel over, and these *make* the channel.
 
-*Endpoint vs lane.* The artefact **declares its endpoints (named ports)
-at construction**, so `get_endpoint` resolves them in the bind window even
-with **zero lanes** behind them.  A **lane** (the actual SystemC socket /
-`multi_passthrough_*` sub-binding) is built **per bind-carrier** — which
-is how N peers are discovered as binds arrive, not pre-declared.
+1. The host/launcher calls **`bind(local_endpoint, peer_locator)`**.  The
+   transport resolves `peer_locator` once (in-proc: via the artefact's
+   `get_endpoint`; cross-transport: via the configured topology) and records
+   the resolved peer on `local_endpoint`.  This is where the peer is named —
+   the point of binding.
+2. Thereafter **`send(local_endpoint, carrier)`** delivers to the bound peer
+   with no further addressing.  The string was resolved at step 1, never per
+   message.
 
-1. The host/launcher binds A to B by **sending a bind-carrier to B's
-   locator** — there is no `bind` ABI verb.  Delivery uses the
-   locator-addressed `send` (transport resolves the locator over the
-   configured topology + name resolution); the peer relationship is
-   *protocol state* each side records, not transport-level wiring.  So the
-   artefact boundary is pure carriers, and so is the transport's control
-   surface.
-2. The bind-carrier announces A's carrier-id(s) + capabilities.  B
-   replies (a second carrier).  This is **discovery**.
-3. Each side does *real local work* on receipt: the SystemC side
-   constructs and binds its adapter lane **on the kernel thread**
-   (marshalled via the existing cross-thread dispatch queue — endpoints
-   have simcontext affinity, so the host thread cannot build the socket).
-4. **Path selection falls out of discovery.** If A's send-id ==
-   B's receive-id and the transport permits (same process), they agree —
-   *once, at bind time* — to use the direct path:
-   - in-proc SystemC↔SystemC: send the live `tlm_generic_payload*` and
-     cast on receipt (**Path 1**); FSS marshalling drops out.
-   - mismatched ids / cross-process: stay on the transport-relayed FSS
-     carrier path (**Path 3/4**).
-   This moves the Path-1-vs-3/4 decision from per-send to per-bind (a
-   sender-side win) and makes "FSS is signalling, then gets out of the
-   way" concrete.
+*Endpoint vs lane.* The artefact **declares its endpoints (named ports) at
+construction**, so `get_endpoint` resolves them in the bind window.  For a
+multi-socket peer, the actual SystemC socket (`multi_passthrough_*`
+sub-binding) is built **per bind** on the kernel thread (endpoints have
+simcontext affinity, so the host thread cannot construct the socket — the
+bind is marshalled onto the kernel thread).
 
-Net: FSS is a **discovery/negotiation layer** (ICE/STUN-shaped), not
-necessarily a steady-state data path.
+**Discovery / direct-path negotiation (future, not built).** Once a channel
+is bound, the two endpoints MAY exchange a capability carrier *over it* —
+each announcing its carrier-id(s) — so that matched same-process peers agree
+to a direct route (in-proc SystemC↔SystemC: pass the live
+`tlm_generic_payload*` and cast on receipt, **Path 1**; FSS marshalling
+drops out).  Mismatched ids / cross-process stay on the resolve-by-meta
+path (**Path 3/4**).  This is a carrier *over* the channel — the layer where
+the earlier "bind as protocol" intuition correctly lives — and it moves the
+Path-1-vs-3/4 choice from per-send to per-bind.  Deferred until a federation
+needs it.
 
-## Reference ABI surface (minimized)
+## Reference ABI surface
 
-The guiding rule: **the ABI is only what cannot be a carrier.** Everything
-else — bind, lifecycle, config, time — is a carrier to a port.  Two
-irreducible primitives remain at the transport, one floor at the artefact:
+The guiding rule: **the ABI is only what cannot be a carrier.** Two
+transport operations are irreducible because they *establish the channel a
+carrier travels over* — they cannot themselves ride a carrier:
 
-**Transport ABI** — `open` / `close` / `get_endpoint` / `send`:
-- `send(endpoint, carrier)` is **locator-addressed**: the carrier names its
-  destination; the transport resolves it over the configured topology + name
-  resolution.  No pre-set peer pointer required.
-- **No `bind` verb, no `start` verb** — both removed.  The only irreducible
-  transport jobs are *resolve a local handle* (`get_endpoint`) and *deliver
-  a carrier to a locator* (`send`).
+- **`get_endpoint`** — resolve a local handle (the thing a carrier is
+  delivered *to*).  The `socket()`.
+- **`bind`** — establish a channel from a local endpoint to a *named peer*,
+  resolving the peer locator **exactly once**.  The `connect()`.
+
+Everything else — lifecycle, config, time, capability discovery — is a
+carrier sent **over an established channel** to a port.
+
+**Transport ABI** — `open` / `close` / `get_endpoint` / `bind` / `send_to`:
+- `bind(local_endpoint, peer_locator)` — resolve `peer_locator` once and
+  **install the outbound channel on the endpoint** (`local->send` /
+  `local->send_ctx`).  This is where the peer is named; the point of binding.
+- `send_to(peer_locator, carrier)` — one-shot resolve + deliver, no standing
+  channel (nothing bound, nothing to mutate).  For occasional point-to-point
+  traffic (lifecycle pings).
+- **No `transport->send`.** On a bound channel the model delivers with
+  `endpoint->send(endpoint->send_ctx, carrier)` — a direct call to the
+  installed callback, no transport on the hot path (a binding may wrap that
+  one-liner; the ABI ships no helper).  (A locator-addressed `send` would be
+  connectionless — it would mean we never bound; that was the wrong turn.)
 
 **Artefact ABI** — `fss_create` / `fss_get_endpoint` / `fss_destroy`:
 - `fss_create` constructs and **parks in the bind window** (no `sc_start`).
   No mid-elaboration pause, so **no psystemc dependency**.
-- `fss_get_endpoint(node, name)` is the **irreducible floor** — it yields
-  the handle carriers target, which cannot itself be a carrier.
-- **No `fss_start`** — closing the bind window is triggered by a
-  `sim::event{Started}` carrier to the `fss/sim` port (§Standard ports).
+- `fss_get_endpoint(node, name)` is the resolution floor.
+- **No `fss_start`** — closing the bind window is a `sim::event{Started}`
+  carrier delivered to the `fss/sim` port (§Standard ports).
 
-`fss_endpoint_t { self, receive, … }` keeps `receive` as the delivery
-primitive; the `peer` field becomes recorded protocol state (locator
-resolution cache), not transport wiring.
+`fss_endpoint_t { self, receive, send, send_ctx }`: inbound and outbound are
+symmetric (same `fss_carrier_fn` signature, same return contract).  The
+**artefact** installs `receive` (inbound); the **transport** installs
+`send`/`send_ctx` at `bind` (outbound).  `send` returns what the peer's
+`receive` returned.  In-proc 1:1 bind is the identity
+`local->send = peer->receive; local->send_ctx = peer->self` — no shim, and
+nothing for a model to bypass (the channel is private behind `send_ctx`).
+
+**Uniform model: bind-then-send.** Data and control are the same shape —
+bind a local endpoint (to a data socket *or* the `fss/sim` port), then
+deliver via `endpoint->send(...)`; or use `send_to` for a one-shot.  One
+delivery signature, one mental model.
 
 ## Standard ports
 
 Two kinds of endpoint:
 - **Data endpoints** — *model-provided*, *model-named* (`socket`, `can_rx`);
-  carry domain carriers (TLM, CAN).  Bind-carriers target these.
+  carry domain carriers (TLM, CAN).  A peer binds to these and sends.
 - **Standard control ports** — *binding-provided*, *FSS-named*; carry FSS
   protocol carriers.  The model does not implement them; the language
-  binding does (its handler drives the kernel).
+  binding does (its handler drives the kernel).  A peer binds to these the
+  same way (uniform bind-then-send) and sends `sim::event` / `config::`
+  carriers.
 
 Naming: a **reserved `fss/` segment** under the node.  Model authors MUST
 NOT use an `fss` segment.  Defined ports:
@@ -181,12 +198,19 @@ deferred — this note settles the bind-time + lifecycle-trigger model.
 
 ## Decisions
 
-- **[DECIDED] Bind is a reserved carrier**, delivered via `receive` (not
-  a dedicated `fss_bind` entry).  Chosen for expandability: control
-  operations we forget today (discovery, capability, phase, time-grant)
-  can be added as carriers tomorrow with no ABI change, and every
-  transport gets them for free.  Floor: `fss_get_endpoint` stays (the
-  handle a bind-carrier targets cannot itself be a carrier).
+- **[DECIDED — revised 2026-06-02] Bind is a transport verb, not a carrier.**
+  An earlier iteration made bind a carrier and `send` locator-addressed;
+  that was a "bootstrap yourself by your own laces" error — a bind that has
+  to be carried over the channel it is meant to create cannot be the thing
+  that creates it, and a `send` that re-addresses every message means no
+  bind ever happened.  Corrected: `bind(local, peer_locator)` resolves the
+  peer **once** and establishes the channel; `send(endpoint, carrier)` is
+  channel-based.  Bind joins `get_endpoint` as an irreducible primitive (it
+  establishes the channel, so it cannot ride one).  The expandability that
+  motivated "bind as carrier" is preserved one layer up: capability /
+  discovery (e.g. announcing carrier-ids to negotiate the Path-1 direct
+  route) is a carrier exchanged *over* the established channel — future
+  work, not built yet.
 - **[DECIDED] Two separable properties, split:**
   - *(a) Identify-or-reject (safety) = MUST.*  A receiver MUST identify a
     carrier — by `id`, or by resolving its meta by qname — before
@@ -209,15 +233,12 @@ deferred — this note settles the bind-time + lifecycle-trigger model.
   topology).  Direction set; exact grammar finalised when the first
   cross-transport federation forces the detail (today only in-proc, where
   the locator is effectively dylib + endpoint name).
-- **[DECIDED] Lifecycle is a protocol, not ABI verbs.**  `start`/`stop`/
-  `pause`/… are `sim::event` carriers to the `fss/sim` port, not C verbs.
-  `fss_start` (increment 1) is therefore superseded.  The kernel mechanism
-  (deferred `sc_start`, bind window) survives; only the *trigger* moves
-  from a verb to a carrier.  Consistent extension of bind-as-protocol.
-- **[DECIDED] `bind` eliminated as a transport verb.**  `send` is
-  locator-addressed; bind is purely a carrier to a peer locator; the peer
-  relationship is recorded protocol state.  Transport ABI = `open` /
-  `close` / `get_endpoint` / `send`.
+- **[DECIDED] Lifecycle is a protocol, not an ABI verb.**  `start`/`stop`/
+  `pause`/… are `sim::event` carriers sent over a channel bound to the
+  `fss/sim` port, not C verbs.  `fss_start` is superseded.  The kernel
+  mechanism (deferred `sc_start`, bind window) survives; only the *trigger*
+  moves from a verb to a carrier.  (Bind itself stays a verb — see above; a
+  carrier needs a channel, and bind makes one.)
 - **[DECIDED] Standard ports** (§Standard ports): reserved `fss/` segment;
   `fss/sim` (lifecycle+time) = MUST, `fss/config` = MAY (advertised by
   presence — null `get_endpoint` ⇒ unsupported).  Two endpoint kinds:
@@ -261,10 +282,27 @@ carrier id `0xa77eea52894cb077` (after core::Extensions rename + slot added); ph
   Rust/Python runtime mirrors still name the old verbs / `FSS_SEND_UNBOUND`
   — fold into the spec-promotion pass.
 
+**Increment 1.6 — DONE (2026-06-03), ctest 7/7 green.**  Bind correction +
+send-callback model:
+- Endpoint: unified `fss_carrier_fn` (`int(void*, carrier*)`) for both
+  `receive` and `send`; fields `{ self, receive, send, send_ctx }` (no
+  `peer`).  `endpoint.h` is just the struct + typedef — no helper (delivery
+  is `ep->send(ep->send_ctx, c)`; the probe keeps a local `fss_send` sugar).
+- Transport ABI: `open / close / get_endpoint / bind / send_to`.  `bind`
+  installs the outbound channel (in-proc: `local->send = peer->receive`,
+  identity, no shim); `send_to` is the one-shot.  No `transport->send`.
+- Deleted the bind *carrier* machinery (`core_protocols/bind/`, `atoms/bind/`,
+  `FSS_BIND_ID`, the `endpoint_receive` bind branch).  Receive callbacks
+  (`endpoint_receive`, `sim_receive`) now return `int` (status).
+- `load_probe`: `bind(ep_data, "socket")` + `fss_send` for data; `send_to`
+  for `Started`/`Stopped` lifecycle pings.
+- Capability/discovery carrier (Path-1 negotiation over the channel) remains
+  future (increment 2).
+
 **Increment 2 (deferred):** per-bind SystemC **lane** construction on the
 kernel thread (multi-socket); initiator-side artefact wrapping;
-SystemC→SystemC federation; discovery-driven Path-1 selection at bind
-(fill the bind-carrier's announced-id payload).
+SystemC→SystemC federation; the capability/discovery carrier + Path-1
+selection at bind.
 
 ## Non-goals (this note)
 

@@ -73,7 +73,7 @@ misused).
 Qnames use the form `namespace::Name`:
 
 - **`namespace`** is lowercase; multi-word names use hyphens
-  (`tlm-events::`).  The namespace `fss::` is reserved for atoms
+  (`tlm-events::`).  The namespace `core::` is reserved for atoms
   defined by the FSS standard itself.
 - **`Name`** is CamelCase.  A width suffix is appended where width
   matters semantically (`Address64`, `Length32`); no suffix when
@@ -103,7 +103,11 @@ atoms/
 │   ├── Command.libsonnet
 │   ├── Length32.libsonnet
 │   ├── Data.libsonnet
-│   └── Status.libsonnet
+│   ├── Status.libsonnet
+│   ├── StreamingWidth.libsonnet
+│   ├── ByteEnable.libsonnet
+│   ├── ByteEnableLength.libsonnet
+│   └── DmiAllowed.libsonnet
 ├── config.libsonnet
 ├── config/
 │   └── ...

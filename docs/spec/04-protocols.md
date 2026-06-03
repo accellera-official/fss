@@ -41,14 +41,27 @@ local core = import '../../atoms/core.libsonnet';
 {
   name: 'tlm::transaction',
   atoms: [
-    { atom: txn.Address64, byte_offset: 0  },
-    { atom: txn.Command,   byte_offset: 8  },
-    { atom: txn.Length32,  byte_offset: 12 },
-    { atom: txn.Data,      byte_offset: 16,
-      layout:   'fss:local-ptr',           // byte_size implicit 8
-      attrs:    { length_at: 'txn::Length32' } },
-    { atom: txn.Status,    byte_offset: 24 },
-    { atom: core.Extensions },                    // sub-meta: no data bytes
+    { atom: txn.Address64,        byte_offset:  0 },
+    { atom: txn.Command,          byte_offset:  8 },
+    { atom: txn.Length32,         byte_offset: 12 },
+    { atom: txn.Data,             byte_offset: 16,
+      layout: 'fss:local-ptr',           // byte_size implicit 8
+      attrs:  { length_at: 'txn::Length32' } },
+    { atom: txn.Status,           byte_offset: 24 },
+    { atom: txn.StreamingWidth,   byte_offset: 28 },
+    { atom: txn.ByteEnable,       byte_offset: 32,
+      layout: 'fss:local-ptr',
+      attrs:  { length_at: 'txn::ByteEnableLength' } },
+    { atom: txn.ByteEnableLength, byte_offset: 40 },
+    { atom: txn.DmiAllowed,       byte_offset: 44 },
+    // tlm::GpOption — TLM memory-management artifact; defined inline
+    // (not a reusable txn:: atom); no meaning on b_transport.
+    { atom: { qname: 'tlm::GpOption', version: 1,
+              wire: 'uint .size 4',
+              allowed_values: { MinPayload: 0, FullPayload: 1,
+                                FullPayloadAccepted: 2 } },
+      byte_offset: 48 },
+    { atom: core.Extensions },             // sub-meta: no data bytes
   ],
 }
 ```
@@ -82,7 +95,8 @@ A protocol's behaviour is specified at two scales:
 ## Roles
 
 The `initiator` and `target` roles are positional in a binding —
-the spec does NOT specify which side of `bind(a, b)` is which.  The
+the spec does NOT specify which side of `bind(local, peer_locator)` is
+`initiator` and which is `target`.  The
 protocol's behaviour determines the roles: the side that constructs
 and sends a carrier is its initiator; the side that mutates and
 returns it is its target.  Symmetric protocols use `either` and
@@ -103,7 +117,7 @@ data region*.  It carries no data of its own and no nested data pointer.
 per-carrier choice with a clear convention:
 
 - An **FSS-native carrier** (one this standard or a protocol built on it
-  defines — e.g. `bind`, `sim::event`, `config::param_request`,
+  defines — e.g. `sim::event`, `config::param_request`,
   `tlm::transaction`) SHOULD include the `core::Extensions` slot, so that
   anything FSS itself defines is extensible by default.
 - A **foreign-wrapping carrier** (one that maps a fixed external or
@@ -186,5 +200,12 @@ Each carrier under `core_protocols/<name>/` or `known_carriers/<name>/` provides
 - `README.md` — atom composition table with per-field annotations,
   Mermaid sequence diagram(s), and prose for any multi-carrier
   choreography.
-- (transitional) `bindings/<lang>/...` — language-specific accessors
-  generated from or hand-tracked against the composition.
+
+Generated headers (e.g. `fss/known_carriers/tlm_id.h`,
+`fss/core_protocols/sim.h`) are emitted by `tools/fss_compile.py
+--emit-c-header` and carry the carrier ID constant and canonical meta
+bytes.  Hand-written field accessors (offsets against the composition)
+are the intended approach; consumers use the known-id fast path (Path A)
+or the meta resolver (Path B) as described in
+[05-abi-conventions.md](05-abi-conventions.md) §Consuming a carrier's
+fields.

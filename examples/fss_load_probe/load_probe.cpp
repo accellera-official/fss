@@ -1,18 +1,21 @@
 /*
  * fss_load_probe — in-proc receive-path smoke test for a SystemC FSS artefact.
  *
- * Opens an artefact .dylib via the in-proc transport and exercises the
- * carrier-driven lifecycle and the three receive paths plus reject:
+ * Opens an artefact .dylib via the in-proc transport and exercises bind +
+ * fss_send on the data path, send_to for lifecycle, and the three receive
+ * paths plus reject:
  *
- *   Bind (carrier)  — FSS_BIND_ID carrier sent to "socket" (bind notification).
- *   Start (carrier) — sim::event{Started} sent to "fss/sim" (elaborate + run).
- *   Path 1 (fast)   — carrier carries a live tlm_generic_payload; id = FSS_TLM_ID.
- *                     The receiver static_casts and dispatches it (zero copy).
- *   Path 3/4        — a FOREIGN id with the portable flat layout + meta; the
- *                     receiver resolves the txn:: fields by qname (miss=path 4,
- *                     then hit=path 3) and populates a payload.  Sent twice.
- *   Reject          — unknown id, no meta: must NOT be dispatched.
- *   Stop (carrier)  — sim::event{Stopped} sent to "fss/sim".
+ *   Bind data     — t->bind(&ep_data, "socket") installs ep_data's outbound
+ *                   channel; data carriers go via fss_send(&ep_data, ...).
+ *   Start         — sim::event{Started} via send_to("fss/sim") (one-shot;
+ *                   no standing control channel) → elaborate + run.
+ *   Path 1 (fast) — carrier carries a live tlm_generic_payload; id = FSS_TLM_ID.
+ *                   The receiver static_casts and dispatches it (zero copy).
+ *   Path 3/4      — a FOREIGN id with the portable flat layout + meta; the
+ *                   receiver resolves the txn:: fields by qname (miss=path 4,
+ *                   then hit=path 3) and populates a payload.  Sent twice.
+ *   Reject        — unknown id, no meta: must NOT be dispatched.
+ *   Stop          — sim::event{Stopped} via send_to("fss/sim").
  *
  * It builds a real tlm_generic_payload for Path 1, so this driver is a SystemC
  * program (entry point sc_main; it never calls sc_start — it only constructs
@@ -20,7 +23,6 @@
  */
 #include "fss/transport_abi.h"
 #include "fss/known_carriers/tlm_id.h"   /* generated: FSS_TLM_ID / FSS_TLM_META */
-#include "fss/core_protocols/bind.h"     /* generated: FSS_BIND_ID */
 #include "fss/core_protocols/sim.h"      /* generated: FSS_SIM_ID */
 #include "inproc.h"
 
@@ -32,6 +34,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+
+/* Local convenience: deliver on a bound endpoint's outbound channel.
+ * The ABI is just the struct (fss/endpoint.h) — this one-liner is caller
+ * sugar, not part of the ABI. */
+static inline int fss_send(fss_endpoint_t *ep, fss_carrier_t *c)
+{
+    if (!ep || !ep->send) return FSS_SEND_UNBOUND;
+    return ep->send(ep->send_ctx, c);
+}
 
 static constexpr uint64_t FOREIGN_ID = 0xF0F0F0F0F0F0F0F0ULL;  /* != FSS_TLM_ID */
 
@@ -60,7 +71,7 @@ namespace {
 }
 
 /* Path 1: a real generic payload, cast-dispatched (zero copy). */
-static bool path1(fss_transport_t *t, const char *dest)
+static bool path1(fss_transport_t *t, fss_endpoint_t *ep)
 {
     uint8_t wbuf[] = { 0xDE, 0xAD, 0xBE, 0xEF };
     tlm::tlm_generic_payload gp;
@@ -78,7 +89,7 @@ static bool path1(fss_transport_t *t, const char *dest)
     c.id = FSS_TLM_ID; c.data_ptr = &gp;
     c.meta_ptr = (void *)FSS_TLM_META; c.meta_size = FSS_TLM_META_LEN;
     std::printf("[path1] send GP id=FSS_TLM_ID data_ptr=%p\n", (void *)&gp);
-    if (t->send(t->self, dest, &c) != FSS_SEND_OK ||
+    if (fss_send(ep, &c) != FSS_SEND_OK ||
         gp.get_response_status() != tlm::TLM_OK_RESPONSE)
         return false;
 
@@ -93,7 +104,7 @@ static bool path1(fss_transport_t *t, const char *dest)
     fss_carrier_t rc {};
     rc.id = FSS_TLM_ID; rc.data_ptr = &rgp;
     rc.meta_ptr = (void *)FSS_TLM_META; rc.meta_size = FSS_TLM_META_LEN;
-    if (t->send(t->self, dest, &rc) != FSS_SEND_OK ||
+    if (fss_send(ep, &rc) != FSS_SEND_OK ||
         rgp.get_response_status() != tlm::TLM_OK_RESPONSE ||
         std::memcmp(rbuf, wbuf, 4) != 0)
         return false;
@@ -103,7 +114,7 @@ static bool path1(fss_transport_t *t, const char *dest)
 }
 
 /* Path 4 then 3: foreign id, portable flat layout + meta → resolve by qname. */
-static bool path34(fss_transport_t *t, const char *dest)
+static bool path34(fss_transport_t *t, fss_endpoint_t *ep)
 {
     for (int pass = 0; pass < 2; ++pass) {
         uint8_t payload[] = { 0xCA, 0xFE, 0xBA, 0xBE };
@@ -126,7 +137,7 @@ static bool path34(fss_transport_t *t, const char *dest)
                     pass == 0 ? "(cache miss → lookup)" : "(cache hit)");
         int32_t got_st = 0;
         std::memcpy(&got_st, flat + OFF_STATUS, sizeof(got_st));
-        if (t->send(t->self, dest, &c) != FSS_SEND_OK) return false;
+        if (fss_send(ep, &c) != FSS_SEND_OK) return false;
         std::memcpy(&got_st, flat + OFF_STATUS, sizeof(got_st));
         if (got_st != STATUS_OK) {
             std::printf("[path%d] FAIL: status=%d want %d\n", pass == 0 ? 4 : 3, got_st, STATUS_OK);
@@ -138,7 +149,7 @@ static bool path34(fss_transport_t *t, const char *dest)
 }
 
 /* Reject: unknown id, no meta — must not be dispatched (status untouched). */
-static bool reject(fss_transport_t *t, const char *dest)
+static bool reject(fss_transport_t *t, fss_endpoint_t *ep)
 {
     uint8_t flat[TLM_DATA_SIZE] = {};
     int32_t init_st = 0xFF;
@@ -146,7 +157,7 @@ static bool reject(fss_transport_t *t, const char *dest)
     fss_carrier_t c {};
     c.id = 0; c.data_ptr = flat; c.data_size = TLM_DATA_SIZE; c.meta_ptr = nullptr;
     std::printf("[reject] send unknown id, no meta\n");
-    t->send(t->self, dest, &c);
+    fss_send(ep, &c);
     int32_t got_st = 0;
     std::memcpy(&got_st, flat + OFF_STATUS, sizeof(got_st));
     if (got_st != (int32_t)0xFF) return false;
@@ -157,7 +168,7 @@ static bool reject(fss_transport_t *t, const char *dest)
 /* Optional micro-measurement (FSS_BENCH=1): Path-1 cast vs Path-3 cached.
  * Both incur the same cross-kernel dispatch hop; the delta isolates the FSS
  * translation cost (cast vs cached-resolve + scalar populate). */
-static void bench(fss_transport_t *t, const char *dest)
+static void bench(fss_transport_t *t, fss_endpoint_t *ep)
 {
     const int N = 50000;
     using clk = std::chrono::steady_clock;
@@ -172,7 +183,7 @@ static void bench(fss_transport_t *t, const char *dest)
 
     auto a = clk::now();
     for (int i = 0; i < N; ++i) { gp.set_response_status(tlm::TLM_INCOMPLETE_RESPONSE);
-                                  t->send(t->self, dest, &c1); }
+                                  fss_send(ep, &c1); }
     auto b = clk::now();
 
     uint8_t flat[TLM_DATA_SIZE] = {};
@@ -184,10 +195,10 @@ static void bench(fss_transport_t *t, const char *dest)
     fss_carrier_t c3 {};
     c3.id = FOREIGN_ID; c3.data_ptr = flat; c3.data_size = TLM_DATA_SIZE;
     c3.meta_ptr = (void *)FSS_TLM_META; c3.meta_size = FSS_TLM_META_LEN;
-    t->send(t->self, dest, &c3);   /* warm the resolver cache */
+    fss_send(ep, &c3);   /* warm the resolver cache */
 
     auto c = clk::now();
-    for (int i = 0; i < N; ++i) t->send(t->self, dest, &c3);
+    for (int i = 0; i < N; ++i) fss_send(ep, &c3);
     auto d = clk::now();
 
     auto ns = [](auto x, auto y, int n) {
@@ -217,54 +228,44 @@ int sc_main(int argc, char *argv[])
         return rc;
     }
 
-    /* Register the data endpoint in the transport registry. */
-    if (!t->get_endpoint(t->self, node, "socket")) {
-        std::fprintf(stderr, "get_endpoint(socket) failed\n");
+    /* Bind the probe's local data endpoint to the artefact's "socket". */
+    fss_endpoint_t ep_data{};
+    if (t->bind(t->self, &ep_data, "socket") != FSS_SEND_OK) {
+        std::fprintf(stderr, "bind(socket) failed\n");
         t->close(t->self, node);
         fss_inproc_transport_destroy(t);
         return rc;
     }
 
-    /* Register the sim control port in the transport registry. */
-    if (!t->get_endpoint(t->self, node, "fss/sim")) {
-        std::fprintf(stderr, "get_endpoint(fss/sim) failed\n");
-        t->close(t->self, node);
-        fss_inproc_transport_destroy(t);
-        return rc;
-    }
-
-    /* BIND: send a bind carrier to the data endpoint (mechanism, no payload). */
-    fss_carrier_t bc {};
-    bc.id = FSS_BIND_ID;
-    t->send(t->self, "socket", &bc);
-
-    /* START: sim::event{Started} → elaborate + run.
-     * sim_receive → start() blocks until elaborated_ is set. */
+    /* Lifecycle pings go one-shot via send_to (no standing control channel):
+     * START — sim::event{Started} → elaborate + run.  send_to resolves
+     * "fss/sim" and delivers; the artefact's sim_receive → start() blocks
+     * until elaborated_ is set. */
     uint8_t sim_buf[4] = {};
     uint32_t started_code = SIM_EVENTCODE_STARTED;  /* 2 */
     std::memcpy(sim_buf, &started_code, sizeof(started_code));
     fss_carrier_t sc {};
     sc.id = FSS_SIM_ID; sc.data_ptr = sim_buf; sc.data_size = sizeof(sim_buf);
-    if (t->send(t->self, "fss/sim", &sc) != FSS_SEND_OK) {
-        std::fprintf(stderr, "send(fss/sim, Started) failed\n");
+    if (t->send_to(t->self, "fss/sim", &sc) != FSS_SEND_OK) {
+        std::fprintf(stderr, "send_to(fss/sim, Started) failed\n");
         t->close(t->self, node);
         fss_inproc_transport_destroy(t);
         return rc;
     }
 
-    if (path1(t, "socket") && path34(t, "socket") && reject(t, "socket")) {
+    if (path1(t, &ep_data) && path34(t, &ep_data) && reject(t, &ep_data)) {
         std::printf("[OK] %s (path1 cast + path3/4 resolve + reject)\n", argv[1]);
         rc = 0;
-        if (std::getenv("FSS_BENCH")) bench(t, "socket");
+        if (std::getenv("FSS_BENCH")) bench(t, &ep_data);
     }
 
-    /* STOP: sim::event{Stopped} → signal_stop() (idempotent). */
+    /* STOP: sim::event{Stopped} → signal_stop() (idempotent), one-shot. */
     uint8_t stop_buf[4] = {};
     uint32_t stopped_code = SIM_EVENTCODE_STOPPED;  /* 5 */
     std::memcpy(stop_buf, &stopped_code, sizeof(stopped_code));
     fss_carrier_t stopc {};
     stopc.id = FSS_SIM_ID; stopc.data_ptr = stop_buf; stopc.data_size = sizeof(stop_buf);
-    t->send(t->self, "fss/sim", &stopc);
+    t->send_to(t->self, "fss/sim", &stopc);
 
     t->close(t->self, node);
     fss_inproc_transport_destroy(t);

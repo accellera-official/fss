@@ -8,7 +8,7 @@
  * auto-wraps the discovered TLM target socket as an FSS endpoint
  * speaking the TLM carrier (known_carriers/tlm/).
  *
- * Lifecycle (carrier-driven, increment 1.5):
+ * Lifecycle (bind-then-send, increment 1.6):
  *   fss_create       → constructs Module top(name) on the kernel thread,
  *                      then parks: the bind window is open.  Host thread
  *                      BLOCKS until top is constructed (constructed_ set).
@@ -16,11 +16,13 @@
  *                      is safe pre-sc_start over the constructed tree).
  *                      get_endpoint("fss/sim") returns a binding-provided
  *                      standard control port; no model involvement needed.
- *   send("fss/sim", sim::event{Started}) → closes the bind window:
+ *   bind(local,"fss/sim") OR send_to("fss/sim", …) → a peer delivers a
+ *                      sim::event carrier to the fss/sim control port.
+ *   sim::event{Started} → closes the bind window:
  *                      sc_start(SC_ZERO_TIME) completes elaboration, then
  *                      sc_start() runs the kernel.  Host BLOCKS until
  *                      elaboration is done (elaborated_ set).
- *   send("fss/sim", sim::event{Stopped}) → signals stop without destroy.
+ *   sim::event{Stopped} → signals stop without destroy.
  *   fss_destroy      → signals stop (idempotent); joins kernel thread.
  *
  * Each DLL statically embeds its own SystemC and is loaded RTLD_LOCAL,
@@ -48,9 +50,9 @@
 #include <cci/utils/broker.h>
 
 #include "fss/endpoint.h"
+#include "fss/transport_abi.h"   /* FSS_SEND_* status codes */
 #include "fss/known_carriers/tlm_id.h"   /* generated: FSS_TLM_ID / FSS_TLM_META */
 #include "fss/c/meta.h"                  /* Path-B: resolve fields by qname */
-#include "fss/core_protocols/bind.h"     /* generated: FSS_BIND_ID */
 #include "fss/core_protocols/sim.h"      /* generated: FSS_SIM_ID */
 #include <cstring>
 
@@ -122,9 +124,10 @@ public:
         if (std::strcmp(local_name, "fss/sim") == 0) {
             if (!sim_port_ready_) {
                 sim_port_.owner            = this;
-                sim_port_.endpoint.self    = &sim_port_;
-                sim_port_.endpoint.receive = &artefact::sim_receive;
-                sim_port_.endpoint.peer    = nullptr;
+                sim_port_.endpoint.self     = &sim_port_;
+                sim_port_.endpoint.receive  = &artefact::sim_receive;
+                sim_port_.endpoint.send     = nullptr;   /* artefact endpoints are inbound only */
+                sim_port_.endpoint.send_ctx = nullptr;
                 sim_port_ready_            = true;
             }
             return &sim_port_.endpoint;
@@ -154,9 +157,10 @@ public:
         e.fw_if            = &tgt->get_base_interface();
         e.owner            = this;
         e.cache            = fss_meta_cache_create();
-        e.endpoint.self    = &e;
-        e.endpoint.receive = &artefact::endpoint_receive;
-        e.endpoint.peer    = nullptr;
+        e.endpoint.self     = &e;
+        e.endpoint.receive  = &artefact::endpoint_receive;
+        e.endpoint.send     = nullptr;   /* artefact endpoints are inbound only */
+        e.endpoint.send_ctx = nullptr;
 
         return &e.endpoint;
     }
@@ -192,18 +196,13 @@ private:
         fss_meta_cache_t            *cache = nullptr;    /* (id,qname)→offset, foreign carriers */
     };
 
-    /* Static receive callback: self is endpoint_entry *. */
-    static void endpoint_receive(void *self, fss_carrier_t *carrier)
+    /* Static receive callback (fss_carrier_fn): self is endpoint_entry *.
+     * Returns FSS_SEND_OK once dispatched, or a reason if rejected. */
+    static int endpoint_receive(void *self, fss_carrier_t *carrier)
     {
         auto *entry = static_cast<endpoint_entry *>(self);
-        if (!entry || !carrier) return;
-        if (carrier->id == FSS_BIND_ID) {
-            /* Control carrier: bind notification.  Increment 1 installs the
-             * mechanism only; the announced-peer-id payload is unused until
-             * increment 2.  Never dispatched as TLM. */
-            return;
-        }
-        if (!entry->fw_if || !entry->owner || !carrier->data_ptr) return;
+        if (!entry || !carrier) return FSS_SEND_NO_RECEIVER;
+        if (!entry->fw_if || !entry->owner || !carrier->data_ptr) return FSS_SEND_NO_RECEIVER;
 
         auto *art = entry->owner;
 
@@ -228,7 +227,7 @@ private:
              * eager-populate a vanilla payload (copy the scalar header, alias
              * the data pointer).  Reject if the meta is absent or a required
              * field isn't there; never reinterpret unknown bytes. */
-            if (!carrier->meta_ptr) return;
+            if (!carrier->meta_ptr) return FSS_SEND_NO_RECEIVER;
             data = static_cast<uint8_t *>(carrier->data_ptr);
             const void *m = carrier->meta_ptr; uint64_t ml = carrier->meta_size;
             auto *cache = entry->cache;
@@ -237,7 +236,7 @@ private:
                 !fss_meta_resolve(cache, carrier->id, m, ml, "txn::Address64", &off_addr, &sz) ||
                 !fss_meta_resolve(cache, carrier->id, m, ml, "txn::Length32",  &off_len,  &sz) ||
                 !fss_meta_resolve(cache, carrier->id, m, ml, "txn::Data",      &off_data, &sz)) {
-                return;                       /* required field absent — reject */
+                return FSS_SEND_NO_RECEIVER;  /* required field absent — reject */
             }
             write_back_stat = fss_meta_resolve(cache, carrier->id, m, ml, "txn::Status", &off_status, &sz) != 0;
 
@@ -317,6 +316,7 @@ private:
             uint8_t d = gp->is_dmi_allowed() ? 1 : 0;
             std::memcpy(data + off_dmi, &d, sizeof(d));
         }
+        return FSS_SEND_OK;
     }
 
     /* --- fss/sim standard control port ----------------------------------- */
@@ -334,11 +334,11 @@ private:
      *   EventCode 5 (Stopped) → signal_stop(): stop without destroy.
      * EventCode values from sim::EventCode.allowed_values in
      * atoms/sim/EventCode.libsonnet; not emitted by fss_compile.py. */
-    static void sim_receive(void *self, fss_carrier_t *carrier)
+    static int sim_receive(void *self, fss_carrier_t *carrier)
     {
         auto *sp = static_cast<sim_port *>(self);
-        if (!sp || !sp->owner || !carrier) return;
-        if (carrier->id != FSS_SIM_ID || !carrier->data_ptr) return;
+        if (!sp || !sp->owner || !carrier) return FSS_SEND_NO_RECEIVER;
+        if (carrier->id != FSS_SIM_ID || !carrier->data_ptr) return FSS_SEND_NO_RECEIVER;
 
         uint32_t code = 0;
         /* EventCode is at byte_offset 0, size 4 (see core_protocols/sim-events/event.jsonnet). */
@@ -348,6 +348,7 @@ private:
             sp->owner->start();
         else if (code == 5) /* sim::EventCode::Stopped */
             sp->owner->signal_stop();
+        return FSS_SEND_OK;
     }
 
     /* Signal the kernel to stop, without destroying.  Idempotent:

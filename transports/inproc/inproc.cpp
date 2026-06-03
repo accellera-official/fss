@@ -2,18 +2,18 @@
  * inproc.cpp — in-process FSS transport: dlopen + dlsym + dispatch.
  * One implementation of fss_transport_t (fss/transport_abi.h);
  * resolves an artefact's fss_create / fss_destroy / fss_get_endpoint
- * (fss/artefact_abi.h) and routes carriers in-process by direct
- * callback.  send() is locator-addressed: the transport maintains a
- * registry of name→endpoint populated by get_endpoint calls, and
- * delivers the carrier to the registered endpoint by name.
+ * (fss/artefact_abi.h) and routes carriers in-process by direct callback.
+ * bind() resolves a peer locator ONCE (via the artefact's get_endpoint) and
+ * installs the outbound channel on the endpoint as the identity
+ * local->send = peer->receive (no shim, no per-send lookup); thereafter the
+ * model delivers with local->send(local->send_ctx, c).  send_to() is a
+ * one-shot resolve + deliver that leaves the endpoint's bind untouched.
  */
 #include "inproc.h"
 
 #include <dlfcn.h>
 #include <cstdio>
 #include <cstdlib>
-#include <string>
-#include <unordered_map>
 
 namespace {
 
@@ -22,21 +22,20 @@ typedef void        (*fss_destroy_fn)      (fss_node_t *);
 typedef fss_endpoint_t *(*fss_get_endpoint_fn) (fss_node_t *, const char *);
 
 struct inproc_state {
-    void            *dl              = nullptr;
-    fss_create_fn    create_fn       = nullptr;
-    fss_destroy_fn   destroy_fn      = nullptr;
+    void                *dl              = nullptr;
+    fss_create_fn        create_fn       = nullptr;
+    fss_destroy_fn       destroy_fn      = nullptr;
     fss_get_endpoint_fn  get_endpoint_fn = nullptr;
-    fss_transport_t  transport{};
-
-    /* Registry: endpoint name → endpoint pointer, populated by
-     * inproc_get_endpoint.  send() resolves dest from here. */
-    std::unordered_map<std::string, fss_endpoint_t *> registry;
+    fss_node_t          *node            = nullptr;  /* last opened node */
+    fss_transport_t      transport{};
 };
 
 fss_node_t *inproc_open(void *self, const char *name)
 {
     auto *s = static_cast<inproc_state *>(self);
-    return s->create_fn(&s->transport, name);
+    fss_node_t *node = s->create_fn(&s->transport, name);
+    if (node) s->node = node;
+    return node;
 }
 
 void inproc_close(void *self, fss_node_t *node)
@@ -48,31 +47,39 @@ void inproc_close(void *self, fss_node_t *node)
 fss_endpoint_t *inproc_get_endpoint(void *self, fss_node_t *node, const char *endpoint_name)
 {
     auto *s = static_cast<inproc_state *>(self);
-    fss_endpoint_t *ep = s->get_endpoint_fn(node, endpoint_name);
-    if (ep && endpoint_name)
-        s->registry[endpoint_name] = ep;
-    return ep;
+    return s->get_endpoint_fn(node, endpoint_name);
 }
 
-int inproc_send(void *self, const char *dest, fss_carrier_t *carrier)
+int inproc_bind(void *self, fss_endpoint_t *local, const char *peer_locator)
 {
     auto *s = static_cast<inproc_state *>(self);
-    auto it = dest ? s->registry.find(dest) : s->registry.end();
-    if (it == s->registry.end()) {
-        std::fprintf(stderr,
-                     "fss_inproc: send to unregistered dest '%s' — dropping\n",
-                     dest ? dest : "(null)");
-        return FSS_SEND_NO_DEST;
+    if (!local || !s->node) {
+        std::fprintf(stderr, "fss_inproc: bind: no local endpoint or no open node\n");
+        return FSS_SEND_UNBOUND;
     }
-    fss_endpoint_t *ep = it->second;
-    if (!ep->receive) {
+    fss_endpoint_t *peer = s->get_endpoint_fn(s->node, peer_locator);
+    if (!peer) {
         std::fprintf(stderr,
-                     "fss_inproc: endpoint '%s' has null receive — dropping\n",
-                     dest);
-        return FSS_SEND_NO_RECEIVER;
+                     "fss_inproc: bind: peer locator '%s' did not resolve\n",
+                     peer_locator ? peer_locator : "(null)");
+        return FSS_SEND_UNBOUND;
     }
-    ep->receive(ep->self, carrier);
+    /* In-proc: the outbound channel IS the peer's inbound delivery — install
+     * it directly.  local->send(local->send_ctx, c) then calls
+     * peer->receive(peer->self, c) with no transport on the path. */
+    local->send     = peer->receive;
+    local->send_ctx = peer->self;
     return FSS_SEND_OK;
+}
+
+int inproc_send_to(void *self, const char *peer_locator, fss_carrier_t *carrier)
+{
+    auto *s = static_cast<inproc_state *>(self);
+    if (!s->node) return FSS_SEND_UNBOUND;
+    fss_endpoint_t *peer = s->get_endpoint_fn(s->node, peer_locator);
+    if (!peer)           return FSS_SEND_UNBOUND;
+    if (!peer->receive)  return FSS_SEND_NO_RECEIVER;
+    return peer->receive(peer->self, carrier);
 }
 
 } // namespace
@@ -105,7 +112,8 @@ fss_inproc_transport_create(const char *dll_path)
     s->transport.open         = inproc_open;
     s->transport.close        = inproc_close;
     s->transport.get_endpoint = inproc_get_endpoint;
-    s->transport.send         = inproc_send;
+    s->transport.bind         = inproc_bind;
+    s->transport.send_to      = inproc_send_to;
     return &s->transport;
 }
 

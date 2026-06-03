@@ -127,12 +127,14 @@ dispatch.
 ## Bind / send
 
 An **endpoint** (see [05-abi-conventions.md](05-abi-conventions.md))
-is a `{self, receive, peer}` triple.  Two endpoints are bound by a
-**transport**'s `bind(a, b)` operation, which is symmetric: `a` is
-recorded as `b`'s peer and vice versa.
+is a `{self, receive, peer}` triple.  A transport's `bind(local,
+peer_locator)` resolves the peer locator ONCE and records the bound
+peer on `local->peer`.  The peer is named at bind-time, never per-send.
 
-A `send(endpoint, carrier)` delivers one carrier to the bound peer's
-receive function.  Carriers are mutable: receivers MAY write fields
-marked `mutable: true`.  For round-trip protocols, the same carrier
-travels back to the sender with mutated bytes; for one-way protocols,
-the sender does not observe the carrier after dispatch.
+A `send(endpoint, carrier)` is channel-based: it delivers one carrier
+to the bound peer's receive function via `endpoint->peer`.  No
+destination argument; no per-send lookup.  Carriers are mutable:
+receivers MAY write fields marked `mutable: true`.  For round-trip
+protocols, the same carrier travels back to the sender with mutated
+bytes; for one-way protocols, the sender does not observe the carrier
+after dispatch.

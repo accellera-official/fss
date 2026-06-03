@@ -186,7 +186,6 @@ function(fss_systemc_add_module target)
         $<TARGET_PROPERTY:systemc_no_main,INTERFACE_INCLUDE_DIRECTORIES>
         "${CMAKE_SOURCE_DIR}/languages/systemc/include"
         $<TARGET_PROPERTY:fss-known-carrier-tlm,INTERFACE_INCLUDE_DIRECTORIES>
-        $<$<BOOL:${FSS_BIND_ID_HEADER_AVAILABLE}>:$<TARGET_PROPERTY:fss-bind-id,INTERFACE_INCLUDE_DIRECTORIES>>
         $<$<BOOL:${FSS_SIM_ID_HEADER_AVAILABLE}>:$<TARGET_PROPERTY:fss-sim-id,INTERFACE_INCLUDE_DIRECTORIES>>)
 
     if(TARGET cci_no_main)
@@ -206,10 +205,6 @@ function(fss_systemc_add_module target)
     # (FSS_TLM_ID + FSS_TLM_META); make sure it is generated first.
     if(TARGET fss-tlm-id-gen)
         add_dependencies(${target} fss-tlm-id-gen)
-    endif()
-    # The receiver also includes the generated fss/core_protocols/bind.h (FSS_BIND_ID).
-    if(TARGET fss-bind-id-gen)
-        add_dependencies(${target} fss-bind-id-gen)
     endif()
     # The artefact wrapper includes the generated fss/core_protocols/sim.h (FSS_SIM_ID).
     if(TARGET fss-sim-id-gen)

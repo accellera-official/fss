@@ -14,18 +14,32 @@ would be free to define its own equivalents.
 
 ## Endpoint
 
-An **endpoint** is the binding partner: a callback + private state
-+ a peer pointer.  Reference C shape:
+An **endpoint** is a carrier sink (inbound `receive`) and, once bound, a
+carrier source (outbound `send`).  Inbound and outbound are symmetric — the
+same callback signature — and installed by opposite owners: the **artefact**
+installs `receive`; the **transport** installs `send`/`send_ctx` at bind.
+Reference C shape:
 
 ```c
-typedef void (*fss_receive_fn)(void *self, fss_carrier_t *carrier);
+/* both inbound (receive) and outbound (send); returns a status (FSS_SEND_*) */
+typedef int (*fss_carrier_fn)(void *self, fss_carrier_t *carrier);
 
 typedef struct fss_endpoint {
-    void                  *self;
-    fss_receive_fn         receive;
-    struct fss_endpoint   *peer;
+    void           *self;       /* inbound context (artefact-defined)        */
+    fss_carrier_fn  receive;    /* inbound delivery; installed by artefact   */
+    fss_carrier_fn  send;       /* outbound delivery; installed by bind; NULL = unbound */
+    void           *send_ctx;   /* outbound context; transport-private       */
 } fss_endpoint_t;
 ```
+
+A model NEVER reaches into another endpoint; it delivers on a bound endpoint
+by invoking the transport-installed callback — `ep->send(ep->send_ctx,
+carrier)` — which returns exactly what the peer's `receive` returned (the
+transport ferries the status back).  This one-liner is the whole delivery
+operation; a language binding may wrap it in a convenience, but the ABI is
+just the struct (no helper in the normative headers).  In-process 1:1 bind
+is the identity `local->send = peer->receive; local->send_ctx = peer->self`
+— no shim, no transport on the per-send path.
 
 Endpoints carry no protocol-type information.  The binder is
 responsible for knowing what protocols speak between two endpoints;
@@ -34,8 +48,12 @@ carrier-id filter rejects the unexpected carrier).
 
 ## Transport
 
-A **transport** routes carriers between bound endpoints.  Reference
-C shape (vtable):
+A **transport** resolves endpoints and establishes channels between them.
+Its two irreducible jobs — `get_endpoint` (resolve a local handle) and
+`bind` (establish a channel) — both *make* the channel a carrier rides, so
+neither can itself be a carrier.  There is no `transport->send`: delivery on
+a bound channel is the installed callback (`ep->send(...)`), not a transport
+call.  Reference C shape (vtable):
 
 ```c
 typedef struct fss_transport {
@@ -43,18 +61,26 @@ typedef struct fss_transport {
     fss_node_t     *(*open)        (void *self, const char *name);
     void            (*close)       (void *self, fss_node_t *node);
     fss_endpoint_t *(*get_endpoint)(void *self, fss_node_t *node, const char *endpoint_name);
-    void            (*bind)        (void *self, fss_endpoint_t *a, fss_endpoint_t *b);
-    int             (*send)        (void *self, fss_endpoint_t *endpoint, fss_carrier_t *carrier);
+    int             (*bind)        (void *self, fss_endpoint_t *local,
+                                    const char *peer_locator);
+    int             (*send_to)     (void *self, const char *peer_locator,
+                                    fss_carrier_t *carrier);
 } fss_transport_t;
 ```
 
-`bind` is symmetric: order does not matter.  `send` returns:
+`bind(local, peer_locator)` resolves the peer locator ONCE and installs the
+outbound channel on `local` (`local->send` / `local->send_ctx`); the peer is
+named at bind-time, never per-send.  Thereafter the model delivers with
+`local->send(local->send_ctx, carrier)`.  `send_to(peer_locator, carrier)` is
+a **one-shot**: resolve + deliver without installing a standing channel
+(nothing bound, nothing to mutate) — for occasional point-to-point traffic
+such as lifecycle control pings.  Return codes:
 
 ```c
 enum {
     FSS_SEND_OK          = 0,
-    FSS_SEND_UNBOUND     = 1,   /* endpoint has no bound peer */
-    FSS_SEND_NO_RECEIVER = 2,   /* peer has null receive callback */
+    FSS_SEND_UNBOUND     = 1,   /* no bound channel, or locator unresolved */
+    FSS_SEND_NO_RECEIVER = 2,   /* resolved peer has null receive          */
     /* future: FSS_SEND_QUEUE_FULL, FSS_SEND_DISCONNECTED, ... */
 };
 ```
@@ -93,30 +119,65 @@ symbols).  A future spec revision MAY define an optional
 from one library; loaders SHOULD prefer it when present and fall
 back to `fss_create` otherwise.
 
+## Standard ports and lifecycle
+
+The FSS path segment `fss/` is reserved: model authors MUST NOT use an
+`fss` segment in their endpoint names.  The binding provides standard
+control ports under this prefix on behalf of every artefact node.
+
+Two endpoint kinds:
+
+- **Data endpoints** — model-provided, model-named (e.g. `"socket"`,
+  `"can_rx"`); carry domain carriers.
+- **Standard control ports** — binding-provided, FSS-named.  Advertised
+  by presence: `get_endpoint` returns `null` for an unsupported port.
+
+Defined standard ports:
+
+| Port path       | Carrier          | MUST / MAY |
+|-----------------|------------------|------------|
+| `<node>/fss/sim`    | `sim::event`         | MUST       |
+| `<node>/fss/config` | `config::param_request` | MAY        |
+
+Lifecycle is a **protocol, not an ABI verb**.  A peer delivers `sim::event`
+carriers (`sim::EventCode`: Started, Stopped, …) to a node's `fss/sim` port,
+either by BIND-THEN-SEND (bind a local endpoint to the port, then `ep->send(...)`)
+or — for an occasional one-shot, the common case for lifecycle — by
+`send_to("…/fss/sim", carrier)` with no standing channel.  There is
+no `fss_start` ABI entry; the binding's `fss/sim` handler drives the kernel
+(`sc_start` / `sc_stop`).
+
+`get_endpoint` and `bind` are the two irreducible primitives: they
+establish the channel a carrier travels over and therefore cannot
+themselves be carriers.  Everything else is a carrier over an
+established channel.
+
 ## Consuming a carrier's fields
 
-A receiver accesses data-region fields by one of two strategies, by
-which it picks itself — the carrier format supports both:
+A receiver MUST identify a carrier before consuming it.  It does so by
+one of two strategies:
 
-- **Known id (compile-time).**  The receiver recognises `carrier->id` as
-  a protocol it was built against, so it already knows every field's
+- **Known id (Path A).**  The receiver recognises `carrier->id` as a
+  protocol it was built against, so it already knows every field's
   offset.  It treats `data_ptr` as that layout and accesses fields
   directly — a single integer compare, then fixed-offset reads/writes,
-  no meta parsing.  This is the common case: a federated model, a
-  protocol-specific handler, the hand-written `known_carriers/tlm`
-  binding.  Accessors are written by hand against the composition's
-  offsets (read from `tools/fss_compile.py`); no generator is required.
+  no meta parsing.  Example: the SystemC binding casts `data_ptr`
+  directly to a live `tlm_generic_payload` when `carrier->id ==
+  FSS_TLM_ID`.
 
-- **Unknown id (runtime).**  A generic consumer — an inspector, router,
-  bridge, or pretty-printer that did not compile against this protocol —
-  walks the meta once to resolve `qname → byte_offset`, and SHOULD cache
-  the result keyed by `(id, qname)` so subsequent access is a lookup, not
-  a re-parse.  This resolver is protocol-independent: one piece of library
-  code per language, not per protocol.
+- **Resolve by meta (Path B).**  A receiver that does not recognise
+  `carrier->id` MUST NOT dispatch the carrier at guessed offsets.  It
+  MUST instead resolve the needed fields by qname from the carrier meta
+  (`qname → byte_offset`), and SHOULD cache the result keyed by
+  `(id, qname)` so subsequent access is a lookup, not a re-parse.  A
+  carrier whose meta is absent or does not contain a required field
+  MUST be rejected (not dispatched).  This resolver is
+  protocol-independent: one piece of library code per language, not per
+  protocol.
 
-Both read the same flat data region; they differ only in whether the
-offset table is known ahead of time or recovered from the meta.  FSS
-does not mandate either — a receiver uses whichever fits what it knows.
+Path A is a permitted optimisation (MAY); Path B is the mandatory
+interoperability floor — every conforming consumer MUST support it.
+Never reinterpret unknown bytes at guessed offsets.
 
 ## C-side mirrors
 

@@ -15,14 +15,22 @@
  * transport family may define its own in-process rendezvous, but
  * interoperates with this one only through the carrier.
  *
- * Transport ABI = open / close / get_endpoint / send.
- * Bind and lifecycle are carriers, not verbs:
- *   - bind  → an fss::bind carrier sent to a peer locator via send().
- *   - start → a sim::event{Started} carrier to the fss/sim port via send().
- *
- * `send(dest, carrier)` is locator-addressed: `dest` names the
- * destination endpoint; the transport resolves it from its registry
- * (populated by get_endpoint calls) and delivers the carrier.
+ * Transport ABI = open / close / get_endpoint / bind / send_to.
+ *   - bind(local, peer_locator) resolves the peer locator ONCE and installs
+ *     the outbound channel on the endpoint (local->send / local->send_ctx).
+ *     The peer is named at bind-time, never per-send.  Thereafter the model
+ *     delivers with `local->send(local->send_ctx, carrier)` — a direct
+ *     invocation of the installed callback, with no transport on the hot path.
+ *   - send_to(peer_locator, carrier) is a ONE-SHOT: resolve + deliver without
+ *     installing a standing channel.  For occasional point-to-point traffic —
+ *     e.g. lifecycle control pings — where a standing channel is unwarranted.
+ *   - There is NO transport->send: delivery on a bound channel is the
+ *     installed callback (`local->send(...)`), not a transport call.  The transport's
+ *     irreducible jobs are to resolve a handle (get_endpoint) and establish a
+ *     channel (bind) — both make the channel a carrier rides, so neither can
+ *     itself be a carrier.
+ *   - start → a sim::event{Started} carrier delivered (via a bound channel
+ *     or send_to) to the fss/sim port.
  */
 #ifndef FSS_TRANSPORT_ABI_H
 #define FSS_TRANSPORT_ABI_H
@@ -34,13 +42,15 @@
 extern "C" {
 #endif
 
-/* send() return codes.  POSIX-shaped (0 = OK, non-zero = reason).
- * Carriers are atomic messages — byte-count semantics don't apply, so
- * this is the mq_send(3) shape, not the send(2) one. */
+/* Return codes.  POSIX-shaped (0 = OK, non-zero = reason).  Carriers are
+ * atomic messages — byte-count semantics don't apply, so this is the
+ * mq_send(3) shape, not the send(2) one.  A delivered carrier returns
+ * whatever the peer's receive returned.  FSS_SEND_UNBOUND is also returned
+ * by bind()/send_to() when the locator does not resolve. */
 enum {
     FSS_SEND_OK          = 0,
-    FSS_SEND_NO_DEST     = 1,   /* no endpoint registered for dest */
-    FSS_SEND_NO_RECEIVER = 2,   /* registered endpoint has null receive */
+    FSS_SEND_UNBOUND     = 1,   /* no bound channel, or locator unresolved */
+    FSS_SEND_NO_RECEIVER = 2,   /* resolved peer has null receive */
     /* future: FSS_SEND_QUEUE_FULL, FSS_SEND_DISCONNECTED, ... */
 };
 
@@ -54,7 +64,16 @@ struct fss_transport {
     void            (*close)       (void *self, fss_node_t *node);
     fss_endpoint_t *(*get_endpoint)(void *self, fss_node_t *node,
                                     const char *endpoint_name);
-    int             (*send)        (void *self, const char *dest,
+    /* bind(local, peer_locator): resolve peer_locator once and install the
+     * outbound channel on `local` (local->send / local->send_ctx).  Returns
+     * FSS_SEND_OK (0), or FSS_SEND_UNBOUND (1) if the locator did not resolve.
+     * Delivery thereafter is local->send(local->send_ctx, carrier) — no transport call. */
+    int             (*bind)        (void *self, fss_endpoint_t *local,
+                                    const char *peer_locator);
+    /* send_to(peer_locator, carrier): one-shot resolve + deliver, no standing
+     * channel installed (nothing bound, nothing to mutate).  Returns the peer
+     * receive's status, or FSS_SEND_UNBOUND if the locator did not resolve. */
+    int             (*send_to)     (void *self, const char *peer_locator,
                                     fss_carrier_t *carrier);
 };
 

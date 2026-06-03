@@ -14,17 +14,20 @@ The id is content-addressing, not security — collisions degrade dispatch,
 they don't breach trust — so FNV-1a-64 is probably adequate.  Decide and
 fix it; every conforming implementation must agree.
 
-## 2. Carrier-id validation in dispatch — IMPLEMENTED (reference); spec-mandate open
+## 2. Carrier-id validation in dispatch — RESOLVED
 
-The reference SystemC receiver (`languages/systemc/include/fss/systemc/artefact.h`)
-now does the two-path consumption model (docs/spec/05 §"Consuming a carrier's
-fields"): if `carrier->id == FSS_TLM_ID` it uses the compile-time offsets
-(Path A); otherwise it resolves the needed fields from the carrier meta by
-qname (Path B), and refuses to dispatch a carrier it can neither recognise
-nor resolve (no more reinterpreting unknown bytes at TLM offsets).
-Exercised by `fss_sc_spi_memory_load` (Path A + Path B + reject).
-Remaining open question: whether the spec *mandates* the id check
-(conformance) or leaves it to bindings.
+The spec now mandates identify-or-reject as a conformance point
+(docs/spec/06-conformance.md requirement 7 and
+docs/spec/05-abi-conventions.md §Consuming a carrier's fields).
+A receiver MUST either recognise the carrier's `id` (Path A: use the
+known layout directly) or resolve the needed fields by qname from the
+meta (Path B).  It MUST reject any carrier it can neither recognise
+nor resolve — no reinterpreting unknown bytes at guessed offsets.
+
+Reference implementation: `languages/systemc/include/fss/systemc/artefact.h`
+(Path A: `FSS_TLM_ID` fast path; Path B: `fss_meta_resolve` for foreign
+carriers; reject on absent/incomplete meta).  Exercised by
+`fss_sc_spi_memory_load` (Path A + Path B + reject path).
 
 ## 3. Sub-meta over the wire
 
@@ -67,9 +70,11 @@ default (e.g. 16) or per-binding?
 `core_protocols/sim-events/` is a single-carrier skeleton (one phase-transition
 or time-advance per round-trip).  The real protocol — phase choreography
 (Bound→Elaborated→…→Stopped), time-grant negotiation, asynchronous
-responses, a mid-elaboration host-binding window — is unspecified.  Ties
-into needing a psystemc mid-elaboration pause.  This is the largest open
-*design* block.
+responses, a mid-elaboration host-binding window — is unspecified.
+The bind/lifecycle design is settled at the single-carrier level
+(see `docs/design/binding-and-phases.md`); multi-message choreography
+is the remaining open block.  Ties into needing a psystemc
+mid-elaboration pause.
 
 ## 8. Endpoint naming and discovery
 
@@ -99,16 +104,16 @@ than adopting a codegen toolchain.
 
 We DO generate the **drift-prone constants** — `fss_compile.py --emit-c-header`
 emits a carrier's `FSS_<X>_ID` + canonical `FSS_<X>_META[]` (build-time, e.g.
-`known_carriers/tlm/bindings/c/`'s generated `tlm_id.h`).  Those can't be hand-
+`fss/known_carriers/tlm_id.h`, `fss/core_protocols/sim.h`).  Those can't be hand-
 maintained sensibly and must track the composition exactly; the hand-written
-*accessors* (`tlm.h` offsets) stay hand-written.  Offset drift is guarded by
+*accessors* (offsets) stay hand-written.  Offset drift is guarded by
 the `c_meta_resolver` test (Path B resolved from the generated meta must equal
 the hand-written Path-A offsets).
 
 The generic, protocol-independent **meta resolver** (`qname → offset`, cached
-by `(id, qname)`) now EXISTS at `languages/c/` (`fss/c/meta.h` + `meta.c`);
-its first consumer is the SystemC receiver's Path B.  Rust/Python get their
-own when a consumer in those languages needs Path B.
+by `(id, qname)`) EXISTS at `languages/systemc/include/fss/c/meta.h` +
+`languages/systemc/meta.c`; its first consumer is the SystemC receiver's Path B.
+Rust/Python get their own when a consumer in those languages needs Path B.
 
 Revisit accessor codegen only if many-protocols × many-languages makes hand-
 written accessors a real maintenance cost.

@@ -33,6 +33,19 @@ A conforming implementation MUST:
    implementations targeting interoperability with the FSS reference
    stack SHOULD use FNV-1a-64.
 
+7. **Identify before consuming** — a receiver MUST identify a carrier
+   before consuming its data-region bytes: it MUST either recognise the
+   `id` (Path A: use the known layout) or resolve the needed fields by
+   qname from the carrier meta (Path B).  A receiver MUST NOT dispatch
+   a carrier it can neither recognise nor resolve — never reinterpret
+   unknown bytes at guessed offsets.  See
+   [05-abi-conventions.md](05-abi-conventions.md) §Consuming a
+   carrier's fields.
+
+A conforming FSS-native carrier SHOULD include `core::Extensions` so
+that it is extensible by default.  A foreign-wrapping carrier MAY omit
+it.  See [04-protocols.md](04-protocols.md) §Inclusion.
+
 ## Informative
 
 The following parts of the spec are informative; conforming
@@ -70,5 +83,8 @@ This spec does NOT define:
   conventions in [05-abi-conventions.md](05-abi-conventions.md).
 - Language bindings.  C is the reference; Rust, Python, etc. are
   free to define their own equivalents.
-- Discovery, configuration, lifecycle, time advancement.  These
-  are protocol concerns, not spec concerns.
+- Discovery and configuration.  These are protocol concerns, not
+  spec concerns.
+- Lifecycle and time advancement beyond the carrier mechanism.
+  The `sim::event` carrier (in `core_protocols/sim-events/`) is the
+  defined vehicle; multi-message phase choreography is design-pending.

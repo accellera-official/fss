@@ -1,16 +1,16 @@
-# FSS — current state (as of 2026-05-29)
+# FSS — current state (as of 2026-06-01)
 
 **This is the active status pointer for the FSS reference repo.**  Detailed design notes follow in `repo-vs-impl.md`, `open-issues.md`, and the spec at `docs/spec/`.
 
 ## Where the codebase is
 
 - **Spec**: `docs/spec/` (7 flat files: README + `01-carrier.md` through `06-conformance.md`).  Normative.
-- **Atoms**: `atoms/` (top-level).  4 namespaces: `fss::`, `txn::`, `config::`, `sim::`.  Each atom is a Jsonnet data record (`*.libsonnet`).
+- **Atoms**: `atoms/` (top-level).  4 namespaces: `core::`, `txn::`, `config::`, `sim::`.  Each atom is a Jsonnet data record (`*.libsonnet`).
 - **Carrier shapes**:
   - `known_carriers/` — externally-defined protocols where FSS just packages the carrier.  Currently: `tlm/transaction.jsonnet` (IEEE 1666.1).
   - `core_protocols/` — FSS-defined protocols.  Currently: `config/param_request.jsonnet`, `sim-events/event.jsonnet`.
 - **Tooling**: `tools/fss_compile.py` resolves a carrier shape to the canonical CBOR meta and computes the FNV-1a-64 carrier id.  Standalone.
-- **Code**: `abi/` (header-only C ABI: carrier, endpoint, transport_abi, artefact_abi); `transports/inproc/` (in-process transport); `languages/systemc/` (SystemC artefact wrapper).  ctest 2/2 green.
+- **Code**: `abi/` (header-only C ABI: carrier, endpoint, transport_abi, artefact_abi); `transports/inproc/` (in-process transport); `languages/systemc/` (SystemC artefact wrapper + C meta resolver).  ctest 2/2 green.
 
 ## Normative carrier ids (working candidate)
 
@@ -18,17 +18,16 @@ Computed by `tools/fss_compile.py`:
 
 | Carrier shape           | Id                  |
 |-------------------------|---------------------|
-| `tlm::transaction`      | `13d97810204b1b55`  |
+| `tlm::transaction`      | `3c2d07254a32e02e`  |
 | `config::param_request` | `67d37ad83d4c4206`  |
 | `sim::event`            | `2b40a044b78453c3`  |
-| `fss::bind`             | `a77eea52894cb077`  |
 
 Hash function `FNV-1a-64` is the working candidate; subject to change before standardisation, at which point the ids change with it.
 
 ## Open work blocks (substantial)
 
 1. Hand-written accessors are the intended approach for C bindings.  The guard to add is a test that checks each binding's field offsets against `fss_compile.py` output.
-2. Carrier-id validation in dispatch (receivers should check `carrier->id` before dispatching).
+2. Carrier-id validation in dispatch — RESOLVED: identify-or-reject is now a spec conformance point (see `open-issues.md` #2).
 3. Simulation-lifecycle protocol design — multi-message phase choreography for `sim-events`; needs psystemc support for mid-elaboration pause.
 4. Wire transports — currently only in-process; zenoh and FMI-binary are next.
 5. Typed `config::ParamValue` shapes (currently opaque bytes; typed shapes deferred to a sub-meta).
@@ -59,7 +58,7 @@ nothing.  That asymmetry is what makes it a standard.
 
 ## Atom registries (semantics, evolve independently)
 
-The atom namespaces beyond `fss::` (`txn::`, `config::`, `sim::`, and
+The atom namespaces beyond `core::` (`txn::`, `config::`, `sim::`, and
 any community namespace) are catalogues of named field shapes.  They use
 the normative atom shape but are not themselves frozen — anyone may
 publish a namespace.  This repo curates a few; it is not authoritative
@@ -82,7 +81,11 @@ exchange, no negotiation.
 - `tools/fss_compile.py` — resolves a composition via `jsonnet`, builds
   the canonical CBOR meta, applies the sub-meta exclusion, computes the
   carrier id.  Standalone reference compiler.
-- `transport/gen-typed-c/` — Rust CDDL→C codegen; removed (in git history), codegen deferred indefinitely (open issue #10).  Hand-written accessors are the intended approach.
+- Typed-accessor codegen (`gen-typed-c`) — removed (in git history),
+  deferred indefinitely (open issue #10).  Hand-written accessors are
+  the intended approach; generated headers (`fss/known_carriers/tlm_id.h`,
+  `fss/core_protocols/sim.h`) cover only the drift-prone constants
+  (ID + canonical meta bytes).
 
 ## Runtime / transports / language bindings
 
