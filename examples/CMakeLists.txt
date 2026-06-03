@@ -27,8 +27,10 @@ endif()
 #   can-rust/    Rust CAN target crate + self-test
 if(FMI_HEADERS_DIR AND FMI_LS_BUS_HEADERS_DIR)
     add_subdirectory(can-fmi)
+    add_subdirectory(can-fmi-fss)   # FSS artefact wrapping can_target FMU (fmi binding)
 else()
     message(STATUS "examples/can-fmi skipped — set FSS_FETCH_FMI=ON (needs FMI 3.0 + LS-BUS headers)")
+    message(STATUS "examples/can-fmi-fss skipped — set FSS_FETCH_FMI=ON (needs FMI 3.0 + LS-BUS headers)")
 endif()
 
 add_subdirectory(can-systemc)  # self-skips if SystemC absent

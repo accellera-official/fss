@@ -1,4 +1,271 @@
-# Efficient on-machine transport — does Zenoh cover it, or do we build?
+# FSS shared-memory transport — design
+
+*Supersedes the earlier Zenoh/iceoryx2 investigation (kept below as
+§ Prior investigation).*
+
+---
+
+## 1. Why cross-process changes things
+
+The in-proc transport (`transports/inproc/inproc.cpp`) installs
+`peer->receive` directly as `local->send`.  Delivery is a function call;
+the carrier's `data_ptr`/`meta_ptr` are live process-virtual-address pointers.
+
+A cross-process transport cannot do this.  Pointers are not portable across a
+process boundary — each process has its own address space, so `data_ptr` in
+process A is a dangling value in process B.
+
+**Key insight — INLINE vs POINTER carriers:**
+
+| carrier kind | data_ptr / meta_ptr | wire-ready? |
+|---|---|---|
+| INLINE (e.g. `can::frame`, 16 bytes, no local-ptr) | points into the carrier struct itself | YES — copy id + fixed data region |
+| POINTER (e.g. TLM GP: data_ptr / byte_enable separate heap allocs) | points into arbitrary heap | NO — needs flattening into a "wire form" |
+
+`can::frame` is the motivating first payload: its entire data region is 16
+self-contained bytes (four fields at fixed offsets, no indirection).  Sending
+it cross-process is a flat `memcpy` of `{id, data[16]}` — no pointer
+flattening.  TLM-style pointer-carriers are **out of scope for v0.1** (noted
+as a future wire-form extension).
+
+---
+
+## 2. OS primitives — portable choice
+
+| primitive | macOS | Linux | note |
+|---|---|---|---|
+| `shm_open` + `ftruncate` + `mmap` | yes | yes | POSIX; shared memory segment |
+| POSIX named semaphore (`sem_open` / `sem_post` / `sem_wait`) | yes | yes | doorbell |
+| `sem_init(pshared=1)` | **NO** (`ENOSYS`) | yes | — macOS does not implement process-shared unnamed semaphores |
+| `futex` / `FUTEX_WAIT` | **NO** | yes | Linux-only; lower latency but not portable |
+| `eventfd` | **NO** | yes | Linux-only |
+
+**Chosen doorbell: POSIX named semaphore.**
+
+`sem_init` with `pshared=1` is the natural choice for in-SHM synchronization
+but macOS returns `ENOSYS`.  `futex` / `eventfd` are Linux-only.  Named
+semaphores (`sem_open("/name", ...)`) work on both macOS and Linux, cost one
+kernel name-lookup at open time, and are a one-line wrap.  For a future
+Linux-only fast path, the doorbell shim can be swapped for a futex word stored
+in the SHM header without changing the rest of the transport.
+
+---
+
+## 3. Segment layout
+
+```
+ ┌─────────────────────────────────────────────────────────┐
+ │  shm_header_t  (64 bytes, cache-line aligned)            │
+ │    magic     u32   0x46535348  ("FSSH")                  │
+ │    version   u32   1                                      │
+ │    ring_size u32   power-of-two slot count               │
+ │    _pad      u32                                          │
+ │    head      u64   (writer increments; reader reads)     │
+ │    tail      u64   (reader increments; writer reads)     │
+ │    _pad2     u8[32]                                       │
+ ├─────────────────────────────────────────────────────────┤
+ │  slot_t [ring_size]                                      │
+ │    carrier_id  u64                                        │
+ │    data_size   u32                                        │
+ │    _pad        u32                                        │
+ │    data        u8[SLOT_DATA_CAP]   (e.g. 64 bytes)       │
+ └─────────────────────────────────────────────────────────┘
+```
+
+`SLOT_DATA_CAP` = 64 bytes for v0.1 (covers `can::frame`'s 16-byte region with
+room; future: configurable at segment-creation time).
+
+One named semaphore per direction signals "at least one slot is available to
+read" (counting semaphore).  The single-producer/single-consumer (SPSC)
+constraint lets `head`/`tail` be plain relaxed-atomic u64 values; no lock is
+needed for the ring itself — only the semaphore for the blocking wakeup.
+
+For multi-peer (future): one segment + semaphore pair per directed channel, or
+an MPMC ring with a CAS on `head`.
+
+---
+
+## 4. Cross-process model mapped onto the FSS vtable
+
+### Names
+
+```
+SHM segment:    /fss_shm_<channel>
+Semaphores:     /fss_sem_<channel>_A2B   (A → B direction)
+                /fss_sem_<channel>_B2A   (B → A direction)
+```
+
+`<channel>` is a short identifier agreed between the two processes (e.g.
+`can_bus0`).  The FSS locator for a peer endpoint is
+`<channel>/<node>/<endpoint>` — the transport strips the leading
+`<channel>/` and the remainder is the endpoint name within that peer.
+
+### `fss_transport_create(config)`
+
+`config` is the channel name string (e.g. `"can_bus0"`).  The transport
+allocates its private state and stores the channel name.  No SHM is touched
+yet — deferred to `open`.
+
+### `open(name)`
+
+`name` is `"<node>=<role>"` where role is `"creator"` or `"attacher"`.
+
+- **Creator** (`O_CREAT | O_EXCL`): creates the SHM segment + both semaphores,
+  writes the `shm_header_t`, sets `sem_empty = ring_size`, `sem_full = 0`.
+  Spawns the reader thread (see below).
+- **Attacher** (`O_RDWR`, no `O_CREAT`): opens an existing segment and both
+  semaphores.  Spawns the reader thread.
+- **First-creator-wins**: a caller that tries creator and gets `EEXIST` can
+  fall back to attacher.  A helper `open` variant `"<node>=auto"` tries creator
+  then attacher.
+
+Returns a synthetic `fss_node_t` holding the per-node SHM state.
+
+### `get_endpoint(node, endpoint_name)`
+
+Returns a synthetic `fss_endpoint_t` with `receive` wired to a local delivery
+function.  The endpoint name is stored for routing (inbound ring slots carry a
+destination string or hash in the slot header — see future work; for v0.1 the
+channel is point-to-point so the endpoint name is informational only).
+
+### `bind(local, "<channel>/<node>/<endpoint>")`
+
+The transport verifies the channel matches, stores the destination endpoint
+string in `local->send_ctx`, and sets `local->send` to `shm_send_fn` — a
+static function that writes a slot and posts the semaphore.  After `bind`,
+model code calls `local->send(local->send_ctx, carrier)` and the transport is
+no longer on the hot path for the pointer itself (the function pointer is
+direct).
+
+### `send_to(peer_locator, carrier)` and `shm_send_fn`
+
+Both serialize the carrier into the next ring slot:
+
+```
+1.  sem_wait(sem_empty)              // block if ring is full
+2.  idx = head % ring_size
+3.  slot[idx].carrier_id = carrier->id
+4.  slot[idx].data_size  = (u32)carrier->data_size
+5.  assert(carrier->data_size <= SLOT_DATA_CAP)
+6.  memcpy(slot[idx].data, carrier->data_ptr, carrier->data_size)
+7.  head++ (atomic store, release)
+8.  sem_post(sem_full)               // wake receiver
+```
+
+For an INLINE carrier like `can::frame` the `data_ptr` points into the
+carrier struct on the caller's stack; the `memcpy` is 16 bytes.
+
+### Reader thread (per node)
+
+Each node runs a dedicated reader thread:
+
+```
+loop:
+    sem_wait(sem_full)               // block until slot available
+    idx = tail % ring_size
+    reconstruct local carrier:
+        c.id        = slot[idx].carrier_id
+        c.data_ptr  = slot[idx].data       // points into SHM — valid for duration of receive call
+        c.data_size = slot[idx].data_size
+        c.meta_ptr  = NULL; c.meta_size = 0
+    tail++ (atomic store, release)
+    sem_post(sem_empty)              // free the slot
+    bound_endpoint->receive(bound_endpoint->self, &c)
+```
+
+The `data_ptr` in the reconstructed carrier points directly into the SHM slot.
+The receive callback must consume the data before returning (or copy it out);
+it must not retain the pointer.  This matches the FSS carrier lifetime
+contract (a carrier is valid only for the duration of the receive call).
+
+### `close` / `fss_transport_destroy`
+
+Signal the reader thread to exit (set a stop flag, post the semaphore once),
+join it.  Call `munmap`.  If this process was the creator: `shm_unlink`,
+`sem_unlink` both semaphores.
+
+---
+
+## 5. Lifecycle and cleanup
+
+**Stale segment handling:** at `open` (creator path), `shm_unlink` + re-create
+if `O_CREAT|O_EXCL` fails with `EEXIST` and a magic-check on the existing
+segment shows a bad header (version mismatch or wrong size).  A clean shutdown
+always unlinks.  A crash leaves the names in the kernel namespace; the next
+creator detects and replaces them.
+
+**Refcounting:** for v0.1 (two-process SPSC) the creator owns the names and
+unlinks on destroy.  For multi-peer (future): a refcount field in
+`shm_header_t`; the last closer unlinks.
+
+---
+
+## 6. First-cut scope
+
+### In scope (v0.1)
+
+- INLINE carriers only (`can::frame` and any other carrier with
+  `data_size <= SLOT_DATA_CAP` and `data_ptr` pointing into its own struct).
+- SPSC: one writer process, one reader process, one channel.
+- Named POSIX semaphore as doorbell (portable macOS + Linux).
+- Fixed-size slots (`SLOT_DATA_CAP = 64`); ring size configurable at
+  segment-creation time (power of two, default 256 slots).
+- macOS + Linux.
+
+### Out of scope (future)
+
+- Pointer-carrier wire-form (TLM GP `data_ptr`/`byte_enable`/`meta_ptr` must
+  be flattened; deferred until the carrier spec solidifies the "wire form"
+  offset encoding referenced in `carrier.h`).
+- MPMC / multi-peer: multiple writers or readers on one segment.
+- Linux fast-path doorbell: replace named semaphore with a futex word in the
+  SHM header for sub-microsecond wakeup.
+- Windows: `CreateFileMapping` / `CreateSemaphore` shim.
+- Slot routing / endpoint demux: in v0.1 the channel is point-to-point; a
+  future slot header field carries a destination endpoint hash.
+- Zero-copy receive: currently `data_ptr` is valid only during the `receive`
+  call.  A future "borrow slot" API could let the receiver hold the slot open.
+
+---
+
+## 7. Platform spike
+
+`docs/design/exploration/shm-spike/shm_spike.c` is a self-contained C
+file that proves all three macOS primitives work together:
+
+```
+cc -o /tmp/shm_spike docs/design/exploration/shm-spike/shm_spike.c \
+    && /tmp/shm_spike
+```
+
+Output on macOS 15 (Darwin 25):
+
+```
+[OK] shm-spike: 5 messages crossed the process boundary
+```
+
+macOS-specific findings confirmed by the spike:
+
+1. **`sem_init(pshared=1)` is NOT implemented** — returns `ENOSYS`.  Use
+   `sem_open` (named semaphores).  This is the primary portability trap.
+2. **No `-lrt` or `-lpthread` needed** on macOS — `shm_open`, `mmap`,
+   `sem_open`, `fork` are all in the default `libSystem` (linked
+   automatically by `cc`).
+3. **`shm_unlink` before `shm_open(O_CREAT|O_EXCL)`** is the right pattern
+   to handle stale names from a previous crash; the unlink of a non-existent
+   name returns `ENOENT` harmlessly.
+4. **SHM segment lives in `/var/folders/.../`** on macOS (not `/dev/shm` as on
+   Linux); this is transparent to the API — `shm_open` names are just strings.
+
+---
+
+## Prior investigation (kept for reference)
+
+*(The original Zenoh vs. iceoryx2 investigation is preserved below.)*
+
+---
+
+### Original: Efficient on-machine transport — does Zenoh cover it, or do we build?
 
 Question: for a high-efficiency *same-machine* FSS transport (shared-memory
 payloads + an inter-process wakeup), does Zenoh give us a cross-platform
@@ -7,7 +274,7 @@ answer, or must we build one?
 Investigated against the actual sources: `eclipse-zenoh/zenoh-c` and the
 `zenoh-shm` crate in `eclipse-zenoh/zenoh` (2026-05).
 
-## What Zenoh actually provides
+#### What Zenoh actually provides
 
 **SHM payloads — cross-platform, but opt-in and unstable.**
 - The SHM *segment* layer is genuinely cross-platform: `zenoh-shm/src/shm/unix.rs`
@@ -39,7 +306,7 @@ There is **no Windows named-pipe or event-object link**. On Windows the
 signalling path falls back to **TCP loopback**. So Zenoh's *fast* local
 notification is POSIX-only; its cross-platform notification is the slow path.
 
-## Verdict
+#### Verdict
 
 Zenoh solves the **payload** half cross-platform (SHM buffers map everywhere)
 but **not** the **notification** half cross-platform (fast local links are
@@ -49,7 +316,7 @@ dependency for what FSS wants as a lean reference transport.
 So: **Zenoh does not give us a turnkey cross-platform "SHM + IPC-event"
 local transport.** Two viable paths:
 
-### Option A — build a lean FSS SHM transport (recommended for the reference)
+**Option A — build a lean FSS SHM transport (recommended for the reference)**
 
 A purpose-built same-machine transport, dependency-light, genuinely
 cross-platform:
@@ -67,7 +334,7 @@ cross-platform:
 - Estimated ~600–1000 LOC + per-platform doorbell. Well-understood; no
   external runtime.
 
-### Option B — adopt iceoryx2 (purpose-built, cross-platform)
+**Option B — adopt iceoryx2 (purpose-built, cross-platform)**
 
 `eclipse-iceoryx/iceoryx2` is a Rust zero-copy IPC middleware **designed**
 for exactly this: cross-platform (Linux/macOS/Windows/FreeBSD) SHM + an
@@ -75,7 +342,7 @@ event/notifier mechanism, with a C/C++ API. If we want to *not* maintain the
 SHM+doorbell ourselves, it is the strongest off-the-shelf fit — closer to the
 need than Zenoh's SHM. Cost: another sizeable dependency and a Rust runtime.
 
-## Recommendation
+#### Recommendation
 
 Keep **Zenoh as the network/cross-host transport** (where it excels), and for
 the same-machine fast path build **Option A** — a small FSS SHM transport
@@ -83,6 +350,3 @@ with a cross-platform doorbell. It is dependency-light, matches FSS's lean
 reference ethos, and is the only path that gives uniform efficiency on
 Windows as well as POSIX. Evaluate **iceoryx2** before writing the doorbell
 if we'd rather adopt than build.
-
-Not yet started — this note records the investigation; the transport is a
-separate work item.

@@ -1,0 +1,24 @@
+# languages/fmi — generic FMI-3.0 Co-Simulation language binding for FSS.
+#
+# Provides fss-fmi: protocol- and carrier-agnostic FMI mechanics
+# (open/close an FMU, generic variable/clock/step accessors).
+# Protocol-specific logic belongs in the example that uses this binding.
+#
+# Self-skips if FMI 3.0 headers weren't fetched.
+
+if(NOT FMI_HEADERS_DIR)
+    message(STATUS "languages/fmi: skipped — FMI_HEADERS_DIR not set")
+    return()
+endif()
+
+add_library(fss-fmi STATIC fmi.c)
+
+target_include_directories(fss-fmi PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}    # fmi.h lives here
+    ${FMI_HEADERS_DIR}
+)
+
+target_link_libraries(fss-fmi PUBLIC
+    fss-abi
+    ${CMAKE_DL_LIBS}
+)

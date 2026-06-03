@@ -10,7 +10,11 @@ add_subdirectory(systemc)   # C++ / SystemC binding (artefact wrapper + the
                             # Path-B meta resolver it consumes; defines
                             # fss_systemc_add_module).
 
-# Future bindings (Rust, Python, FMI/FMU, …) are demand-driven: each lands
-# with the first federation that crosses into that language, written against
-# the real ABI rather than guessed ahead of need.  (C needs no binding — the
-# ABI *is* C; a C model includes the abi/ headers directly.)
+add_subdirectory(fmi)       # FMI 3.0 Co-Simulation binding: turns an FMI-LS-BUS
+                            # CAN-receiver Network FMU into an FSS artefact endpoint.
+                            # Self-skips if FMI headers are not fetched.
+
+# Future bindings (Rust, Python, …) are demand-driven: each lands with the
+# first federation that crosses into that language, written against the real
+# ABI rather than guessed ahead of need.  (C needs no binding — the ABI *is*
+# C; a C model includes the abi/ headers directly.)
