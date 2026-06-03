@@ -27,12 +27,12 @@ endif()
 add_executable(fss_load_probe load_probe.cpp)
 
 target_link_libraries(fss_load_probe PRIVATE
-    fss_inproc fss-known-carrier-tlm SystemC::systemc)
+    ${CMAKE_DL_LIBS} fss-known-carrier-tlm SystemC::systemc)
 
 target_include_directories(fss_load_probe PRIVATE
     $<TARGET_PROPERTY:fss-sim-id,INTERFACE_INCLUDE_DIRECTORIES>)
 
-add_dependencies(fss_load_probe fss-tlm-id-gen fss-sim-id-gen)
+add_dependencies(fss_load_probe fss-tlm-id-gen fss-sim-id-gen fss_inproc fss_sc_spi_memory)
 
 set_target_properties(fss_load_probe PROPERTIES
     CXX_STANDARD 17

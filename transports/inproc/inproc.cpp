@@ -1,66 +1,149 @@
 /*
- * inproc.cpp — in-process FSS transport: dlopen + dlsym + dispatch.
- * One implementation of fss_transport_t (fss/transport_abi.h);
- * resolves an artefact's fss_create / fss_destroy / fss_get_endpoint
- * (fss/artefact_abi.h) and routes carriers in-process by direct callback.
- * bind() resolves a peer locator ONCE (via the artefact's get_endpoint) and
- * installs the outbound channel on the endpoint as the identity
- * local->send = peer->receive (no shim, no per-send lookup); thereafter the
- * model delivers with local->send(local->send_ctx, c).  send_to() is a
- * one-shot resolve + deliver that leaves the endpoint's bind untouched.
+ * inproc.cpp — in-process FSS transport, built as a loadable PLUGIN.
+ *
+ * Exports the well-known transport factory symbols fss_transport_create /
+ * fss_transport_destroy (fss/transport_abi.h); the host dlopens this module
+ * and resolves them — it does not link us.  We in turn dlopen artefact
+ * plugins (fss/artefact_abi.h: fss_create / fss_destroy / fss_get_endpoint).
+ *
+ * Multi-artefact: a transport holds a registry of opened nodes keyed by a
+ * logical node name.  `open(name)` takes "<node>=<dll-path>": it dlopens the
+ * dll, instantiates it as <node>, and registers it.  Locators are
+ * "<node>/<endpoint>" (split at the first '/', so an endpoint name may itself
+ * contain '/', e.g. "fss/sim").  bind() resolves the peer ONCE and installs
+ * the outbound channel as the identity local->send = peer->receive (no shim,
+ * no per-send lookup); send_to() is a one-shot resolve + deliver.
  */
 #include "inproc.h"
 
 #include <dlfcn.h>
 #include <cstdio>
-#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <string>
+#include <utility>
 
 namespace {
 
-typedef fss_node_t *(*fss_create_fn)       (fss_transport_t *, const char *);
-typedef void        (*fss_destroy_fn)      (fss_node_t *);
-typedef fss_endpoint_t *(*fss_get_endpoint_fn) (fss_node_t *, const char *);
+typedef fss_node_t     *(*fss_create_fn)      (fss_transport_t *, const char *);
+typedef void            (*fss_destroy_fn)     (fss_node_t *);
+typedef fss_endpoint_t *(*fss_get_endpoint_fn)(fss_node_t *, const char *);
 
-struct inproc_state {
+/* One loaded artefact instance. */
+struct node_entry {
     void                *dl              = nullptr;
     fss_create_fn        create_fn       = nullptr;
     fss_destroy_fn       destroy_fn      = nullptr;
     fss_get_endpoint_fn  get_endpoint_fn = nullptr;
-    fss_node_t          *node            = nullptr;  /* last opened node */
-    fss_transport_t      transport{};
+    fss_node_t          *node            = nullptr;
 };
 
+struct inproc_state {
+    std::map<std::string, node_entry> nodes;   /* node-name -> loaded artefact */
+    fss_transport_t                   transport{};
+};
+
+/* Split a locator "<node>/<endpoint>" at the FIRST '/'.  Returns false if
+ * there is no '/' (a locator must name a node).  `endpoint` keeps any further
+ * '/' (so "spi/fss/sim" -> node "spi", endpoint "fss/sim"). */
+bool split_locator(const char *locator, std::string &node, std::string &endpoint)
+{
+    if (!locator) return false;
+    const char *slash = std::strchr(locator, '/');
+    if (!slash) return false;
+    node.assign(locator, slash - locator);
+    endpoint.assign(slash + 1);
+    return true;
+}
+
+/* Resolve a "<node>/<endpoint>" locator to the peer endpoint, or nullptr. */
+fss_endpoint_t *resolve(inproc_state *s, const char *locator)
+{
+    std::string node, endpoint;
+    if (!split_locator(locator, node, endpoint)) return nullptr;
+    auto it = s->nodes.find(node);
+    if (it == s->nodes.end()) return nullptr;
+    return it->second.get_endpoint_fn(it->second.node, endpoint.c_str());
+}
+
+/* open("<node>=<dll-path>"): dlopen the dll, instantiate as <node>, register. */
 fss_node_t *inproc_open(void *self, const char *name)
 {
     auto *s = static_cast<inproc_state *>(self);
-    fss_node_t *node = s->create_fn(&s->transport, name);
-    if (node) s->node = node;
-    return node;
+    if (!name) return nullptr;
+
+    const char *eq = std::strchr(name, '=');
+    if (!eq) {
+        std::fprintf(stderr,
+                     "fss_inproc: open: name '%s' must be \"<node>=<dll-path>\"\n", name);
+        return nullptr;
+    }
+    std::string node_name(name, eq - name);
+    std::string dll_path(eq + 1);
+    if (s->nodes.count(node_name)) {
+        std::fprintf(stderr, "fss_inproc: open: node '%s' already loaded\n",
+                     node_name.c_str());
+        return nullptr;
+    }
+
+    node_entry e;
+    e.dl = dlopen(dll_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!e.dl) {
+        std::fprintf(stderr, "fss_inproc: open: dlopen %s: %s\n",
+                     dll_path.c_str(), dlerror());
+        return nullptr;
+    }
+    e.create_fn       = reinterpret_cast<fss_create_fn>      (dlsym(e.dl, "fss_create"));
+    e.destroy_fn      = reinterpret_cast<fss_destroy_fn>     (dlsym(e.dl, "fss_destroy"));
+    e.get_endpoint_fn = reinterpret_cast<fss_get_endpoint_fn>(dlsym(e.dl, "fss_get_endpoint"));
+    if (!e.create_fn || !e.destroy_fn || !e.get_endpoint_fn) {
+        std::fprintf(stderr, "fss_inproc: open: dlsym on %s: %s\n",
+                     dll_path.c_str(), dlerror());
+        dlclose(e.dl);
+        return nullptr;
+    }
+
+    e.node = e.create_fn(&s->transport, node_name.c_str());
+    if (!e.node) {
+        std::fprintf(stderr, "fss_inproc: open: fss_create failed for '%s'\n",
+                     node_name.c_str());
+        dlclose(e.dl);
+        return nullptr;
+    }
+    s->nodes.emplace(std::move(node_name), e);
+    return e.node;
 }
 
 void inproc_close(void *self, fss_node_t *node)
 {
     auto *s = static_cast<inproc_state *>(self);
-    s->destroy_fn(node);
+    for (auto it = s->nodes.begin(); it != s->nodes.end(); ++it) {
+        if (it->second.node == node) {
+            it->second.destroy_fn(node);
+            if (it->second.dl) dlclose(it->second.dl);
+            s->nodes.erase(it);
+            return;
+        }
+    }
 }
 
 fss_endpoint_t *inproc_get_endpoint(void *self, fss_node_t *node, const char *endpoint_name)
 {
     auto *s = static_cast<inproc_state *>(self);
-    return s->get_endpoint_fn(node, endpoint_name);
+    for (auto &kv : s->nodes) {
+        if (kv.second.node == node)
+            return kv.second.get_endpoint_fn(node, endpoint_name);
+    }
+    return nullptr;
 }
 
 int inproc_bind(void *self, fss_endpoint_t *local, const char *peer_locator)
 {
     auto *s = static_cast<inproc_state *>(self);
-    if (!local || !s->node) {
-        std::fprintf(stderr, "fss_inproc: bind: no local endpoint or no open node\n");
-        return FSS_SEND_UNBOUND;
-    }
-    fss_endpoint_t *peer = s->get_endpoint_fn(s->node, peer_locator);
+    if (!local) return FSS_SEND_UNBOUND;
+    fss_endpoint_t *peer = resolve(s, peer_locator);
     if (!peer) {
-        std::fprintf(stderr,
-                     "fss_inproc: bind: peer locator '%s' did not resolve\n",
+        std::fprintf(stderr, "fss_inproc: bind: peer locator '%s' did not resolve\n",
                      peer_locator ? peer_locator : "(null)");
         return FSS_SEND_UNBOUND;
     }
@@ -75,39 +158,18 @@ int inproc_bind(void *self, fss_endpoint_t *local, const char *peer_locator)
 int inproc_send_to(void *self, const char *peer_locator, fss_carrier_t *carrier)
 {
     auto *s = static_cast<inproc_state *>(self);
-    if (!s->node) return FSS_SEND_UNBOUND;
-    fss_endpoint_t *peer = s->get_endpoint_fn(s->node, peer_locator);
-    if (!peer)           return FSS_SEND_UNBOUND;
-    if (!peer->receive)  return FSS_SEND_NO_RECEIVER;
+    fss_endpoint_t *peer = resolve(s, peer_locator);
+    if (!peer)          return FSS_SEND_UNBOUND;
+    if (!peer->receive) return FSS_SEND_NO_RECEIVER;
     return peer->receive(peer->self, carrier);
 }
 
 } // namespace
 
-extern "C" fss_transport_t *
-fss_inproc_transport_create(const char *dll_path)
+extern "C" FSS_EXPORT fss_transport_t *
+fss_transport_create(const char * /*config*/)
 {
     auto *s = new inproc_state;
-
-    s->dl = dlopen(dll_path, RTLD_NOW | RTLD_LOCAL);
-    if (!s->dl) {
-        std::fprintf(stderr, "fss_inproc_transport_create: dlopen %s: %s\n",
-                     dll_path, dlerror());
-        delete s;
-        return nullptr;
-    }
-
-    s->create_fn       = reinterpret_cast<fss_create_fn>      (dlsym(s->dl, "fss_create"));
-    s->destroy_fn      = reinterpret_cast<fss_destroy_fn>     (dlsym(s->dl, "fss_destroy"));
-    s->get_endpoint_fn = reinterpret_cast<fss_get_endpoint_fn>(dlsym(s->dl, "fss_get_endpoint"));
-    if (!s->create_fn || !s->destroy_fn || !s->get_endpoint_fn) {
-        std::fprintf(stderr, "fss_inproc_transport_create: dlsym on %s: %s\n",
-                     dll_path, dlerror());
-        dlclose(s->dl);
-        delete s;
-        return nullptr;
-    }
-
     s->transport.self         = s;
     s->transport.open         = inproc_open;
     s->transport.close        = inproc_close;
@@ -117,11 +179,15 @@ fss_inproc_transport_create(const char *dll_path)
     return &s->transport;
 }
 
-extern "C" void
-fss_inproc_transport_destroy(fss_transport_t *t)
+extern "C" FSS_EXPORT void
+fss_transport_destroy(fss_transport_t *t)
 {
     if (!t) return;
     auto *s = static_cast<inproc_state *>(t->self);
-    if (s->dl) dlclose(s->dl);
+    /* Tear down every node we opened (destroy instance, dlclose its dll). */
+    for (auto &kv : s->nodes) {
+        if (kv.second.node) kv.second.destroy_fn(kv.second.node);
+        if (kv.second.dl)   dlclose(kv.second.dl);
+    }
     delete s;
 }

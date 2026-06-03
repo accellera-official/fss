@@ -3,8 +3,12 @@
 add_subdirectory(harness_sc_only)
 
 if(TARGET fss_inproc)
+    add_subdirectory(fss_echo)
+    add_subdirectory(fss_inproc_multinode)
     add_subdirectory(fss_load_probe)
 else()
+    message(STATUS "examples/fss_echo skipped — fss_inproc not built")
+    message(STATUS "examples/fss_inproc_multinode skipped — fss_inproc not built")
     message(STATUS "examples/fss_load_probe skipped — fss_inproc not built")
 endif()
 

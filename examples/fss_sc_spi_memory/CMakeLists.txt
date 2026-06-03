@@ -25,5 +25,7 @@ target_include_directories(fss_sc_spi_memory PRIVATE
 if(TARGET fss_load_probe)
     enable_testing()
     add_test(NAME fss_sc_spi_memory_load
-             COMMAND $<TARGET_FILE:fss_load_probe> $<TARGET_FILE:fss_sc_spi_memory>)
+             COMMAND $<TARGET_FILE:fss_load_probe>
+                     $<TARGET_FILE:fss_inproc>
+                     $<TARGET_FILE:fss_sc_spi_memory>)
 endif()

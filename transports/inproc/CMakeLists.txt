@@ -2,7 +2,7 @@
 # (fss/transport_abi.h).  Loads an artefact via dlopen + dlsym and
 # dispatches send() by direct callback.
 
-add_library(fss_inproc STATIC inproc.cpp)
+add_library(fss_inproc MODULE inproc.cpp)
 
 target_include_directories(fss_inproc PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}")

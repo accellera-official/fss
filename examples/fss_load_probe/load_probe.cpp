@@ -24,7 +24,8 @@
 #include "fss/transport_abi.h"
 #include "fss/known_carriers/tlm_id.h"   /* generated: FSS_TLM_ID / FSS_TLM_META */
 #include "fss/core_protocols/sim.h"      /* generated: FSS_SIM_ID */
-#include "inproc.h"
+
+#include <dlfcn.h>
 
 #include <systemc>
 #include <tlm>
@@ -211,50 +212,68 @@ static void bench(fss_transport_t *t, fss_endpoint_t *ep)
 
 int sc_main(int argc, char *argv[])
 {
-    if (argc < 2 || argc > 3) {
-        std::fprintf(stderr, "usage: %s <dll-path> [name]\n", argv[0]);
+    if (argc != 3) {
+        std::fprintf(stderr, "usage: %s <transport-module> <artefact-dll>\n", argv[0]);
         return 2;
     }
-    const char *name = (argc == 3) ? argv[2] : "probe";
 
-    fss_transport_t *t = fss_inproc_transport_create(argv[1]);
-    if (!t) { std::fprintf(stderr, "transport create failed\n"); return 1; }
+    /* Load the transport plugin. */
+    void *dl = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+    if (!dl) {
+        std::fprintf(stderr, "dlopen transport %s: %s\n", argv[1], dlerror());
+        return 1;
+    }
+    typedef fss_transport_t *(*create_fn_t)(const char *);
+    typedef void             (*destroy_fn_t)(fss_transport_t *);
+    auto *create_fn  = reinterpret_cast<create_fn_t> (dlsym(dl, "fss_transport_create"));
+    auto *destroy_fn = reinterpret_cast<destroy_fn_t>(dlsym(dl, "fss_transport_destroy"));
+    if (!create_fn || !destroy_fn) {
+        std::fprintf(stderr, "dlsym transport factory: %s\n", dlerror());
+        dlclose(dl);
+        return 1;
+    }
 
-    fss_node_t *node = t->open(t->self, name);
+    fss_transport_t *t = create_fn(NULL);
+    if (!t) { std::fprintf(stderr, "transport create failed\n"); dlclose(dl); return 1; }
+
+    /* Open the artefact as node "spi". */
+    char open_str[1024];
+    std::snprintf(open_str, sizeof(open_str), "spi=%s", argv[2]);
+    fss_node_t *node = t->open(t->self, open_str);
     int rc = 1;
     if (!node) {
         std::fprintf(stderr, "open failed\n");
-        fss_inproc_transport_destroy(t);
+        destroy_fn(t); dlclose(dl);
         return rc;
     }
 
     /* Bind the probe's local data endpoint to the artefact's "socket". */
     fss_endpoint_t ep_data{};
-    if (t->bind(t->self, &ep_data, "socket") != FSS_SEND_OK) {
-        std::fprintf(stderr, "bind(socket) failed\n");
+    if (t->bind(t->self, &ep_data, "spi/socket") != FSS_SEND_OK) {
+        std::fprintf(stderr, "bind(spi/socket) failed\n");
         t->close(t->self, node);
-        fss_inproc_transport_destroy(t);
+        destroy_fn(t); dlclose(dl);
         return rc;
     }
 
     /* Lifecycle pings go one-shot via send_to (no standing control channel):
      * START — sim::event{Started} → elaborate + run.  send_to resolves
-     * "fss/sim" and delivers; the artefact's sim_receive → start() blocks
+     * "spi/fss/sim" and delivers; the artefact's sim_receive → start() blocks
      * until elaborated_ is set. */
     uint8_t sim_buf[4] = {};
     uint32_t started_code = SIM_EVENTCODE_STARTED;  /* 2 */
     std::memcpy(sim_buf, &started_code, sizeof(started_code));
-    fss_carrier_t sc {};
-    sc.id = FSS_SIM_ID; sc.data_ptr = sim_buf; sc.data_size = sizeof(sim_buf);
-    if (t->send_to(t->self, "fss/sim", &sc) != FSS_SEND_OK) {
-        std::fprintf(stderr, "send_to(fss/sim, Started) failed\n");
+    fss_carrier_t started_carrier {};
+    started_carrier.id = FSS_SIM_ID; started_carrier.data_ptr = sim_buf; started_carrier.data_size = sizeof(sim_buf);
+    if (t->send_to(t->self, "spi/fss/sim", &started_carrier) != FSS_SEND_OK) {
+        std::fprintf(stderr, "send_to(spi/fss/sim, Started) failed\n");
         t->close(t->self, node);
-        fss_inproc_transport_destroy(t);
+        destroy_fn(t); dlclose(dl);
         return rc;
     }
 
     if (path1(t, &ep_data) && path34(t, &ep_data) && reject(t, &ep_data)) {
-        std::printf("[OK] %s (path1 cast + path3/4 resolve + reject)\n", argv[1]);
+        std::printf("[OK] %s (path1 cast + path3/4 resolve + reject)\n", argv[2]);
         rc = 0;
         if (std::getenv("FSS_BENCH")) bench(t, &ep_data);
     }
@@ -263,11 +282,12 @@ int sc_main(int argc, char *argv[])
     uint8_t stop_buf[4] = {};
     uint32_t stopped_code = SIM_EVENTCODE_STOPPED;  /* 5 */
     std::memcpy(stop_buf, &stopped_code, sizeof(stopped_code));
-    fss_carrier_t stopc {};
-    stopc.id = FSS_SIM_ID; stopc.data_ptr = stop_buf; stopc.data_size = sizeof(stop_buf);
-    t->send_to(t->self, "fss/sim", &stopc);
+    fss_carrier_t stopped_carrier {};
+    stopped_carrier.id = FSS_SIM_ID; stopped_carrier.data_ptr = stop_buf; stopped_carrier.data_size = sizeof(stop_buf);
+    t->send_to(t->self, "spi/fss/sim", &stopped_carrier);
 
     t->close(t->self, node);
-    fss_inproc_transport_destroy(t);
+    destroy_fn(t);
+    dlclose(dl);
     return rc;
 }

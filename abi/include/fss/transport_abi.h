@@ -31,6 +31,17 @@
  *     itself be a carrier.
  *   - start → a sim::event{Started} carrier delivered (via a bound channel
  *     or send_to) to the fss/sim port.
+ *
+ * A transport is itself a loadable PLUGIN.  The host does not link any
+ * transport: it dlopens a transport `.so`/`.dylib` chosen at deploy time and
+ * resolves the well-known factory symbols `fss_transport_create` /
+ * `fss_transport_destroy` (declared below).  The host then uses only this
+ * vtable, so it is fully transport-agnostic — swapping in-proc for zenoh is a
+ * config change, not a recompile.  Artefacts are in turn loaded *by* the
+ * transport via `open(name)` (the name format is transport-defined; the in-
+ * proc transport reads it as "<node>=<dll-path>").  So both transports and
+ * artefacts are dlopen plugins against this header-only ABI; the host links
+ * neither — only these headers and libdl.
  */
 #ifndef FSS_TRANSPORT_ABI_H
 #define FSS_TRANSPORT_ABI_H
@@ -40,6 +51,12 @@
 
 #ifdef __cplusplus
 extern "C" {
+#endif
+
+#if defined(_WIN32)
+#  define FSS_EXPORT __declspec(dllexport)
+#else
+#  define FSS_EXPORT __attribute__((visibility("default")))
 #endif
 
 /* Return codes.  POSIX-shaped (0 = OK, non-zero = reason).  Carriers are
@@ -76,6 +93,13 @@ struct fss_transport {
     int             (*send_to)     (void *self, const char *peer_locator,
                                     fss_carrier_t *carrier);
 };
+
+/* Transport-plugin factory symbols.  A transport `.so`/`.dylib` MUST export
+ * these; the host dlopens the plugin and resolves them by name.  `config` is
+ * a transport-defined opaque string (may be NULL).  `destroy` tears the
+ * transport down (closing any nodes it opened). */
+FSS_EXPORT fss_transport_t *fss_transport_create (const char *config);
+FSS_EXPORT void             fss_transport_destroy(fss_transport_t *transport);
 
 #ifdef __cplusplus
 }
