@@ -15,7 +15,16 @@
  *       that just increments a counter until N frames received, then signals done
  *       via a pipe).  Parent = create("attach:bench") + bind + time N ep.send()
  *       calls.  The SPSC ring (256 slots) uses sem_wait/sem_post as doorbell;
- *       each send crosses the process boundary via memcpy + two semaphore ops.
+ *       each send crosses the process boundary via two semaphore ops PLUS one
+ *       memcpy of the data region into the ring slot.
+ *
+ *   NOTE — the shm path is NOT zero-copy.  The v0.1 transport memcpy's the
+ *   payload into the ring slot (shm.c shm_write_slot); that is an interim
+ *   shortcut, not the intended SHM design (a shared arena holding the carrier
+ *   by reference, doorbell only).  So the shm number below does not measure
+ *   zero-copy: at 16 bytes the copy is negligible and the cost is dominated by
+ *   the two semaphore ops (the doorbell), which a zero-copy transport also pays.
+ *   See README.md "On the copy".  The inproc path IS zero-copy (by reference).
  *
  * Usage:
  *   transport_bench inproc <inproc_module> <echo_module> [N]
