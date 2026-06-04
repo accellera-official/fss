@@ -1,0 +1,414 @@
+/*
+ * shm.c — cross-process shared-memory FSS transport, built as a loadable
+ * PLUGIN (fss/transport_abi.h).  See shm.h for the public contract and
+ * docs/design/shm-transport.md for the design.
+ *
+ * v0.1: INLINE carriers only, SPSC, one directed channel per instance, named
+ * POSIX semaphores as the doorbell.  Only atom BYTES cross the boundary — the
+ * carrier's flat data region is memcpy'd into a shared ring slot and the peer
+ * is signalled; no C/C++ object, no pointer, ever crosses (design §1).  The
+ * data copy is therefore a flat memcpy of a trivially-copyable region; a model
+ * that hands the SHM path a non-memcpy-safe type (e.g. tlm_generic_payload,
+ * whose virtual dtor makes it non-trivially-copyable) is rejected at the
+ * C++ SHM-facing API's static_assert — this C core only sees the flat bytes.
+ *
+ * macOS primitives (proven by docs/design/exploration/shm-spike/shm_spike.c):
+ *   - shm_open / ftruncate / mmap and sem_open / sem_post / sem_wait all live
+ *     in libSystem — NO -lrt / -lpthread needed on macOS.
+ *   - sem_init(pshared=1) is ENOSYS on macOS, so we use NAMED semaphores.
+ *   - shm_unlink before shm_open(O_CREAT|O_EXCL) clears a stale name left by a
+ *     crashed run (ENOENT on a fresh name is harmless).
+ */
+#include "shm.h"
+
+#include "fss/carrier.h"
+#include "fss/endpoint.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <semaphore.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+/* ── segment layout (design §3) ───────────────────────────────────────────── */
+
+#define FSS_SHM_MAGIC      0x46535348u   /* "FSSH" */
+#define FSS_SHM_VERSION    1u
+#define FSS_SHM_RING_SIZE  256u          /* default slot count (power of two)   */
+#define SLOT_DATA_CAP      64u           /* per-slot inline data capacity       */
+
+typedef struct {
+    uint32_t magic;      /* 0x46535348 */
+    uint32_t version;    /* 1 */
+    uint32_t ring_size;  /* slot count */
+    uint32_t _pad;
+    uint64_t head;       /* writer increments; reader reads */
+    uint64_t tail;       /* reader increments; writer reads */
+    uint8_t  _pad2[32];  /* round the header to 64 bytes */
+} shm_header_t;
+
+typedef struct {
+    uint64_t carrier_id;
+    uint32_t data_size;
+    uint32_t _pad;
+    uint8_t  data[SLOT_DATA_CAP];
+} slot_t;
+
+/* ── per-transport state ──────────────────────────────────────────────────── */
+
+typedef struct {
+    fss_transport_t  transport;
+
+    char             channel[256];
+    int              is_creator;
+
+    void            *map;          /* base of the mmap'd segment */
+    size_t           map_size;
+    shm_header_t    *hdr;
+    slot_t          *slots;
+
+    sem_t           *sem_empty;    /* free slots the writer may fill */
+    sem_t           *sem_full;     /* ready slots the reader may consume */
+
+    char             shm_name[256];
+    char             sem_empty_name[256];
+    char             sem_full_name[256];
+
+    fss_endpoint_t  *sink;         /* receive delivery target (fss_shm_set_sink) */
+
+    pthread_t        reader;
+    int              reader_started;
+    atomic_int       stop;         /* set on destroy to unblock the reader */
+
+    fss_node_t      *open_sentinel;
+} shm_state;
+
+/* A non-null, non-dereferenced sentinel returned by open(): SHM does not load
+ * artefacts, so there is no real node behind a "node" handle. */
+static int g_open_sentinel;
+
+/* ── name construction ────────────────────────────────────────────────────── */
+
+static void make_names(shm_state *s, const char *channel)
+{
+    snprintf(s->channel,        sizeof(s->channel),        "%s", channel);
+    snprintf(s->shm_name,       sizeof(s->shm_name),       "/fss_shm_%s",    channel);
+    snprintf(s->sem_empty_name, sizeof(s->sem_empty_name), "/fss_sem_%s_e",  channel);
+    snprintf(s->sem_full_name,  sizeof(s->sem_full_name),  "/fss_sem_%s_f",  channel);
+}
+
+/* ── ring write (design §4: shm_send_fn / send_to share this) ─────────────── */
+
+static int shm_write_slot(shm_state *s, fss_carrier_t *carrier)
+{
+    if (!carrier) return FSS_SEND_NO_RECEIVER;
+    if (carrier->data_size > SLOT_DATA_CAP) {
+        fprintf(stderr,
+                "fss_shm: carrier data_size %llu exceeds SLOT_DATA_CAP %u\n",
+                (unsigned long long)carrier->data_size, SLOT_DATA_CAP);
+        return 3;   /* non-zero, distinct from the standard FSS_SEND_* codes */
+    }
+
+    if (sem_wait(s->sem_empty) < 0)            /* block if the ring is full */
+        return FSS_SEND_UNBOUND;
+
+    uint64_t head = atomic_load_explicit((_Atomic uint64_t *)&s->hdr->head,
+                                         memory_order_relaxed);
+    slot_t *slot = &s->slots[head % s->hdr->ring_size];
+
+    slot->carrier_id = carrier->id;
+    slot->data_size  = (uint32_t)carrier->data_size;
+    if (carrier->data_size && carrier->data_ptr)
+        memcpy(slot->data, carrier->data_ptr, carrier->data_size);
+
+    /* release: the slot writes above must be visible before the reader, woken
+     * by sem_post, observes the advanced head.  (The sem itself is also a
+     * barrier; the atomic store documents the SPSC ordering intent.) */
+    atomic_store_explicit((_Atomic uint64_t *)&s->hdr->head, head + 1,
+                          memory_order_release);
+
+    if (sem_post(s->sem_full) < 0)
+        return FSS_SEND_UNBOUND;
+    return FSS_SEND_OK;
+}
+
+/* Installed as local->send by bind(); send_ctx is the shm_state. */
+static int shm_send_fn(void *send_ctx, fss_carrier_t *carrier)
+{
+    return shm_write_slot((shm_state *)send_ctx, carrier);
+}
+
+/* ── reader thread (design §4) ────────────────────────────────────────────── */
+
+static void *shm_reader(void *arg)
+{
+    shm_state *s = (shm_state *)arg;
+    for (;;) {
+        if (sem_wait(s->sem_full) < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (atomic_load_explicit(&s->stop, memory_order_acquire))
+            break;   /* destroy posted sem_full once to release us */
+
+        uint64_t tail = atomic_load_explicit((_Atomic uint64_t *)&s->hdr->tail,
+                                             memory_order_relaxed);
+        slot_t *slot = &s->slots[tail % s->hdr->ring_size];
+
+        /* Reconstruct a local carrier whose data_ptr points INTO the SHM slot
+         * — valid only for the duration of the receive call (design §4). */
+        fss_carrier_t c;
+        c.id        = slot->carrier_id;
+        c.data_ptr  = slot->data;
+        c.data_size = slot->data_size;
+        c.meta_ptr  = NULL;
+        c.meta_size = 0;
+
+        if (s->sink && s->sink->receive)
+            s->sink->receive(s->sink->self, &c);
+
+        atomic_store_explicit((_Atomic uint64_t *)&s->hdr->tail, tail + 1,
+                              memory_order_release);
+        sem_post(s->sem_empty);   /* free the slot */
+    }
+    return NULL;
+}
+
+/* ── segment + semaphore setup ────────────────────────────────────────────── */
+
+static int shm_setup(shm_state *s, const char *channel, int is_creator)
+{
+    make_names(s, channel);
+    s->is_creator = is_creator;
+    s->map_size   = sizeof(shm_header_t) + (size_t)FSS_SHM_RING_SIZE * sizeof(slot_t);
+
+    int fd;
+    if (is_creator) {
+        /* Clear stale names from a crashed run, then create exclusively. */
+        shm_unlink(s->shm_name);
+        sem_unlink(s->sem_empty_name);
+        sem_unlink(s->sem_full_name);
+
+        fd = shm_open(s->shm_name, O_CREAT | O_EXCL | O_RDWR, 0600);
+        if (fd < 0) { perror("fss_shm: shm_open(create)"); return -1; }
+        if (ftruncate(fd, (off_t)s->map_size) < 0) {
+            perror("fss_shm: ftruncate");
+            close(fd); shm_unlink(s->shm_name); return -1;
+        }
+    } else {
+        /* Attacher: the segment may exist but not yet be ftruncate'd to full
+         * size (mapping past EOF then touching it raises SIGBUS).  Require the
+         * full size before mapping; otherwise fail so the caller retries. */
+        fd = shm_open(s->shm_name, O_RDWR, 0600);
+        if (fd < 0) return -1;          /* creator not ready — caller retries */
+        struct stat st;
+        if (fstat(fd, &st) < 0 || (size_t)st.st_size < s->map_size) {
+            close(fd); return -1;       /* not sized yet — caller retries */
+        }
+    }
+
+    s->map = mmap(NULL, s->map_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (s->map == MAP_FAILED) {
+        perror("fss_shm: mmap");
+        s->map = NULL;
+        if (is_creator) shm_unlink(s->shm_name);
+        return -1;
+    }
+
+    s->hdr   = (shm_header_t *)s->map;
+    s->slots = (slot_t *)((uint8_t *)s->map + sizeof(shm_header_t));
+
+    if (is_creator) {
+        /* Initialise the header (magic published LAST, below) and create both
+         * sems BEFORE publishing magic, so any attacher that observes magic is
+         * guaranteed the sems already exist. */
+        memset(s->hdr, 0, sizeof(*s->hdr));
+        s->hdr->version   = FSS_SHM_VERSION;
+        s->hdr->ring_size = FSS_SHM_RING_SIZE;
+        /* head/tail already zeroed */
+
+        s->sem_empty = sem_open(s->sem_empty_name, O_CREAT | O_EXCL, 0600, FSS_SHM_RING_SIZE);
+        s->sem_full  = sem_open(s->sem_full_name,  O_CREAT | O_EXCL, 0600, 0);
+        if (s->sem_empty != SEM_FAILED && s->sem_full != SEM_FAILED) {
+            /* Publish: release-store magic after sems + header are in place. */
+            atomic_store_explicit((_Atomic uint32_t *)&s->hdr->magic,
+                                  FSS_SHM_MAGIC, memory_order_release);
+        }
+    } else {
+        /* Spin (briefly) until the creator has published magic; the segment is
+         * full-size already (checked above), so this read is safe. */
+        uint32_t magic = 0;
+        for (int i = 0; i < 2000; i++) {
+            magic = atomic_load_explicit((_Atomic uint32_t *)&s->hdr->magic,
+                                         memory_order_acquire);
+            if (magic == FSS_SHM_MAGIC) break;
+            struct timespec ts = { 0, 1000000L };   /* 1 ms */
+            nanosleep(&ts, NULL);
+        }
+        if (magic != FSS_SHM_MAGIC || s->hdr->version != FSS_SHM_VERSION) {
+            fprintf(stderr, "fss_shm: attach: header not ready (magic=0x%x ver=%u)\n",
+                    s->hdr->magic, s->hdr->version);
+            munmap(s->map, s->map_size); s->map = NULL; return -1;
+        }
+        /* magic implies the sems exist (creator created them first). */
+        s->sem_empty = sem_open(s->sem_empty_name, 0);
+        s->sem_full  = sem_open(s->sem_full_name,  0);
+    }
+    if (s->sem_empty == SEM_FAILED || s->sem_full == SEM_FAILED) {
+        perror("fss_shm: sem_open");
+        if (s->sem_empty != SEM_FAILED) sem_close(s->sem_empty);
+        if (s->sem_full  != SEM_FAILED) sem_close(s->sem_full);
+        s->sem_empty = s->sem_full = NULL;
+        munmap(s->map, s->map_size); s->map = NULL;
+        if (is_creator) { shm_unlink(s->shm_name);
+                          sem_unlink(s->sem_empty_name); sem_unlink(s->sem_full_name); }
+        return -1;
+    }
+
+    /* The reader thread is NOT spawned here.  In v0.1 the channel is
+     * one-directional SPSC: only the RECEIVE side (the one that registers a
+     * sink via fss_shm_set_sink) consumes sem_full and delivers.  Spawning a
+     * reader on the sender too would let it steal sem_full posts and silently
+     * drop frames.  So the reader starts lazily when a sink is installed. */
+    return 0;
+}
+
+/* ── vtable ───────────────────────────────────────────────────────────────── */
+
+/* open(name): SHM does not dlopen artefacts (it bridges processes), so this
+ * registers a local delivery target only and returns a non-null sentinel.  The
+ * receive SINK is installed separately via fss_shm_set_sink(). */
+static fss_node_t *shm_open_vt(void *self, const char *name)
+{
+    (void)name;
+    shm_state *s = (shm_state *)self;
+    s->open_sentinel = (fss_node_t *)&g_open_sentinel;
+    return s->open_sentinel;
+}
+
+static void shm_close_vt(void *self, fss_node_t *node)
+{
+    (void)self; (void)node;   /* no-op for the v0.1 sentinel */
+}
+
+static fss_endpoint_t *shm_get_endpoint_vt(void *self, fss_node_t *node,
+                                           const char *endpoint_name)
+{
+    (void)self; (void)node; (void)endpoint_name;
+    return NULL;   /* SHM has no artefact endpoints; sink is set via fss_shm_set_sink */
+}
+
+/* bind(local, "<channel>/<endpoint>"): install the slot-writing send fn.  The
+ * peer_locator names the channel/endpoint; for v0.1 SPSC (one channel per
+ * instance) it is validated/recorded but routing is point-to-point. */
+static int shm_bind_vt(void *self, fss_endpoint_t *local, const char *peer_locator)
+{
+    shm_state *s = (shm_state *)self;
+    if (!local) return FSS_SEND_UNBOUND;
+    (void)peer_locator;   /* v0.1: single channel; locator is informational */
+    if (!s->map) return FSS_SEND_UNBOUND;
+    local->send     = shm_send_fn;
+    local->send_ctx = s;
+    return FSS_SEND_OK;
+}
+
+static int shm_send_to_vt(void *self, const char *peer_locator, fss_carrier_t *carrier)
+{
+    shm_state *s = (shm_state *)self;
+    (void)peer_locator;
+    if (!s->map) return FSS_SEND_UNBOUND;
+    return shm_write_slot(s, carrier);
+}
+
+/* ── public extra symbol ──────────────────────────────────────────────────── */
+
+FSS_EXPORT void fss_shm_set_sink(fss_transport_t *transport, fss_endpoint_t *sink)
+{
+    if (!transport) return;
+    shm_state *s = (shm_state *)transport->self;
+    s->sink = sink;
+    /* Registering a sink marks this instance as the RECEIVE side: start the
+     * reader thread now (exactly one reader per SPSC channel — see shm_setup).
+     * Idempotent: a second call won't spawn a second reader. */
+    if (sink && s->map && !s->reader_started) {
+        if (pthread_create(&s->reader, NULL, shm_reader, s) == 0)
+            s->reader_started = 1;
+        else
+            perror("fss_shm: pthread_create");
+    }
+}
+
+/* ── factory ──────────────────────────────────────────────────────────────── */
+
+/* config = "create:<channel>" or "attach:<channel>". */
+FSS_EXPORT fss_transport_t *fss_transport_create(const char *config)
+{
+    if (!config) {
+        fprintf(stderr, "fss_shm: config must be \"create:<channel>\" or "
+                        "\"attach:<channel>\"\n");
+        return NULL;
+    }
+
+    int is_creator;
+    const char *channel;
+    if (strncmp(config, "create:", 7) == 0) { is_creator = 1; channel = config + 7; }
+    else if (strncmp(config, "attach:", 7) == 0) { is_creator = 0; channel = config + 7; }
+    else {
+        fprintf(stderr, "fss_shm: bad config '%s' (need create:/attach:)\n", config);
+        return NULL;
+    }
+    if (!*channel) {
+        fprintf(stderr, "fss_shm: empty channel name\n");
+        return NULL;
+    }
+
+    shm_state *s = (shm_state *)calloc(1, sizeof(shm_state));
+    if (!s) return NULL;
+    atomic_init(&s->stop, 0);
+
+    s->transport.self         = s;
+    s->transport.open         = shm_open_vt;
+    s->transport.close        = shm_close_vt;
+    s->transport.get_endpoint = shm_get_endpoint_vt;
+    s->transport.bind         = shm_bind_vt;
+    s->transport.send_to      = shm_send_to_vt;
+
+    if (shm_setup(s, channel, is_creator) != 0) {
+        free(s);
+        return NULL;
+    }
+    return &s->transport;
+}
+
+FSS_EXPORT void fss_transport_destroy(fss_transport_t *transport)
+{
+    if (!transport) return;
+    shm_state *s = (shm_state *)transport->self;
+
+    /* Stop the reader: set the flag, then post sem_full once to unblock it. */
+    if (s->reader_started) {
+        atomic_store_explicit(&s->stop, 1, memory_order_release);
+        if (s->sem_full) sem_post(s->sem_full);
+        pthread_join(s->reader, NULL);
+    }
+
+    if (s->sem_empty) sem_close(s->sem_empty);
+    if (s->sem_full)  sem_close(s->sem_full);
+    if (s->map)       munmap(s->map, s->map_size);
+
+    /* Creator owns the names (design §5: two-process SPSC). */
+    if (s->is_creator) {
+        shm_unlink(s->shm_name);
+        sem_unlink(s->sem_empty_name);
+        sem_unlink(s->sem_full_name);
+    }
+    free(s);
+}

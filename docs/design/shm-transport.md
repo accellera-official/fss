@@ -15,18 +15,41 @@ A cross-process transport cannot do this.  Pointers are not portable across a
 process boundary — each process has its own address space, so `data_ptr` in
 process A is a dangling value in process B.
 
+**This is NOT a wire/serialisation format.**  SHM is shared memory plus a
+doorbell: the carrier's *flat data region* (its atom bytes) is **shallow-
+copied** into a shared slot and the peer is signalled.  The C++ object that
+may have produced those bytes — e.g. a `tlm_generic_payload` with its vtable,
+`m_mm`, `m_extensions` — **never crosses**.  Only atom bytes move; the
+receiver reconstructs whatever local object it needs from them (exactly the
+Path-3/4 resolve-by-meta the in-proc receiver already does).  So a vtable on
+the source object is irrelevant: it is never copied and never dispatched
+across the boundary.  (And ownership is one-directional — the initiator owns
+the payload; a target never frees it — so the destructor, the GP's only
+virtual, never fires on a crossed payload either.)
+
+**Compile-time guard.**  A type a model hands to the SHM path as a carrier
+backing MUST be memcpy-safe.  The SHM-facing API `static_assert`s
+`std::is_trivially_copyable_v<T> && std::is_standard_layout_v<T>` — this fails
+to compile for a `tlm_generic_payload` (its virtual dtor makes it non-trivially-
+copyable), catching "someone stuffed a complex type down the pipe" at build
+time.  The trait is the floor (no vtable, memcpy-safe); the stronger condition
+for *true zero-copy* is pointer-free / fully-inline (no `fss:local-ptr` field
+in the meta).
+
 **Key insight — INLINE vs POINTER carriers:**
 
-| carrier kind | data_ptr / meta_ptr | wire-ready? |
+| carrier kind | data region | v0.1? |
 |---|---|---|
-| INLINE (e.g. `can::frame`, 16 bytes, no local-ptr) | points into the carrier struct itself | YES — copy id + fixed data region |
-| POINTER (e.g. TLM GP: data_ptr / byte_enable separate heap allocs) | points into arbitrary heap | NO — needs flattening into a "wire form" |
+| INLINE (e.g. `can::frame`, 16 bytes, no local-ptr) | self-contained atom bytes | YES — shallow-copy the bytes into the slot |
+| POINTER (e.g. TLM GP: data_ptr / byte_enable separate heap allocs) | atom bytes + out-of-region pointers | future — copy the pointed-to bytes into SHM too and repoint (see §6) |
 
 `can::frame` is the motivating first payload: its entire data region is 16
-self-contained bytes (four fields at fixed offsets, no indirection).  Sending
-it cross-process is a flat `memcpy` of `{id, data[16]}` — no pointer
-flattening.  TLM-style pointer-carriers are **out of scope for v0.1** (noted
-as a future wire-form extension).
+self-contained bytes (fields at fixed offsets, no indirection).  Crossing it
+is a flat `memcpy` of `{id, data[16]}` into a shared slot — no pointer chasing,
+no object.  Pointer-carriers (TLM GP) are **out of scope for v0.1**: they need
+their pointed-to bytes copied into the segment and repointed (a `MAP_FIXED`
+same-address mapping makes the repointed `data_ptr` valid in both processes —
+true zero-copy, iceoryx-style — deferred with the carrier "flat form").
 
 ---
 
@@ -214,9 +237,11 @@ unlinks on destroy.  For multi-peer (future): a refcount field in
 
 ### Out of scope (future)
 
-- Pointer-carrier wire-form (TLM GP `data_ptr`/`byte_enable`/`meta_ptr` must
-  be flattened; deferred until the carrier spec solidifies the "wire form"
-  offset encoding referenced in `carrier.h`).
+- Pointer-carrier support (TLM GP `data_ptr`/`byte_enable`): copy the
+  pointed-to bytes into the segment alongside the atom bytes and repoint.  A
+  `MAP_FIXED` same-address mapping in both processes makes the repointed
+  `data_ptr` valid on both sides (true zero-copy, iceoryx-style); deferred
+  until the carrier spec solidifies the flat-form offset encoding.
 - MPMC / multi-peer: multiple writers or readers on one segment.
 - Linux fast-path doorbell: replace named semaphore with a futex word in the
   SHM header for sub-microsecond wakeup.

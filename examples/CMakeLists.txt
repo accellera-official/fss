@@ -12,6 +12,12 @@ else()
     message(STATUS "examples/fss_load_probe skipped — fss_inproc not built")
 endif()
 
+if(TARGET fss_shm AND TARGET fss-known-carrier-can)
+    add_subdirectory(fss_shm_can)
+else()
+    message(STATUS "examples/fss_shm_can skipped — needs fss_shm + fss-known-carrier-can (jsonnet/python3)")
+endif()
+
 if(FSS_FETCH_SYSTEMC OR TARGET systemc)
     add_subdirectory(fss_sc_spi_memory)
 else()

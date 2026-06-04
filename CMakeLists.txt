@@ -137,6 +137,10 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/transports/inproc/CMakeLists.txt)
     add_subdirectory(transports/inproc)
 endif()
 
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/transports/shm/CMakeLists.txt)
+    add_subdirectory(transports/shm)
+endif()
+
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/known_carriers/CMakeLists.txt)
     add_subdirectory(known_carriers)
 endif()

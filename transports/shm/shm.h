@@ -1,0 +1,56 @@
+/*
+ * shm.h — cross-process shared-memory FSS transport plugin (v0.1).
+ *
+ * A loadable transport PLUGIN: exports the well-known factory symbols
+ * `fss_transport_create` / `fss_transport_destroy` (fss/transport_abi.h),
+ * which a host resolves after dlopening this module.  Unlike the in-proc
+ * transport, the SHM transport does NOT dlopen artefacts — it bridges to a
+ * PEER PROCESS over a POSIX shared-memory segment + named-semaphore doorbell.
+ * Artefact loading is an in-proc concern; SHM moves only atom BYTES across the
+ * process boundary (see docs/design/shm-transport.md §1).
+ *
+ * v0.1 scope (docs/design/shm-transport.md §6): INLINE carriers only (e.g.
+ * can::frame, 16 bytes), SPSC, one directed channel per transport instance,
+ * named POSIX semaphores (the only process-shared doorbell that works on both
+ * macOS and Linux — sem_init(pshared) is ENOSYS on macOS).
+ *
+ * `config` selects role + channel:
+ *   "create:<channel>"  — creator: shm_open(O_CREAT|O_EXCL) (after a
+ *                         defensive shm_unlink), ftruncate, mmap, init sems,
+ *                         spawn the reader thread.
+ *   "attach:<channel>"  — attacher: shm_open an existing segment + sems,
+ *                         spawn the reader thread.
+ *
+ * vtable (fss/transport_abi.h):
+ *   open(name)               — registers a local delivery target; returns a
+ *                              non-null sentinel node (no dlopen — see above).
+ *   close(node)              — no-op for the v0.1 sentinel.
+ *   get_endpoint(node, name) — not used by SHM (returns NULL); the receive
+ *                              SINK is installed via fss_shm_set_sink() below.
+ *   bind(local, "<ch>/<ep>") — install local->send = the slot-writing send fn.
+ *   send_to("<ch>/<ep>", c)  — one-shot slot write.
+ *
+ * Because SHM does not own the receiving artefact's endpoint, the host wires
+ * the receive side explicitly via the extra exported function below.
+ */
+#ifndef FSS_SHM_H
+#define FSS_SHM_H
+
+#include "fss/transport_abi.h"   /* fss_transport_create / fss_transport_destroy */
+#include "fss/endpoint.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Register the local endpoint that received carriers are delivered to.  The
+ * reader thread calls sink->receive(sink->self, &carrier) for every slot it
+ * pulls off the ring.  `sink` must outlive the transport.  Exported for the
+ * host to wire the SHM receive side (SHM does not dlopen artefacts, so it has
+ * no get_endpoint to resolve a sink from). */
+FSS_EXPORT void fss_shm_set_sink(fss_transport_t *transport, fss_endpoint_t *sink);
+
+#ifdef __cplusplus
+}
+#endif
+#endif
