@@ -424,11 +424,12 @@ private:
      * run() if it is still parked in the bind window. */
     void signal_stop()
     {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            stop_flag_.store(true, std::memory_order_release);
-            started_ = true;   /* unblock run() if still parked in the bind window */
-        }
+        /* Hold mu_ across the work_event_ notify: ~wrapper_hub clears
+         * work_event_ under the same lock immediately before the event is
+         * destroyed, so this can never notify a dangling event. */
+        std::lock_guard<std::mutex> lk(mu_);
+        stop_flag_.store(true, std::memory_order_release);
+        started_ = true;   /* unblock run() if still parked in the bind window */
         start_cv_.notify_all();
         if (work_event_)
             work_event_->notify(sc_core::SC_ZERO_TIME);
@@ -448,6 +449,18 @@ private:
         {
             SC_THREAD(dispatch_thread);
             SC_THREAD(keep_alive_thread);
+        }
+
+        /* work_event_ aliases this->work_event, which lives on the kernel
+         * thread's stack (run()).  When the kernel thread leaves run() — normal
+         * stop or exception unwind — the hub is destroyed.  Clear the alias
+         * under owner->mu_ before work_event itself is destroyed, so a
+         * concurrent signal_stop() (e.g. from fss_destroy after the kernel has
+         * already stopped) can never notify a destroyed event. */
+        ~wrapper_hub() override
+        {
+            std::lock_guard<std::mutex> lk(owner->mu_);
+            owner->work_event_ = nullptr;
         }
 
         void dispatch_thread()

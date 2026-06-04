@@ -20,8 +20,14 @@ endif()
 
 if(FSS_FETCH_SYSTEMC OR TARGET systemc)
     add_subdirectory(fss_sc_spi_memory)
+    add_subdirectory(fss_sc_initiator)
+    # Federation must be added AFTER the two artefact modules it wires together
+    # (it gates on TARGET fss_sc_initiator / fss_sc_spi_memory).
+    add_subdirectory(fss_sc_sc_federation)
 else()
     message(STATUS "examples/fss_sc_spi_memory skipped — set FSS_FETCH_SYSTEMC=ON to enable")
+    message(STATUS "examples/fss_sc_initiator skipped — set FSS_FETCH_SYSTEMC=ON to enable")
+    message(STATUS "examples/fss_sc_sc_federation skipped — set FSS_FETCH_SYSTEMC=ON to enable")
 endif()
 
 # Clean, FSS-independent CAN corpus: the same CAN shape (id + payload) in
