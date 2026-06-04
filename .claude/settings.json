@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "permissions": {
+    "allow": [
+      "Bash(cmake *)",
+      "Bash(ctest *)",
+      "Bash(ninja *)",
+      "Bash(make *)",
+      "Bash(gmake *)",
+      "Bash(cargo build *)",
+      "Bash(cargo test *)",
+      "Bash(jsonnet *)",
+      "Bash(python3 tools/*)",
+      "Bash(./tools/*)",
+      "Bash(grep *)",
+      "Bash(rg *)",
+      "Bash(find *)",
+      "Bash(ls *)",
+      "Bash(cat *)",
+      "Bash(sed *)",
+      "Bash(awk *)",
+      "Bash(nm *)",
+      "Bash(otool *)",
+      "Bash(xmllint *)",
+      "Bash(git status*)",
+      "Bash(git log*)",
+      "Bash(git diff*)",
+      "Bash(git show*)"
+    ]
+  }
+}
