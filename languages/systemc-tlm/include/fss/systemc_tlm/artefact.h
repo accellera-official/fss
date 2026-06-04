@@ -33,12 +33,23 @@
  * promptly.
  *
  * Endpoint discovery: get_endpoint("local_name") builds the full path
- * top_->name() + "." + local_name, calls sc_find_object, and
- * dynamic_casts to tlm::tlm_base_target_socket_b<32>*.  On success
- * caches and returns a stable fss_endpoint_t *; on failure returns
- * nullptr.  Currently TLM target sockets only — other endpoint kinds
- * (initiator sockets, sc_signal) will be added as the corresponding
- * protocols are wired in.
+ * top_->name() + "." + local_name, calls sc_find_object, and wraps the
+ * object as an FSS endpoint.  A socket's direction maps to the endpoint's
+ * direction — the two halves of the symmetric endpoint:
+ *
+ *   TLM TARGET socket    → an endpoint that RECEIVES carriers.  Inbound:
+ *                          a delivered carrier is turned into a b_transport
+ *                          on the model's target socket (endpoint.receive).
+ *   TLM INITIATOR socket  → an endpoint that SENDS carriers.  Outbound: the
+ *                          model's own b_transport is bridged to a carrier
+ *                          and pushed through endpoint.send (installed by
+ *                          the transport at bind).  See initiator_stub.
+ *
+ * So a federation author does the same thing for either kind — get_endpoint
+ * then bind — and the socket kind decides which way carriers flow.  On
+ * success the wrapper caches and returns a stable fss_endpoint_t *; on a name
+ * that is neither a target nor an initiator socket it returns nullptr.
+ * (sc_signal and other endpoint kinds will be added as protocols need them.)
  */
 #ifndef FSS_SYSTEMC_TLM_ARTEFACT_H
 #define FSS_SYSTEMC_TLM_ARTEFACT_H
@@ -62,6 +73,7 @@
 #include <exception>
 #include <functional>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -146,23 +158,44 @@ public:
         sc_core::sc_object *obj = sc_core::sc_find_object(full_path.c_str());
         if (!obj) return nullptr;
 
-        /* Currently TLM target sockets only. */
-        auto *tgt = dynamic_cast<tlm::tlm_base_target_socket_b<32> *>(obj);
-        if (!tgt) return nullptr;
+        /* TLM TARGET socket → an endpoint that RECEIVES carriers (inbound:
+         * carrier → the model's target socket via b_transport). */
+        if (auto *tgt = dynamic_cast<tlm::tlm_base_target_socket_b<32> *>(obj)) {
+            endpoints_.emplace_back();
+            auto &e = endpoints_.back();
+            e.name             = local_name;
+            e.fw_if            = &tgt->get_base_interface();
+            e.owner            = this;
+            e.cache            = fss_meta_cache_create();
+            e.endpoint.self     = &e;
+            e.endpoint.receive  = &artefact::endpoint_receive;
+            e.endpoint.send     = nullptr;   /* installed by the transport at bind */
+            e.endpoint.send_ctx = nullptr;
+            return &e.endpoint;
+        }
 
-        /* Create endpoint_entry and cache it. */
-        endpoints_.emplace_back();
-        auto &e = endpoints_.back();
-        e.name             = local_name;
-        e.fw_if            = &tgt->get_base_interface();
-        e.owner            = this;
-        e.cache            = fss_meta_cache_create();
-        e.endpoint.self     = &e;
-        e.endpoint.receive  = &artefact::endpoint_receive;
-        e.endpoint.send     = nullptr;   /* artefact endpoints are inbound only */
-        e.endpoint.send_ctx = nullptr;
+        /* TLM INITIATOR socket → an endpoint that SENDS carriers (outbound:
+         * the model's b_transport → carrier → endpoint.send).  Bind the
+         * model's initiator port to a fw stub that bridges b_transport to the
+         * transport-installed send.  receive is null — nothing is delivered
+         * inbound on an initiator endpoint.  Binding here is legal: we are in
+         * the bind window, before sc_start completes elaboration. */
+        if (auto *ini = dynamic_cast<tlm::tlm_base_initiator_socket_b<32> *>(obj)) {
+            endpoints_.emplace_back();
+            auto &e = endpoints_.back();
+            e.name             = local_name;
+            e.owner            = this;
+            e.endpoint.self     = &e;
+            e.endpoint.receive  = nullptr;   /* outbound endpoint: no inbound delivery */
+            e.endpoint.send     = nullptr;   /* installed by the transport at bind */
+            e.endpoint.send_ctx = nullptr;
+            e.stub.reset(new initiator_stub);
+            e.stub->ep = &e.endpoint;
+            ini->get_base_port().bind(*e.stub);
+            return &e.endpoint;
+        }
 
-        return &e.endpoint;
+        return nullptr;  /* neither a target nor an initiator socket */
     }
 
     /* Close the bind window: signal the kernel to elaborate + run, and
@@ -188,10 +221,45 @@ private:
         bool                       *done;
     };
 
+    /* Outbound bridge for an INITIATOR socket.  Implements the TLM forward
+     * interface; the model's initiator socket binds to it (get_endpoint does
+     * the bind).  When the model calls b_transport, this wraps the live
+     * generic payload in a Path-1 TLM carrier (data_ptr IS the gp) and
+     * delivers it via the endpoint's transport-installed send.  The peer sets
+     * the response on the same gp (shared in-proc), so b_transport returns
+     * with it populated — the exact mirror of endpoint_receive's fast path. */
+    struct initiator_stub : tlm::tlm_fw_transport_if<> {
+        fss_endpoint_t *ep = nullptr;
+
+        void b_transport(tlm::tlm_generic_payload &gp, sc_core::sc_time &) override
+        {
+            fss_carrier_t c;
+            c.id        = FSS_TLM_ID;
+            c.data_ptr  = &gp;                 /* Path 1: data_ptr IS the live gp */
+            c.data_size = sizeof(&gp);
+            c.meta_ptr  = (void *)FSS_TLM_META;
+            c.meta_size = FSS_TLM_META_LEN;
+            if (ep && ep->send)
+                ep->send(ep->send_ctx, &c);    /* out to the bound peer */
+            else
+                gp.set_response_status(tlm::TLM_GENERIC_ERROR_RESPONSE);  /* unbound */
+        }
+
+        /* b_transport-only bridge; the rest of the fw interface is stubbed. */
+        tlm::tlm_sync_enum nb_transport_fw(tlm::tlm_generic_payload &,
+                                           tlm::tlm_phase &, sc_core::sc_time &) override
+        { return tlm::TLM_COMPLETED; }
+        bool get_direct_mem_ptr(tlm::tlm_generic_payload &, tlm::tlm_dmi &) override
+        { return false; }
+        unsigned int transport_dbg(tlm::tlm_generic_payload &) override
+        { return 0; }
+    };
+
     struct endpoint_entry {
         std::string                  name;
         fss_endpoint_t               endpoint;
-        tlm::tlm_fw_transport_if<>  *fw_if = nullptr;  /* resolved fw interface */
+        tlm::tlm_fw_transport_if<>  *fw_if = nullptr;  /* target: resolved fw interface */
+        std::unique_ptr<initiator_stub> stub;          /* initiator: outbound bridge */
         artefact                    *owner = nullptr;   /* back-pointer to wrapper */
         fss_meta_cache_t            *cache = nullptr;    /* (id,qname)→offset, foreign carriers */
     };
