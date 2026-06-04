@@ -32,7 +32,7 @@ A composition entry MAY contain:
 | `attrs`     | Layout-specific parameters (`length_at` for `fss:local-ptr`, etc.).                               |
 | `encoding`  | Override the atom's `default_encoding` for this carrier's wire values, while retaining the shared meaning names.  The effective encoding (this field if present, else `default_encoding`) is recorded in the carrier meta and contributes to the carrier id (see [02-encodings.md](02-encodings.md) §Deferred enum encoding). |
 
-The wire-format meta (defined in [01-carrier.md](01-carrier.md) §Entry shape) is the EXPANSION of the composition.  Each wire-format entry carries the full atom-definition info pulled from the imported record, layered with the per-protocol fields above.  A meta-builder (the reference one is `tools/fss_compile.py`) performs this expansion; both ends of a binding expand identically and therefore compute the same id.
+The wire-format meta (defined in [01-carrier.md](01-carrier.md) §Entry shape) is the EXPANSION of the composition.  Each wire-format entry carries only the **physical** subset of the atom record — `qname`, `version`, `wire`, `byte_offset`, `byte_size`, and (where applicable) `encoding` / `layout` / `attrs` — layered with the per-protocol fields above.  The atom's documentation (`description`, `mutable_by`, `read_by`, `phase`) is dropped: it stays in the registry, resolved by `qname` (see [01-carrier.md](01-carrier.md) §What the meta carries).  A meta-builder (the reference one is `tools/fss_compile.py`) performs this expansion; both ends of a binding expand identically and therefore compute the same id.
 
 ```jsonnet
 // known_carriers/tlm/transaction.jsonnet
@@ -113,10 +113,11 @@ returns it is its target.  Symmetric protocols use `either` and
 
 `core::Extensions` is the canonical mechanism for hops along an FSS
 path to attach information to a carrier without changing its id.  It is
-a **sub-meta** (see [02-encodings.md](02-encodings.md)), not a sub-carrier:
-there is one carrier, one data region, and one meta.  An extension is a
-sub-meta — a meta whose entries describe *further bytes in that same
-data region*.  It carries no data of its own and no nested data pointer.
+a **sub-meta** (see [02-encodings.md](02-encodings.md)): there is one
+carrier, one data region, and one meta.  An extension is a sub-meta — a
+meta whose entries describe *further bytes in that same data region*.  It
+carries no data of its own and no nested data pointer (it is NOT a nested
+carrier).
 
 ### Inclusion (NORMATIVE)
 

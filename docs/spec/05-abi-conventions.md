@@ -89,6 +89,22 @@ POSIX-shaped: `0` is success, non-zero is a reason.  Carriers are
 atomic messages — byte-count semantics from `send(2)` do not apply
 (the relevant POSIX analog is `mq_send(3)`).
 
+A transport is itself a loadable **plugin**.  The host links no
+transport: it `dlopen`s a transport `.so`/`.dylib` chosen at deploy
+time and resolves two well-known factory symbols, then uses only the
+vtable above — so swapping in-process for a wire transport is a config
+change, not a recompile.
+
+```c
+fss_transport_t *fss_transport_create (const char *config); /* config: transport-defined, may be NULL */
+void             fss_transport_destroy(fss_transport_t *transport);
+```
+
+Artefacts are in turn loaded *by* the transport via `open(name)` (the
+`name` format is transport-defined; the in-process transport reads it
+as `"<node>=<dll-path>"`).  Both transports and artefacts are thus
+`dlopen` plugins against this header-only ABI; the host links neither.
+
 ## Artefact
 
 For the family of transports that load an artefact via `dlopen` +
@@ -106,10 +122,10 @@ fss_endpoint_t *fss_get_endpoint(fss_node_t *node, const char *endpoint_name);
 are local to the artefact's namespace; the transport prepends any
 hierarchical prefixes); `fss_destroy` tears it down.
 
-This convention only applies to binary-loader transports.  Out-of-
-process transports (e.g., zenoh) run the artefact as a separate
-process that talks the transport's wire protocol; no entry-point
-ABI is involved.
+This convention only applies to binary-loader transports.  An out-of-
+process transport (e.g. a planned zenoh transport) instead runs the
+artefact as a separate process that talks the transport's wire
+protocol; no entry-point ABI is involved.
 
 ## Multi-artefact libraries (forward compatibility)
 
@@ -130,7 +146,7 @@ Two endpoint kinds:
 - **Data endpoints** — model-provided, model-named (e.g. `"socket"`,
   `"can_rx"`); carry domain carriers.
 - **Standard control ports** — binding-provided, FSS-named.  Advertised
-  by presence: `get_endpoint` returns `null` for an unsupported port.
+  by presence: `get_endpoint` returns `NULL` for an unsupported port.
 
 Defined standard ports:
 
@@ -169,15 +185,25 @@ one of two strategies:
   `carrier->id` MUST NOT dispatch the carrier at guessed offsets.  It
   MUST instead resolve the needed fields by qname from the carrier meta
   (`qname → byte_offset`), and SHOULD cache the result keyed by
-  `(id, qname)` so subsequent access is a lookup, not a re-parse.  A
-  carrier whose meta is absent or does not contain a required field
-  MUST be rejected (not dispatched).  This resolver is
-  protocol-independent: one piece of library code per language, not per
-  protocol.
+  `(id, qname)` so subsequent access is a lookup, not a re-parse.  This
+  resolver is protocol-independent: one piece of library code per
+  language, not per protocol.
 
-Path A is a permitted optimisation (MAY); Path B is the mandatory
-interoperability floor — every conforming consumer MUST support it.
-Never reinterpret unknown bytes at guessed offsets.
+The governing rule is **identify-or-reject**: a receiver that can neither
+recognise the `id` (Path A) nor resolve the required fields from a meta
+(Path B) MUST reject the carrier — never reinterpret unknown bytes at
+guessed offsets.  Path A is a permitted optimisation (MAY); Path B is the
+mandatory interoperability floor — every conforming consumer MUST support it.
+
+The meta MAY be absent (`meta_ptr == NULL`, `meta_size == 0`) when the
+transport guarantees both ends already share the layout for that `id` —
+for example a transport that sends the meta once, caches it on both sides
+keyed by `id`, then ships only `id` + data thereafter (the in-process and
+SHM transports rely on this; a wire transport such as zenoh can negotiate
+it).  Such a carrier is consumed by Path A.  This caching is a transport
+concern; the standard neither mandates nor describes the negotiation — it
+only requires that a carrier reaching a receiver be either id-recognisable
+or meta-resolvable, else rejected.
 
 ## C-side mirrors
 

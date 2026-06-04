@@ -19,9 +19,9 @@ Faithful TLM-2.0 generic payload (all 10 attributes):
 
 | Offset | Size | Atom                    |
 |--------|------|-------------------------|
-| 0      | 8    | `txn::Address64`        |
-| 8      | 4    | `txn::Command`          |
-| 12     | 4    | `txn::Length32`         |
+| 0      | 8    | `txn::Locator`          |
+| 8      | 4    | `txn::Operation` (`Read=0, Write=1, Ignore=2`) |
+| 12     | 4    | `txn::Length`           |
 | 16     | 8    | `txn::Data` (local-ptr) |
 | 24     | 4    | `txn::Status` (signed `tlm_response_status`) |
 | 28     | 4    | `txn::StreamingWidth`   |
@@ -55,9 +55,9 @@ sequenceDiagram
     participant Initiator
     participant Target
 
-    Note over Initiator: build carrier:<br/>fill Address64, Command, Length32,<br/>Data (if Write); leave Status undefined
+    Note over Initiator: build carrier:<br/>fill Locator, Operation, Length,<br/>Data (if Write); leave Status undefined
     Initiator->>Target: send carrier
-    Note over Target: read Address64, Command, Length32;<br/>execute the transaction;<br/>write Data (if Read), write Status
+    Note over Target: read Locator, Operation, Length;<br/>execute the transaction;<br/>write Data (if Read), write Status
     Target->>Initiator: same carrier (mutated)
     Note over Initiator: read Status; read Data (if Read)
 ```

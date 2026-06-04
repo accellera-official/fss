@@ -30,37 +30,37 @@
   <rect x="20" y="60" width="680" height="22" fill="rgba(56,189,248,0.12)" stroke="#38bdf8" stroke-width="0.8" rx="4"/>
   <text x="360" y="76" text-anchor="middle" fill="#7dd3fc" font-size="12" font-weight="700">elaboration · once</text>
 
-  <!-- get_port to B -->
+  <!-- get_endpoint to B -->
   <line x1="115" y1="105" x2="605" y2="105" stroke="#38bdf8" stroke-width="2" marker-end="url(#seqA)"/>
-  <text x="360" y="98"  text-anchor="middle" fill="#bfdbfe" font-family="Menlo, monospace" font-size="12">get_port(B, "tlm-in")</text>
+  <text x="360" y="98"  text-anchor="middle" fill="#bfdbfe" font-family="Menlo, monospace" font-size="12">get_endpoint(B, "tlm-in")</text>
 
-  <!-- return port_B -->
+  <!-- return ep_B -->
   <line x1="605" y1="135" x2="115" y2="135" stroke="#a78bfa" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#seqB)"/>
-  <text x="360" y="128" text-anchor="middle" fill="#ddd6fe" font-family="Menlo, monospace" font-size="12">→ port_B = {self_B, on_tlm}</text>
+  <text x="360" y="128" text-anchor="middle" fill="#ddd6fe" font-family="Menlo, monospace" font-size="12">→ ep_B = {self_B, receive_B, ...}</text>
 
-  <!-- bind_port to A -->
+  <!-- bind to A -->
   <line x1="115" y1="170" x2="355" y2="170" stroke="#38bdf8" stroke-width="2" marker-end="url(#seqA)"/>
-  <text x="235" y="163" text-anchor="middle" fill="#bfdbfe" font-family="Menlo, monospace" font-size="12">bind_port(A, "tlm-out", port_B)</text>
+  <text x="235" y="163" text-anchor="middle" fill="#bfdbfe" font-family="Menlo, monospace" font-size="12">bind(ep_A, "B/tlm-in")</text>
 
-  <!-- A stashes -->
+  <!-- A installs send/send_ctx -->
   <rect x="270" y="180" width="180" height="22" fill="rgba(56,189,248,0.10)" stroke="#38bdf8" stroke-width="0.8" rx="4"/>
-  <text x="360" y="195" text-anchor="middle" fill="#cbd5e1" font-family="Menlo, monospace" font-size="11" font-style="italic">A stashes peer_port = port_B</text>
+  <text x="360" y="195" text-anchor="middle" fill="#cbd5e1" font-family="Menlo, monospace" font-size="11" font-style="italic">ep_A-&gt;send = ep_B-&gt;receive; ep_A-&gt;send_ctx = ep_B-&gt;self</text>
 
   <!-- Phase 2 banner -->
   <rect x="20" y="225" width="680" height="22" fill="rgba(52,211,153,0.12)" stroke="#34d399" stroke-width="0.8" rx="4"/>
   <text x="360" y="241" text-anchor="middle" fill="#a7f3d0" font-size="12" font-weight="700">runtime · per call · direct</text>
 
-  <!-- A calls B -->
+  <!-- A calls B via installed send -->
   <line x1="365" y1="275" x2="605" y2="275" stroke="#34d399" stroke-width="2" marker-end="url(#seqG)"/>
-  <text x="485" y="268" text-anchor="middle" fill="#a7f3d0" font-family="Menlo, monospace" font-size="11">peer_port-&gt;handle_carrier(peer_port-&gt;self, &amp;req, &amp;resp)</text>
+  <text x="485" y="268" text-anchor="middle" fill="#a7f3d0" font-family="Menlo, monospace" font-size="11">ep_A-&gt;send(ep_A-&gt;send_ctx, &amp;c)</text>
 
-  <!-- B mutates resp -->
+  <!-- B mutates carrier in-place -->
   <rect x="540" y="285" width="140" height="22" fill="rgba(167,139,250,0.10)" stroke="#a78bfa" stroke-width="0.8" rx="4"/>
-  <text x="610" y="300" text-anchor="middle" fill="#cbd5e1" font-family="Menlo, monospace" font-size="11" font-style="italic">B mutates resp</text>
+  <text x="610" y="300" text-anchor="middle" fill="#cbd5e1" font-family="Menlo, monospace" font-size="11" font-style="italic">B mutates carrier in-place</text>
 
   <!-- return -->
   <line x1="605" y1="330" x2="365" y2="330" stroke="#a78bfa" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#seqB)"/>
-  <text x="485" y="323" text-anchor="middle" fill="#ddd6fe" font-family="Menlo, monospace" font-size="11">return (resp now visible to A)</text>
+  <text x="485" y="323" text-anchor="middle" fill="#ddd6fe" font-family="Menlo, monospace" font-size="11">return (response in same carrier)</text>
 
   <text x="360" y="360" text-anchor="middle" fill="#64748b" font-size="11" font-style="italic">~2.6 ns per call · one indirect call · no string lookup</text>
 </svg>

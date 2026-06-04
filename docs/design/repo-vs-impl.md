@@ -1,4 +1,4 @@
-# FSS — current state (as of 2026-06-01)
+# FSS — current state (as of 2026-06-04)
 
 **This is the active status pointer for the FSS reference repo.**  Detailed design notes follow in `repo-vs-impl.md`, `open-issues.md`, and the spec at `docs/spec/`.
 
@@ -10,7 +10,7 @@
   - `known_carriers/` — externally-defined protocols where FSS just packages the carrier.  Currently: `tlm/transaction.jsonnet` (IEEE 1666.1).
   - `core_protocols/` — FSS-defined protocols.  Currently: `config/param_request.jsonnet`, `sim-events/event.jsonnet`.
 - **Tooling**: `tools/fss_compile.py` resolves a carrier shape to the canonical CBOR meta and computes the FNV-1a-64 carrier id.  Standalone.
-- **Code**: `abi/` (header-only C ABI: carrier, endpoint, transport_abi, artefact_abi); `transports/inproc/` (in-process transport); `languages/systemc-tlm/` (SystemC artefact wrapper + C meta resolver).  ctest 2/2 green.
+- **Code**: `abi/` (header-only C ABI: carrier, endpoint, transport_abi, artefact_abi — vtable `open`/`close`/`get_endpoint`/`bind`/`send_to`; endpoint `{self, receive, send, send_ctx}`); `transports/inproc/` (in-process transport); `transports/shm/` (shared-memory cross-process transport); `languages/systemc-tlm/` (SystemC artefact wrapper + C meta resolver).  ctest 9/9 green.
 
 ## Normative carrier ids (working candidate)
 
@@ -27,9 +27,9 @@ Hash function `FNV-1a-64` is the working candidate; subject to change before sta
 ## Open work blocks (substantial)
 
 1. Hand-written accessors are the intended approach for C bindings.  The guard to add is a test that checks each binding's field offsets against `fss_compile.py` output.
-2. Carrier-id validation in dispatch — RESOLVED: identify-or-reject is now a spec conformance point (see `open-issues.md` #2).
+2. Carrier-id validation in dispatch — RESOLVED: identify-or-reject is now a spec conformance point (see `docs/spec/06-conformance.md` req. 7 and `docs/spec/05-abi-conventions.md` §Consuming a carrier's fields).
 3. Simulation-lifecycle protocol design — multi-message phase choreography for `sim-events`; needs psystemc support for mid-elaboration pause.
-4. Wire transports — currently only in-process; zenoh and FMI-binary are next.
+4. Wire transports — in-process and shm built; Zenoh and FMI-binary planned.
 5. Typed `config::ParamValue` shapes (currently opaque bytes; typed shapes deferred to a sub-meta).
 6. Multi-artefact-per-library hook (`fss_artefact_manifest()` forward-compat).
 
@@ -66,6 +66,13 @@ over all of them.
 
 ## Carrier shapes (compositions)
 
+`atoms/` is the **logical layer**: reusable semantic roles and meaning
+vocabulary (`txn::Operation`, `core::Extensions`, …), width-agnostic, each
+declaring a `default_encoding`.  `known_carriers/` and `core_protocols/` are
+the **physical layer**: concrete compositions that fix byte offset, width, and
+the effective encoding (a composition MAY override an atom's `default_encoding`
+via `encoding:{}`; otherwise it inherits it).
+
 - `known_carriers/<name>/` — externally-defined protocols where FSS only
   packages the carrier shape + magic id (e.g. `tlm/` for IEEE 1666.1).
 - `core_protocols/<name>/` — FSS-defined protocols where FSS owns both the
@@ -91,8 +98,8 @@ exchange, no negotiation.
 
 - `abi/` — normative C ABI for the binary-loader transport family
   (carrier, endpoint, transport vtable, artefact entry points).
-- `transports/<name>/` — one per wire (in-proc today; Zenoh,
-  FMI-binary next).
+- `transports/<name>/` — one per wire (inproc + shm built; Zenoh,
+  FMI-binary planned).
 - `languages/<lang>/` — one per language binding (SystemC
   today; Rust, Python, FMI next).
 

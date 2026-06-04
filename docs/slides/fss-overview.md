@@ -83,6 +83,22 @@ Bring your own data structure
 
 ---
 
+## The 3 concepts spine
+
+<div class="callout green" style="margin: 0.6em 0 0.4em">
+<strong>carrier</strong> — a data region + flat meta + content-addressed id.  The <em>only</em> universally-normative unit.
+</div>
+
+<div class="callout" style="margin: 0.4em 0">
+<strong>endpoint</strong> — <code>{self, receive, send, send_ctx}</code>.  A symmetric handle owned by an artefact.  <code>receive</code> is installed by the artefact; <code>send</code>/<code>send_ctx</code> are installed by <code>bind</code>.
+</div>
+
+<div class="callout amber" style="margin: 0.4em 0">
+<strong>transport</strong> — a loadable plugin (<code>dlopen</code>).  Resolves endpoints by name and installs <code>send</code>/<code>send_ctx</code> so delivery is a direct callback — transport off the hot path.
+</div>
+
+---
+
 ## The pitch in one line
 
 <div style="text-align:center; margin: 0.8em 0 0.4em">
@@ -377,13 +393,13 @@ FSS_EXPORT fss_endpoint_t *fss_get_endpoint(fss_node_t *node,
 
 **fss_destroy** — tear down.
 
-**fss_get_endpoint** — resolve a named endpoint.  Valid until `fss_destroy`.  Also resolves the binding-provided `fss/sim` and `fss/config` standard ports.
+**fss_get_endpoint** — resolve a named endpoint.  Valid until `fss_destroy`.  Also resolves the standard endpoints with well-known names `fss/sim` and `fss/config`.
 
 </div>
 <div>
 
 <div class="callout green" style="font-size:0.88em">
-Any source language can emit these three symbols.  The host loads the .dylib and drives it through this ABI — no shared headers beyond <code>fss/artefact_abi.h</code>.  Lifecycle is a <strong>protocol</strong>: send a <code>sim::event{Started}</code> carrier to <code>fss/sim</code>; the binding drives <code>sc_start</code>.  Out-of-process transports (zenoh) don't use this ABI.
+Any source language can emit these three symbols.  The host loads the .dylib and drives it through this ABI — no shared headers beyond <code>fss/artefact_abi.h</code>.  Lifecycle is a <strong>protocol</strong>: send a <code>sim::event{Started}</code> carrier to the <code>fss/sim</code> standard endpoint; the binding drives <code>sc_start</code>.  Out-of-process transports (e.g. zenoh, planned) don't use this ABI.
 </div>
 
 </div>
@@ -393,16 +409,16 @@ Any source language can emit these three symbols.  The host loads the .dylib and
 
 ## Atoms — named, versioned semantic field shapes
 
-Three-tier layering: **field types (CDDL) → atoms → protocols**
+Three-tier layering: **field types (CDDL) → atoms → protocols** — split into a **logical** layer (atoms: reusable semantic roles + meaning vocabulary) and a **physical** layer (carrier shapes: concrete byte layout, offset, width, effective enum encoding).
 
 <div class="layer-stack" style="margin: 0.4em auto 0.8em">
   <div class="layer layer-domain">
-    <strong>Carrier shapes</strong> — atom compositions with magic ids and behaviour<br/>
-    <small>FSS-owned: <code>core_protocols/</code> (config, sim-events) · externally-defined: <code>known_carriers/</code> (TLM/IEEE 1666.1)</small>
+    <strong>Carrier shapes</strong> <em style="color:#94a3b8">(physical layer)</em> — atom compositions with magic ids and behaviour<br/>
+    <small>FSS-owned: <code>core_protocols/</code> (config, sim-events) · externally-defined: <code>known_carriers/</code> (TLM/IEEE 1666.1) — concrete offset, width, effective enum encoding</small>
   </div>
   <div class="layer layer-standard">
-    <strong>Atoms</strong> — named, versioned semantic field shapes<br/>
-    <small>registry under <code>atoms/</code>; four namespaces: <code>core::</code> <code>txn::</code> <code>config::</code> <code>sim::</code></small>
+    <strong>Atoms</strong> <em style="color:#94a3b8">(logical layer)</em> — named, versioned semantic roles + meaning vocabulary<br/>
+    <small>registry under <code>atoms/</code>; four namespaces: <code>core::</code> <code>txn::</code> <code>config::</code> <code>sim::</code> — <code>core::</code> holds cross-cutting Extensions (the sub-meta marker); e.g. <code>txn::Operation</code> = Read/Write/Ignore meaning, width-agnostic</small>
   </div>
   <div class="layer layer-transport">
     <strong>Field types (CDDL profile)</strong> — mechanical byte interpretation<br/>
@@ -579,7 +595,7 @@ fss_carrier_t c = {
   .data_size = sizeof(…)
 };
 ep->send(ep->send_ctx, &c);
-  → peer->receive(peer->self, &c)
+  → ep->receive(ep->self, &c)    // installed by bind: in-proc 1:1 → identity
       push(queue, &req)
       sc_event::notify(SC_ZERO_TIME) → wakes dispatch_thread
       cv.wait(done)                  b_transport(gp) executes
@@ -846,14 +862,13 @@ M-series Apple silicon · RelWithDebInfo · medians of 10 runs · target work: b
 
 | Transport | ns/call | M calls/s | Notes |
 |-----------|--------:|----------:|-------|
-| **In-proc** (port-bound) | **2.6** | **380** | one indirect call past L1 |
+| **In-proc** (endpoint-bound) | **2.6** | **380** | one indirect call past L1 |
 | **SystemC TLM-2.0**, native bind — no FSS | **3.3** | **300** | TLM-2.0 socket dispatch chain |
 | **SystemC TLM-2.0**, FSS-orchestrated | **3.4** | **295** | FSS not in data path after elaboration |
-| **SystemC + FSS wrapper** → bound port | **5.7** | **175** | TLM-2.0 + gp↔carrier translation |
+| **SystemC + FSS wrapper** → bound endpoint | **5.7** | **175** | TLM-2.0 + gp↔carrier translation |
 | **FMI 3.0**, native | **5.0** | **200** | FMI itself costs ~5 ns |
 | **FMI 3.0** + FSS-wrapped | **30** | **33** | layout cached on both sides; compact wire |
 | **SystemC → FMI → plugin** | **56** | **18** | ~5 ns SC + ~30 ns FSS-FMI + translation |
-| **Cross-process** via Zenoh TCP loopback | **101 000** | **0.0099** | Zenoh TCP ceiling, not FSS overhead |
 
 <div class="callout green" style="margin-top:0.5em">
 <strong>FSS-wrapped FMI is +25 ns over native FMI</strong> — the cost of wire serialisation.  After the first call, the layout is cached on both sides; no allocation in the hot path.
@@ -902,11 +917,12 @@ Phase 2 round-trip works
 - ✅ TLM carrier — 10-field faithful TLM-2.0 GP (`known_carriers/tlm/transaction.jsonnet`)
 - ✅ CAN carrier — classic CAN frame reusing `txn::` roles + inline `can::Ide` (`known_carriers/can/frame.jsonnet`)
 - ✅ Endpoint ABI: unified `fss_carrier_fn`; `{self, receive, send, send_ctx}` (no `peer`); transport vtable: `open/close/get_endpoint/bind/send_to` (no `transport->send`)
-- ✅ Lifecycle as protocol: `sim::event` to `fss/sim` port (no `fss_start` ABI verb)
+- ✅ Lifecycle as protocol: `sim::event` to the `fss/sim` standard endpoint (no `fss_start` ABI verb)
 
 **Implementation:**
 - ✅ CMake + CPM build (fetches deps on demand)
 - ✅ In-proc transport (`dlopen` + dispatch; `bind` + `send_to`)
+- ✅ SHM transport (cross-process; shallow-copy ring + named-semaphore doorbell; `ctest fss_shm_can`)
 - ✅ SystemC language binding (`languages/systemc/`)
 - ✅ Per-DLL kernel isolation (static SystemC + RTLD_LOCAL)
 
@@ -924,8 +940,8 @@ Phase 2 round-trip works
 - ✅ SystemC TLM-2.0 wrapper
 - ✅ FMI 3.0 FMU shell
 - ✅ SystemC → FMI bridge
-- ✅ SystemC ↔ Zenoh ↔ FMI (cross-process)
-- ✅ TLM pingpong over Zenoh
+- ⬜ SystemC ↔ Zenoh ↔ FMI (cross-process) — planned
+- ⬜ TLM pingpong over Zenoh — planned
 
 </div>
 </div>

@@ -440,8 +440,9 @@ private:
             }
             construct_cv_.notify_all();
 
-            /* Wait for the host to close the bind window via fss_start (or for
-             * destruction before start). */
+            /* Wait for the host to close the bind window — a sim::event{Started}
+             * delivered to the fss/sim standard endpoint (or destruction before
+             * start). */
             {
                 std::unique_lock<std::mutex> lk(mu_);
                 start_cv_.wait(lk, [this] {

@@ -10,10 +10,15 @@ This registry is shared by both `core_protocols/` (FSS-owned protocols) and
 
 ## Layering
 
-Atoms sit between the **flat-layout profile** (mechanical byte interpretation,
-defined in [docs/spec/02-encodings.md](../docs/spec/02-encodings.md))
-and **carrier shapes** (compositions of atoms with magic ids and
-behaviour, defined in `core_protocols/` and `known_carriers/`).
+Atoms are the **logical** layer: each names a semantic *role* (a
+locator, an operation, a status) independent of how it is laid out in
+bytes.  They sit between the **flat-layout profile** (mechanical byte
+interpretation, defined in
+[docs/spec/02-encodings.md](../docs/spec/02-encodings.md)) and the
+**physical** layer — **carrier shapes** (compositions of atoms with
+magic ids and behaviour, defined in `core_protocols/` and
+`known_carriers/`), which pin each role to a concrete offset, width,
+and enum encoding.
 
 The atom mechanism is normatively specified in
 [docs/spec/03-atoms.md](../docs/spec/03-atoms.md).
@@ -22,7 +27,7 @@ The atom mechanism is normatively specified in
 
 | Namespace  | Purpose                                                       |
 |------------|---------------------------------------------------------------|
-| `fss::`    | FSS-internal atoms (Extensions, lifecycle markers).           |
+| `core::`   | FSS format primitives (Extensions, the sub-meta marker).      |
 | `txn::`    | Transactional interaction: locator + operation + payload + result (TLM read/write is one instantiation). |
 | `config::` | Configuration parameter exchange (generic; SystemC-CCI is one binding mapping). |
 | `sim::`    | Simulation lifecycle and time-advance.                        |

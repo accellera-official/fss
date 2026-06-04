@@ -5,7 +5,7 @@ Marp markdown deck for explaining FSS.
 ## Files
 
 - `fss-overview.md` — main deck, ~28 slides covering everything
-  from the problem statement through the bag mechanism, transports,
+  from the problem statement through the carrier mechanism, transports,
   orchestration, and open questions.
 - `theme.css` — custom Marp theme (`@theme fss`).  Colour palette,
   typography, and a small set of CSS helpers (`.box`, `.layer-stack`,

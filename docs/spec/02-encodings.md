@@ -61,6 +61,16 @@ Ignore: 2 }`.  The CAN frame composition overrides to `encoding: { Write: 0,
 Read: 1 }` to match the FMI-LS-BUS rtr byte value, while retaining the
 `Read`/`Write` meaning vocabulary shared across protocols.
 
+> **Reading the effective encoding.** A composition entry shows an
+> `encoding:` only when it *overrides* the default, so a carrier that
+> inherits (e.g. TLM keeps `txn::Operation`'s default) shows nothing in
+> its `.jsonnet`.  The effective encoding is never absent from the
+> *compiled meta*, though: the compiler always writes it in.  To see the
+> resolved layout + encoding for any shape, run
+> `tools/fss_compile.py <shape>.jsonnet` — it prints each field's offset,
+> width, and effective `enc={…}`.  The source file is the delta from the
+> atom's defaults; the compiled meta is the full truth.
+
 ## FSS layout constructs
 
 Three constructs have no CDDL spelling.  They are named in the meta

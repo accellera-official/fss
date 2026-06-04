@@ -353,8 +353,8 @@ cross-platform:
   futex-style wait (`futex` on Linux, `WaitOnAddress` on Windows, a
   process-shared `pthread_cond` on macOS). Wrap one behind a 3-call
   `doorbell_{create,signal,wait}` shim.
-- Maps cleanly onto the existing transport vtable (`open`/`get_endpoint`/
-  `bind`/`send`) — the carrier's `data_ptr`/`meta_ptr` become offsets into
+- Maps cleanly onto the existing transport vtable (`open`/`close`/`get_endpoint`/
+  `bind`/`send_to`) — the carrier's `data_ptr`/`meta_ptr` become offsets into
   the SHM segment (which the wire form already anticipates).
 - Estimated ~600–1000 LOC + per-platform doorbell. Well-understood; no
   external runtime.

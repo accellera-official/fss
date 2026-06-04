@@ -1,8 +1,10 @@
-# languages/fmi — generic FMI-3.0 Co-Simulation language binding for FSS.
+# languages/fmi — FMI 3.0 Co-Simulation binding for FSS.
 #
-# Provides fss-fmi: protocol- and carrier-agnostic FMI mechanics
-# (open/close an FMU, generic variable/clock/step accessors).
-# Protocol-specific logic belongs in the example that uses this binding.
+# Provides fss-fmi: protocol- and carrier-agnostic FMI mechanics for
+# importing and driving ONE Co-Simulation FMU (open/close + generic
+# variable/clock/step accessors).  NOT an FMU exporter or SSP/system
+# importer — see README.md §Scope.  Protocol-specific logic belongs in
+# the example that uses this binding.
 #
 # Self-skips if FMI 3.0 headers weren't fetched.
 

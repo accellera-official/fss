@@ -5,6 +5,16 @@ building block for protocols.  Atoms sit between the flat-layout
 profile (mechanical byte interpretation, see [02-encodings.md](02-encodings.md))
 and protocols (atom compositions, see [04-protocols.md](04-protocols.md)).
 
+Atoms are the **logical** layer of FSS: an atom names a semantic *role*
+(what a field *means* — a locator, an operation, a length) independent
+of how it is laid out in bytes.  The **physical** layer is the carrier
+composition (see [04-protocols.md](04-protocols.md)), which pins each
+atom to a concrete `byte_offset`, `byte_size`, and — for enum atoms —
+an effective wire `encoding`.  One logical role can therefore appear in
+many physical layouts: `txn::Operation` means Read/Write/Ignore whether
+it is a 4-byte TLM field or a 1-byte CAN field.  This split is what lets
+a TLM carrier and a CAN frame share one vocabulary and be bridged.
+
 Atoms are normative: their canonical definitions live in the FSS
 atom registry under [`atoms/`](../../atoms/),
 one subdirectory per namespace.  Implementations MUST use qnames as
@@ -68,9 +78,10 @@ misused).
 - `mutable_by` / `read_by` / `phase` are intrinsic to the atom.  Most
   atoms have a fixed role (e.g., an address is always set by the initiator,
   a status is always written by the target).  Protocols inherit these
-  values from the atom registration; they are not redeclared in the
-  composition unless a protocol genuinely needs to override an intrinsic
-  value (which is rare and indicates the atom may be misused).
+  values from the atom registration.  They are atom **documentation**,
+  resolved by `qname` — they are NOT part of the transmitted carrier meta
+  (see [01-carrier.md](01-carrier.md) §What the meta carries).  Likewise
+  `description` never travels.
 
 ## Naming
 
@@ -88,6 +99,21 @@ Qname strings are the normative identifier in carrier metas.  Two
 implementations communicating MUST produce byte-identical qnames in
 the canonical CBOR meta or they will not compute the same protocol
 id.
+
+### Multiple fields of the same role
+
+A qname appears **at most once** per carrier meta: a field is resolved by
+qname (Path B; see [05-abi-conventions.md](05-abi-conventions.md)), so two
+entries sharing a qname would be indistinguishable.  When a protocol
+genuinely needs two fields of the same role — say a general and a specific
+locator — give each a **qualified qname** of the form
+`namespace::Role::qualifier`, e.g. `txn::Locator::general` and
+`txn::Locator::specific`.  The leading `namespace::Role` still names the
+shared role (so a tool keyed on `txn::Locator` can recognise both by
+prefix); the trailing qualifier names the instance and is itself
+documentation of *which* one it is.  This needs no new mechanism — each
+qualified qname is a distinct, unique identifier, resolved exactly like any
+other.
 
 ## Registry layout
 
@@ -157,7 +183,7 @@ not a reusable semantic concept MUST be defined **inline** in its carrier
 composition (the `atom:` value is an object literal), NOT as a registry
 atom.  Examples:
 
-- `tlm::GpOption` — a TLM memory-management artifact with no meaning on
+- `tlm::GpOption` — a TLM memory-management artefact with no meaning on
   `b_transport`; defined inline in `known_carriers/tlm/transaction.jsonnet`.
 - `can::Ide` — the CAN identifier-extension flag (Standard/Extended); defined
   inline in `known_carriers/can/frame.jsonnet`.

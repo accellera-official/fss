@@ -246,7 +246,7 @@ deferred — this note settles the bind-time + lifecycle-trigger model.
 
 ## Implementation staging
 
-**Increment 1 — DONE (2026-06-01), ctest 9/9 green.**  `fss::bind`
+**Increment 1 — SUPERSEDED by Increment 1.6 (below) — describes a design that was reversed; kept for history.** DONE (2026-06-01), ctest 9/9 green.  `fss::bind`
 carrier id `0xa77eea52894cb077` (after core::Extensions rename + slot added); phase split + bind-as-carrier landed;
 `sc_find_object` in the bind window confirmed valid pre-elaboration.
 *(install the architecture; single-socket; tests stay green):*
@@ -265,7 +265,7 @@ carrier id `0xa77eea52894cb077` (after core::Extensions rename + slot added); ph
   discovery payload is unused until increment 2.
 - Probe flow becomes `open → get_endpoint → bind → start → send`.
 
-**Increment 1.5 — DONE (2026-06-01), ctest 9/9 green.**  ABI minimized:
+**Increment 1.5 — SUPERSEDED by Increment 1.6 (below) — describes a design that was reversed; kept for history.** DONE (2026-06-01), ctest 9/9 green.  ABI minimized:
 - Removed `fss_start` (artefact ABI) + `transport.start`/`transport.bind`
   (vtable).  Transport ABI = `open`/`close`/`get_endpoint`/`send`;
   `send` is now `send(self, const char *dest, carrier)` (locator-addressed,
@@ -278,9 +278,12 @@ carrier id `0xa77eea52894cb077` (after core::Extensions rename + slot added); ph
   FSS_SIM header generated (id `0x2b40a044b78453c3`).
 - `load_probe` flow: `open → get_endpoint("socket"|"fss/sim") → bind-carrier
   to "socket" → Started to "fss/sim" → sends → Stopped`.
-- *Follow-ups (not breakage):* `docs/spec/05-abi-conventions.md` and the
+- ~~*Follow-ups (not breakage):* `docs/spec/05-abi-conventions.md` and the
   Rust/Python runtime mirrors still name the old verbs / `FSS_SEND_UNBOUND`
-  — fold into the spec-promotion pass.
+  — fold into the spec-promotion pass.~~ **DONE:** `docs/spec/05` already
+  uses the corrected ABI (`send_to`, `FSS_SEND_UNBOUND`=1, no `fss_start`);
+  no standalone Rust/Python language runtimes exist (only examples, which
+  are also clean).
 
 **Increment 1.6 — DONE (2026-06-03), ctest 7/7 green.**  Bind correction +
 send-callback model:

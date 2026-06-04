@@ -39,7 +39,7 @@ a **data-field entry**.  Such an entry MUST contain:
 
 | key            | CBOR type | meaning                                                                            |
 |----------------|-----------|------------------------------------------------------------------------------------|
-| `qname`        | tstr      | Atom identifier (e.g. `"txn::Address64"`).  See [03-atoms.md](03-atoms.md).       |
+| `qname`        | tstr      | Atom identifier (e.g. `"txn::Locator"`).  See [03-atoms.md](03-atoms.md).       |
 | `version`      | uint      | Atom version (per its registration).                                               |
 | `wire`         | tstr      | CDDL type fragment from the flat-layout profile in [02-encodings.md](02-encodings.md) (e.g. `"uint .size 8"`, `"bstr"`). |
 | `byte_offset`  | uint      | Offset within the data region where this atom's bytes begin.                       |
@@ -54,22 +54,33 @@ the **same** data region).  See [02-encodings.md](02-encodings.md)
 §FSS layout constructs and [04-protocols.md](04-protocols.md)
 §Extensions.
 
-Each entry MAY contain optional attributes:
+A data-field entry MAY also contain these optional keys:
 
 | key            | CBOR type | meaning                                                                       |
 |----------------|-----------|-------------------------------------------------------------------------------|
-| `layout`       | tstr      | FSS layout construct — `"sub-meta"` / `"fss:local-ptr"` / `"fss:local-ptr-nul"` (see [02-encodings.md](02-encodings.md)).  Absent ⇒ the `wire` type's natural byte mapping applies. |
-| `submeta`      | array     | On a `sub-meta` entry only: the nested meta (a CBOR array of entries).         |
-| `mutable`      | bool      | Field may be written by a receiver after construction.  Default `false`.      |
-| `mutable_by`   | tstr      | `"initiator"` / `"target"` / `"either"`.  Role permitted to write.  These attributes are inherited from the atom registration (see [03-atoms.md](03-atoms.md)) and SHOULD NOT typically appear in meta entries.  They MAY appear when a protocol genuinely needs to override the atom's intrinsic value. |
-| `read_by`      | tstr      | `"initiator"` / `"target"` / `"both"`.  Role expected to consume.  Inherited from atom; see `mutable_by` note. |
-| `phase`        | tstr      | `"request"` / `"response"` / `"both"`.  Round-trip phase.  Inherited from atom; see `mutable_by` note. |
+| `encoding`     | map       | Enum atoms only: the **effective** symbolic-name → wire-value map for this field (see [02-encodings.md](02-encodings.md) §Deferred enum encoding).  Present whenever the atom is an enum; it is the *physical* encoding this carrier uses, not the atom's default. |
+| `layout`       | tstr      | FSS layout construct — `"fss:local-ptr"` / `"fss:local-ptr-nul"` (see [02-encodings.md](02-encodings.md)).  Absent ⇒ the `wire` type's natural byte mapping applies.  (`"sub-meta"` marks the sub-meta entry above, not a data field.) |
 | `attrs`        | map       | Layout-specific parameters (e.g. `length_at` for `fss:local-ptr`).            |
 
-The entry shape above describes the **wire-format meta** — the bytes
-that appear in a carrier's meta region.  Each entry is self-describing:
-a receiver can decode the data region using only the wire-format meta,
-without consulting the atom registry.
+The sub-meta entry additionally MAY carry `submeta` (the nested meta, a
+CBOR array of entries).
+
+### What the meta carries — and what it does not (NORMATIVE)
+
+The meta is the **physical** description of *this carrier's* bytes: where
+each field sits (`byte_offset` / `byte_size`), how to decode it (`wire`,
+`layout`, `attrs`), what its enum values mean here (`encoding`), and which
+atom it is (`qname` / `version`).  A receiver can locate and decode every
+field from the meta alone.
+
+The atom's **documentation** — its prose `description` and its intrinsic
+role/phase annotations (`mutable_by`, `read_by`, `phase`; see
+[03-atoms.md](03-atoms.md)) — is NOT part of the meta and is never
+transmitted.  It lives in the atom registry and is resolved by `qname`.
+This holds even for an atom defined inline in a composition: only the
+field's physical description travels, not its prose.  Keeping the meta to
+the physical essentials is what stops a carrier description from expanding
+into the full atom records it references.
 
 A data-field entry's `byte_size` is always present; the compiler (e.g.
 `fss_compile.py`) resolves it from the source-side declaration — from
@@ -127,14 +138,30 @@ dispatch.
 ## Bind / send
 
 An **endpoint** (see [05-abi-conventions.md](05-abi-conventions.md))
-is a `{self, receive, peer}` triple.  A transport's `bind(local,
-peer_locator)` resolves the peer locator ONCE and records the bound
-peer on `local->peer`.  The peer is named at bind-time, never per-send.
+is a `{self, receive, send, send_ctx}` quad.  `receive` is the inbound
+delivery callback, installed by the artefact that owns the endpoint.
+`send` / `send_ctx` are the outbound channel, installed by the transport
+at `bind` time.
 
-A `send(endpoint, carrier)` is channel-based: it delivers one carrier
-to the bound peer's receive function via `endpoint->peer`.  No
-destination argument; no per-send lookup.  Carriers are mutable:
-receivers MAY write fields marked `mutable: true`.  For round-trip
-protocols, the same carrier travels back to the sender with mutated
-bytes; for one-way protocols, the sender does not observe the carrier
-after dispatch.
+A transport's `bind(local, peer_locator)` resolves the peer locator
+ONCE and installs the outbound channel on `local` — `local->send` and
+`local->send_ctx`.  The peer is named at bind-time, never per-send.
+For an in-process 1:1 bind this is the identity wiring
+`local->send = peer->receive; local->send_ctx = peer->self`, so the
+transport leaves the steady-state path entirely.
+
+Thereafter a model delivers one carrier with the installed callback —
+`local->send(local->send_ctx, carrier)` — a single indirect call, no
+destination argument and no per-send lookup.  Carriers are mutable:
+a receiver MAY write a field whose atom role permits it (`mutable_by`;
+resolved by qname from the registry).  For round-trip protocols
+the same carrier returns to the sender with mutated bytes; for one-way
+protocols the sender does not observe the carrier after dispatch.  A
+`send` of `NULL` means the endpoint is unbound (`FSS_SEND_UNBOUND`).
+
+For occasional point-to-point traffic with no standing channel — e.g.
+lifecycle pings to the `fss/sim` standard endpoint — a transport also
+offers `send_to(peer_locator, carrier)`: a one-shot resolve-and-deliver
+that installs nothing.  There is no `transport->send` verb; bound-channel
+delivery is the installed callback, not a transport call.  See
+[05-abi-conventions.md](05-abi-conventions.md) for the full ABI.

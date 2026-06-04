@@ -14,21 +14,6 @@ The id is content-addressing, not security — collisions degrade dispatch,
 they don't breach trust — so FNV-1a-64 is probably adequate.  Decide and
 fix it; every conforming implementation must agree.
 
-## 2. Carrier-id validation in dispatch — RESOLVED
-
-The spec now mandates identify-or-reject as a conformance point
-(docs/spec/06-conformance.md requirement 7 and
-docs/spec/05-abi-conventions.md §Consuming a carrier's fields).
-A receiver MUST either recognise the carrier's `id` (Path A: use the
-known layout directly) or resolve the needed fields by qname from the
-meta (Path B).  It MUST reject any carrier it can neither recognise
-nor resolve — no reinterpreting unknown bytes at guessed offsets.
-
-Reference implementation: `languages/systemc-tlm/include/fss/systemc_tlm/artefact.h`
-(Path A: `FSS_TLM_ID` fast path; Path B: `fss_meta_resolve` for foreign
-carriers; reject on absent/incomplete meta).  Exercised by
-`fss_sc_spi_memory_load` (Path A + Path B + reject path).
-
 ## 3. Sub-meta over the wire
 
 In-process, an extension grows the one data region (realloc) and adds a

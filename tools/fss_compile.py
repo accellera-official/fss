@@ -5,8 +5,8 @@ wire-format meta and compute the carrier id.
 
 Reads a carrier-shape .jsonnet file (e.g. known_carriers/tlm/transaction.jsonnet),
 resolves it via the `jsonnet` tool, builds the wire-format meta as a CBOR
-array per docs/spec/01-carrier.md, applies the sub-carrier byte_size
-exclusion rule, and computes the FNV-1a-64 hash to produce the carrier id.
+array per docs/spec/01-carrier.md, applies the sub-meta exclusion rule,
+and computes the FNV-1a-64 hash to produce the carrier id.
 
 Usage:
     fss_compile.py <shape.jsonnet>
@@ -60,7 +60,7 @@ def fnv1a_64(data: bytes) -> int:
 #
 # Three flat-layout encodings are FSS constructs CDDL cannot express; they are
 # carried in the entry's `layout` field rather than `wire`:
-#   sub-carrier                 -> 40 bytes (sizeof fss_carrier_t)
+#   sub-meta                    -> no data bytes (a nested meta; excluded from id)
 #   fss:local-ptr / -nul        -> 8 bytes (sizeof void* on 64-bit)
 # ---------------------------------------------------------------------------
 _WIRE_SIZED_INT = re.compile(r'^(?:u?int)\s+\.size\s+(\d+)$')

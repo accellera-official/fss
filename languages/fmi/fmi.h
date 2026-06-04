@@ -1,5 +1,11 @@
 /*
- * languages/fmi/fmi.h — generic FMI-3.0 Co-Simulation binding for FSS.
+ * languages/fmi/fmi.h — FMI 3.0 Co-Simulation binding for FSS.
+ *
+ * SCOPE: imports and drives ONE Co-Simulation FMU (plays the importer /
+ * per-FMU master driver).  NOT an FMU exporter, NOT an SSP/system
+ * importer (a multi-FMU "simulator"), NOT Model Exchange / Scheduled
+ * Execution.  A full FSS federation composes many such FMU nodes via the
+ * transport.  See README.md §Scope.
  *
  * Protocol- and carrier-agnostic.  Provides:
  *   fss_fmi_open  — dlopen an FMU, resolve fmi3* entry points, init.

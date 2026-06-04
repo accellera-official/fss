@@ -7,6 +7,15 @@ mechanism for naming reusable semantic field shapes, and conventions
 for composing atoms into protocols.  This document set is the
 normative spec.
 
+The data layer has two halves.  **Logical** — atoms (`atoms/`, see
+[03-atoms.md](03-atoms.md)) name reusable semantic *roles* (a locator,
+an operation) independent of bytes.  **Physical** — carrier
+compositions (`known_carriers/`, `core_protocols/`, see
+[04-protocols.md](04-protocols.md)) pin those roles to concrete byte
+offsets, widths, and enum encodings.  One logical role can appear in
+many physical layouts, which is what lets different protocols share a
+vocabulary and be bridged.
+
 ## Sections
 
 | File                                           | Subject                                                              |

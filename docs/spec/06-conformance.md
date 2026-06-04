@@ -55,9 +55,18 @@ interoperable at the carrier level:
 - The transport ABI vtable shape ([05-abi-conventions.md](05-abi-conventions.md) §Transport).
 - The artefact entry-point ABI ([05-abi-conventions.md](05-abi-conventions.md) §Artefact).
 - The endpoint struct ([05-abi-conventions.md](05-abi-conventions.md) §Endpoint).
-- Per-field annotations beyond `mutable` (`mutable_by`, `read_by`,
-  `phase`) — semantically meaningful, but their absence is not a
-  conformance violation.
+- Atom role/phase annotations (`mutable_by`, `read_by`, `phase`) and
+  prose `description` — these are atom-registry documentation resolved by
+  `qname`; they are never part of the transmitted meta (see
+  [01-carrier.md](01-carrier.md) §What the meta carries) and a consumer
+  need not act on them.
+
+The three ABI shapes are informative *as universal requirements* — a
+transport family may define its own in-process rendezvous and still
+interoperate through the carrier.  Within the binary-loader (dlopen)
+transport family, however, they are normative: artefacts and transports
+built independently and loaded into one process MUST agree on these
+struct layouts and symbol names to interoperate.
 
 ## Working-candidate values
 
@@ -77,8 +86,8 @@ complete, implementations MUST follow the standardised values.
 This spec does NOT define:
 
 - Specific protocols.  Protocols are defined under `core_protocols/`
-  with their own CDDL + READMEs, and may evolve independently of
-  the spec.
+  and `known_carriers/` as Jsonnet compositions + READMEs, and may
+  evolve independently of the spec.
 - Specific transports.  Transports follow the informative
   conventions in [05-abi-conventions.md](05-abi-conventions.md).
 - Language bindings.  C is the reference; Rust, Python, etc. are

@@ -12,7 +12,7 @@ tools/fss_compile.py known_carriers/tlm/transaction.jsonnet
 ```
 
 Outputs the carrier id (FNV-1a-64 of the canonical CBOR meta, with
-the sub-carrier byte_size exclusion rule applied per
+the sub-meta exclusion rule applied per
 [docs/spec/01-carrier.md](../docs/spec/01-carrier.md) §Identity), the
 atom layout summary, and a hex dump of the canonical CBOR meta bytes.
 
@@ -31,7 +31,7 @@ tools/test_fss_compile.py
 Tests:
 - All three carrier shapes (TLM, config, sim-events) compile cleanly.
 - IDs are reproducible.
-- The sub-carrier byte_size exclusion rule is correctly applied (changing `core::Extensions` byte_size does NOT change the id).
+- The sub-meta exclusion rule is correctly applied (a `core::Extensions` sub-meta's `submeta` does NOT change the id).
 - Changing a core atom's offset DOES change the id.
 
 Exit 0 on all-pass, 1 on any failure.
