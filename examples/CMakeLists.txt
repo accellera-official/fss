@@ -18,6 +18,12 @@ else()
     message(STATUS "examples/fss_shm_can skipped — needs fss_shm + fss-known-carrier-can (jsonnet/python3)")
 endif()
 
+if(TARGET fss_inproc AND TARGET fss_shm AND TARGET fss_echo)
+    add_subdirectory(transport_bench)
+else()
+    message(STATUS "examples/transport_bench skipped — needs fss_inproc + fss_shm + fss_echo")
+endif()
+
 if(FSS_FETCH_SYSTEMC OR TARGET systemc)
     add_subdirectory(fss_sc_spi_memory)
     add_subdirectory(fss_sc_initiator)
