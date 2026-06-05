@@ -51,6 +51,25 @@ their pointed-to bytes copied into the segment and repointed (a `MAP_FIXED`
 same-address mapping makes the repointed `data_ptr` valid in both processes —
 true zero-copy, iceoryx-style — deferred with the carrier "flat form").
 
+> **Decision (2026-06-04): copy, do not pursue zero-copy.**  A prototype
+> zero-copy arena path (shared-arena loan + offset addressing + same-address
+> `MAP_FIXED`, with a synchronous reply doorbell, even crossing a native
+> `tlm_generic_payload` between two SystemC processes) was built and measured,
+> then reverted.  The reason: the payload copy is negligible against the
+> doorbell.  On Apple Silicon, one-way semaphore wakeup ≈ 2,450 ns; a 16-byte
+> `memcpy` ≈ 4 ns, and even a 64 KB `memcpy` ≈ 677 ns (< a third of one
+> doorbell; a synchronous round-trip pays two).  Swapping the doorbell for
+> `os_sync_wait_on_address` (the macOS futex) measured identical to the
+> semaphore — the cost is the cross-core wakeup + reschedule, not the kernel
+> object, giving a ~2.4 µs portable floor.  Only busy-polling beats it (~40 ns
+> one-way) at the price of a pinned core; that is a *separate* busy-poll
+> transport, not a mode of this one.  So this transport copies the flat payload
+> into the slot — simple, robust (no fragile `MAP_FIXED` between unrelated
+> processes), and free in practice.  A carrier whose data exceeds the slot is
+> rejected today; if a large-payload case appears, copy the pointed-to bytes
+> into a per-slot region (still a copy, ~hundreds of ns) — NOT the arena/
+> same-address machinery.
+
 ---
 
 ## 2. OS primitives — portable choice
@@ -237,19 +256,17 @@ unlinks on destroy.  For multi-peer (future): a refcount field in
 
 ### Out of scope (future)
 
-- Pointer-carrier support (TLM GP `data_ptr`/`byte_enable`): copy the
-  pointed-to bytes into the segment alongside the atom bytes and repoint.  A
-  `MAP_FIXED` same-address mapping in both processes makes the repointed
-  `data_ptr` valid on both sides (true zero-copy, iceoryx-style); deferred
-  until the carrier spec solidifies the flat-form offset encoding.
+- Large pointer-carriers (TLM GP `data_ptr`/`byte_enable` exceeding the slot):
+  copy the pointed-to bytes into a larger per-slot region.  Still a copy — NOT
+  the zero-copy arena / `MAP_FIXED` approach, which was prototyped and rejected
+  (see the Decision note in §1: the copy is negligible against the doorbell).
 - MPMC / multi-peer: multiple writers or readers on one segment.
-- Linux fast-path doorbell: replace named semaphore with a futex word in the
-  SHM header for sub-microsecond wakeup.
 - Windows: `CreateFileMapping` / `CreateSemaphore` shim.
 - Slot routing / endpoint demux: in v0.1 the channel is point-to-point; a
   future slot header field carries a destination endpoint hash.
-- Zero-copy receive: currently `data_ptr` is valid only during the `receive`
-  call.  A future "borrow slot" API could let the receiver hold the slot open.
+- A busy-poll transport variant for latency-critical channels (~40 ns one-way
+  vs ~2.4 µs for the blocking doorbell, at the cost of a pinned core).  This is
+  a *separate* transport, not a mode of this one — see the Decision note (§1).
 
 ---
 

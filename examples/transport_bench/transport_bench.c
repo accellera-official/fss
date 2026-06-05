@@ -18,13 +18,13 @@
  *       each send crosses the process boundary via two semaphore ops PLUS one
  *       memcpy of the data region into the ring slot.
  *
- *   NOTE — the shm path is NOT zero-copy.  The v0.1 transport memcpy's the
- *   payload into the ring slot (shm.c shm_write_slot); that is an interim
- *   shortcut, not the intended SHM design (a shared arena holding the carrier
- *   by reference, doorbell only).  So the shm number below does not measure
- *   zero-copy: at 16 bytes the copy is negligible and the cost is dominated by
- *   the two semaphore ops (the doorbell), which a zero-copy transport also pays.
- *   See README.md "On the copy".  The inproc path IS zero-copy (by reference).
+ *   NOTE — the shm path copies the payload into the ring slot (shm.c
+ *   shm_write_slot).  This is by design, not a shortcut: the copy is negligible
+ *   against the doorbell (a 16-byte memcpy is ~4 ns; one semaphore wakeup is
+ *   ~2.4 us), so a zero-copy shared arena would buy nothing measurable here —
+ *   see README.md "Why copy".  The shm number below is dominated by the two
+ *   semaphore ops.  The inproc path IS zero-copy (a by-reference call within
+ *   one address space).
  *
  * Usage:
  *   transport_bench inproc <inproc_module> <echo_module> [N]
