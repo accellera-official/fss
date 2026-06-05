@@ -14,7 +14,11 @@ add_subdirectory(fmi)       # FMI 3.0 Co-Simulation binding: turns an FMI-LS-BUS
                             # CAN-receiver Network FMU into an FSS artefact endpoint.
                             # Self-skips if FMI headers are not fetched.
 
-# Future bindings (Rust, Python, …) are demand-driven: each lands with the
-# first federation that crosses into that language, written against the real
-# ABI rather than guessed ahead of need.  (C needs no binding — the ABI *is*
-# C; a C model includes the abi/ headers directly.)
+add_subdirectory(rust)      # Rust binding: ABI types + artefact-authoring glue
+                            # (cdylib artefacts the transports dlopen).  Self-skips
+                            # if cargo is absent.
+
+# Python binding is next (demand-driven, lands with the first federation that
+# crosses into Python — which, unlike C/Rust cdylibs, joins cross-process over
+# SHM rather than as a dlopen'd artefact).  C needs no binding — the ABI *is* C;
+# a C model includes the abi/ headers directly.
