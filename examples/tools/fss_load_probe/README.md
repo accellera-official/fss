@@ -8,15 +8,15 @@ Loads any FSS-deployable artefact `.dylib` (a module that exports the
 self-binds it, and exercises a TLM-shaped write/read round-trip to
 verify the ABI works end-to-end.
 
-Doubles as the smoke test for `fss_sc_spi_memory` — registered in
-`examples/fss_sc_spi_memory/CMakeLists.txt` as ctest
-`fss_sc_spi_memory_load`.
+Doubles as the smoke test for `fss_spi_memory_systemc` — registered in
+`examples/fss_spi_memory_systemc/CMakeLists.txt` as ctest
+`fss_spi_memory_systemc_load`.
 
 ## Run directly
 
 ```sh
 ./build/examples/fss_load_probe/fss_load_probe \
-    ./build/examples/fss_sc_spi_memory/fss_sc_spi_memory.dylib
+    ./build/examples/fss_spi_memory_systemc/fss_spi_memory_systemc.dylib
 ```
 
 Prints `[OK] <path>` on success.

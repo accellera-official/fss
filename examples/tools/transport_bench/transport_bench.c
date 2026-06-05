@@ -4,7 +4,7 @@
  * Measures ns/send for a 16-byte flat carrier over two transports:
  *
  *   inproc mode:
- *     - create(NULL), open fss_echo artefact, bind to "echo/in".
+ *     - create(NULL), open fss_minimal_echo artefact, bind to "echo/in".
  *     - Time N ep.send() calls in a tight loop.
  *     - Each call resolves to an in-process function pointer: no IPC, no syscall.
  *     - The echo artefact increments data[0] so the compiler cannot dead-strip

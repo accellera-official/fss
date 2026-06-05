@@ -15,11 +15,11 @@ else()
     message(STATUS "examples/federations/fss_shm_can skipped — needs fss_shm + fss-known-carrier-can (jsonnet/python3)")
 endif()
 
-# SystemC<->SystemC federation: wires fss-artefacts/fss_sc_initiator (initiator
-# socket) to fss-artefacts/fss_sc_spi_memory (target socket) over in-proc.
-# Gated on both artefact targets existing.
-if(TARGET fss_sc_initiator AND TARGET fss_sc_spi_memory)
+# SystemC<->SystemC federation: wires fss-artefacts/fss_initiator_systemc
+# (initiator socket) to fss-artefacts/fss_spi_memory_systemc (target socket)
+# over in-proc.  Gated on both artefact targets existing.
+if(TARGET fss_initiator_systemc AND TARGET fss_spi_memory_systemc)
     add_subdirectory(fss_sc_sc_federation)
 else()
-    message(STATUS "examples/federations/fss_sc_sc_federation skipped — needs fss_sc_initiator + fss_sc_spi_memory")
+    message(STATUS "examples/federations/fss_sc_sc_federation skipped — needs fss_initiator_systemc + fss_spi_memory_systemc")
 endif()

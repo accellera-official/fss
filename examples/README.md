@@ -22,13 +22,13 @@ standalone model:
 
 | `example-models/` model | `fss-artefacts/` wrapper | note |
 |---|---|---|
-| `sc_spi_memory` | `fss_sc_spi_memory` | SystemC TLM target (4 KiB RAM) |
-| `sc_min_initiator` | `fss_sc_initiator` | minimal TLM initiator (write+read 0xDEADBEEF) |
-| `can-fmi` (`can_target` FMU) | `can-fmi-fss` | wraps the FMU via the FMI binding |
-| — | `fss_echo` | **FSS-native** test fixture; no standalone model |
-| `sc_initiator` | — | heavyweight CCI/DMI benchmark; not yet wrapped |
-| `sc_spi_controller` | — | pass-through SPI bridge; not yet wrapped |
-| `can-systemc`, `can-python`, `can-rust` | — | CAN targets awaiting a federation to wrap them |
+| `spi_memory_systemc` | `fss_spi_memory_systemc` | SystemC TLM target (4 KiB RAM) |
+| `initiator_systemc` | `fss_initiator_systemc` | minimal TLM initiator (write+read 0xDEADBEEF) |
+| `can_fmi` (`can_target` FMU) | `fss_can_target_fmi` | wraps the FMU via the FMI binding |
+| — | `fss_minimal_echo` | **FSS-native** test fixture; no standalone model |
+| `spi_initiator_systemc` | — | heavyweight CCI/DMI benchmark; not yet wrapped |
+| `spi_controller_systemc` | — | pass-through SPI bridge; not yet wrapped |
+| `can_systemc`, `can_python`, `can_rust` | — | CAN targets awaiting a federation to wrap them |
 
 ## example-models — the CAN corpus (one shape, four languages)
 
@@ -46,10 +46,10 @@ last_byte0=15`.
 
 | Directory | Language | How "CAN" | Standalone test |
 |---|---|---|---|
-| `can-fmi/` | FMI 3.0 | **real FMI-LS-BUS** CanTransmit ops over binary vars + Tx/Rx clocks | `can_fmi_roundtrip` |
-| `can-systemc/` | SystemC | standard TLM-2.0 `b_transport` (address=id, data=payload, length=dlc) | `can_systemc_roundtrip` |
-| `can-python/` | Python | `CanFrame` / `CanTarget` dataclasses | `can_python` |
-| `can-rust/` | Rust | `CanFrame` / `CanTarget` structs | `can_rust` |
+| `can_fmi/` | FMI 3.0 | **real FMI-LS-BUS** CanTransmit ops over binary vars + Tx/Rx clocks | `can_fmi_roundtrip` |
+| `can_systemc/` | SystemC | standard TLM-2.0 `b_transport` (address=id, data=payload, length=dlc) | `can_systemc_roundtrip` |
+| `can_python/` | Python | `CanFrame` / `CanTarget` dataclasses | `can_python` |
+| `can_rust/` | Rust | `CanFrame` / `CanTarget` structs | `can_rust` |
 
 The FMI one is the most faithful (actual LS-BUS wire convention); the other
 three invent a deliberately CAN-like structure, enough to federate against.
@@ -58,14 +58,13 @@ three invent a deliberately CAN-like structure, enough to federate against.
 
 | Directory | Role | What |
 |---|---|---|
-| `sc_initiator/` | initiator | TLM-2.0 initiator: `b_transport` + DMI benchmark |
-| `sc_min_initiator/` | initiator | minimal initiator: one write + read-back (federation oracle) |
-| `sc_spi_controller/` | target+initiator | pass-through SPI bridge |
-| `sc_spi_memory/` | target | 4 KiB SystemC TLM memory with DMI |
-| `harness_sc_only/` | harness | `sc_initiator` → `sc_spi_controller` → `sc_spi_memory`; pure SystemC, no FSS |
+| `spi_initiator_systemc/` | initiator | TLM-2.0 initiator: `b_transport` + DMI benchmark |
+| `initiator_systemc/` | initiator | minimal initiator: one write + read-back (federation oracle) |
+| `spi_controller_systemc/` | target+initiator | pass-through SPI bridge |
+| `spi_memory_systemc/` | target | 4 KiB SystemC TLM memory with DMI |
 
-(The `sc_*` model directories have no standalone CMake target; their sources
-are compiled directly by the harness and by their FSS artefacts.)
+(These model directories have no standalone CMake target; their sources
+are compiled directly by their FSS artefacts.)
 
 ## federations
 
@@ -79,7 +78,7 @@ are compiled directly by the harness and by their FSS artefacts.)
 
 | Directory | What |
 |---|---|
-| `fss_load_probe/` | host driver: loads one artefact and drives carriers through it (also the smoke test `fss_sc_spi_memory_load`). A driver, **not** a model. |
+| `fss_load_probe/` | host driver: loads one artefact and drives carriers through it (also the smoke test `fss_spi_memory_systemc_load`). A driver, **not** a model. |
 | `transport_bench/` | send-latency micro-benchmark for the transport plugins (inproc vs shm). Not a ctest. |
 
 ## Build

@@ -52,8 +52,8 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-This builds the `fss_sc_spi_memory.dylib` artefact and the
-`fss_load_probe` host program; the `fss_sc_spi_memory_load` ctest
+This builds the `fss_spi_memory_systemc.dylib` artefact and the
+`fss_load_probe` host program; the `fss_spi_memory_systemc_load` ctest
 exercises a full round-trip TLM transaction through the in-process
 transport.
 

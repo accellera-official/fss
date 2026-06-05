@@ -5,7 +5,7 @@ demonstration of what "the transport is a swappable plugin" does — and does
 not — buy you.
 
 ```
-transport_bench inproc <libfss_inproc.so> <libfss_echo.so> [N]
+transport_bench inproc <libfss_inproc.so> <libfss_minimal_echo.so> [N]
 transport_bench shm    <libfss_shm.so>                     [N]
 ```
 

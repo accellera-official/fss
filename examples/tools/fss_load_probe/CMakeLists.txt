@@ -1,7 +1,7 @@
 # fss_load_probe — host-program demo of the in-proc transport.  Loads any
 # FSS artefact .dylib, drives the bind-then-send flow (bind + sim/Started/Stopped),
 # and exercises the three receive paths plus reject.  Doubles as the smoke test
-# for fss_sc_spi_memory (ctest: fss_sc_spi_memory_load).
+# for fss_spi_memory_systemc (ctest: fss_spi_memory_systemc_load).
 
 # load_probe.cpp includes the generated fss/known_carriers/tlm_id.h and
 # fss/core_protocols/sim.h; it builds a real tlm_generic_payload for the
@@ -32,21 +32,21 @@ target_link_libraries(fss_load_probe PRIVATE
 target_include_directories(fss_load_probe PRIVATE
     $<TARGET_PROPERTY:fss-sim-id,INTERFACE_INCLUDE_DIRECTORIES>)
 
-add_dependencies(fss_load_probe fss-tlm-id-gen fss-sim-id-gen fss_inproc fss_sc_spi_memory)
+add_dependencies(fss_load_probe fss-tlm-id-gen fss-sim-id-gen fss_inproc fss_spi_memory_systemc)
 
 set_target_properties(fss_load_probe PROPERTIES
     CXX_STANDARD 17
     CXX_STANDARD_REQUIRED ON)
 
-# Smoke test for the fss_sc_spi_memory artefact: load it via the in-proc
+# Smoke test for the fss_spi_memory_systemc artefact: load it via the in-proc
 # transport and drive carriers through it.  Registered here (not in the
 # artefact's own CMakeLists) because tools/ is configured after fss-artefacts/,
-# so both fss_load_probe and fss_sc_spi_memory targets exist at this point.
-if(TARGET fss_sc_spi_memory)
+# so both fss_load_probe and fss_spi_memory_systemc targets exist at this point.
+if(TARGET fss_spi_memory_systemc)
     enable_testing()
-    add_test(NAME fss_sc_spi_memory_load
+    add_test(NAME fss_spi_memory_systemc_load
              COMMAND $<TARGET_FILE:fss_load_probe>
                      $<TARGET_FILE:fss_inproc>
-                     $<TARGET_FILE:fss_sc_spi_memory>)
+                     $<TARGET_FILE:fss_spi_memory_systemc>)
 endif()
 

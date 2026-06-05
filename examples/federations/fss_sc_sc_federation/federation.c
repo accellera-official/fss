@@ -5,12 +5,12 @@
  * own statically-embedded SystemC kernel (RTLD_LOCAL), wired together over the
  * in-proc transport plugin:
  *
- *   ini  = fss_sc_initiator   — drives b_transport (writes 0xDEADBEEF, reads back)
- *   mem  = fss_sc_spi_memory  — a 4 KiB TLM RAM target
+ *   ini  = fss_initiator_systemc   — drives b_transport (writes 0xDEADBEEF, reads back)
+ *   mem  = fss_spi_memory_systemc  — a 4 KiB TLM RAM target
  *
  *   argv[1] = transport module   (fss_inproc .so/.dylib)
- *   argv[2] = spi_memory module  (fss_sc_spi_memory .dylib)   — the target
- *   argv[3] = initiator module   (fss_sc_initiator  .dylib)   — the initiator
+ *   argv[2] = spi_memory module  (fss_spi_memory_systemc .dylib)   — the target
+ *   argv[3] = initiator module   (fss_initiator_systemc  .dylib)   — the initiator
  *
  * Flow (mirrors fss_inproc_multinode for the open/bind/send_to mechanics and
  * fss_load_probe for the sim lifecycle):

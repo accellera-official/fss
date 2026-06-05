@@ -573,7 +573,7 @@ Phase-2 round-trip via inproc transport
 </div>
 <div>
 
-**Bridge module** (`examples/fss-artefacts/fss_sc_spi_memory/`):
+**Bridge module** (`examples/fss-artefacts/fss_spi_memory_systemc/`):
 
 - SystemC SPI memory model wrapped behind an FSS endpoint.
 - Incoming carrier pushed to a queue; kernel-thread `SC_THREAD` drains it via `b_transport`.
@@ -931,7 +931,7 @@ Phase 2 round-trip works
 
 **Working demo (in-process round-trip):**
 - ✅ `load_probe` host program: `open → get_endpoint → bind → send_to(fss/sim, Started) → send → send_to(fss/sim, Stopped)`
-- ✅ `fss_sc_spi_memory.dylib` receives carrier, dispatches via psystemc cross-thread queue, responds in-place
+- ✅ `fss_spi_memory_systemc.dylib` receives carrier, dispatches via psystemc cross-thread queue, responds in-place
 - ✅ RTLD_LOCAL isolation verified — host has no SystemC; DLL has its own kernel
 - ✅ ctest 7/7 green
 

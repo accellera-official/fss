@@ -3,7 +3,7 @@
  * transport plugin.
  *
  * argv[1] = transport module path (fss_inproc .so/.dylib)
- * argv[2] = echo artefact module path (fss_echo .so/.dylib)
+ * argv[2] = echo artefact module path (fss_minimal_echo .so/.dylib)
  *
  * Exercises:
  *   1. bind path: two independent echo nodes (a, b) with their own local
