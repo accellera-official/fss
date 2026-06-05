@@ -27,6 +27,9 @@ endif()
 # Rust artefact federation: C host -> inproc -> Rust CAN target.
 add_subdirectory(fss_can_inproc_to_rust)
 
+# Python receiver federation: forked sender -> SHM -> Python CAN target.
+add_subdirectory(fss_can_shm_to_python)
+
 # 3-node chain: initiator -> controller (bridge) -> memory.
 if(TARGET fss_initiator_systemc AND TARGET fss_spi_controller_systemc AND TARGET fss_spi_memory_systemc)
     add_subdirectory(fss_sc_spi_chain)

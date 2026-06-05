@@ -28,8 +28,9 @@ standalone model:
 | `spi_initiator_systemc` | `fss_spi_initiator_systemc` | heavyweight CCI/DMI benchmark initiator |
 | `can_fmi` (`can_target` FMU) | `fss_can_target_fmi` | wraps the FMU via the FMI binding |
 | `can_rust` (behaviour) | `fss_can_target_rust` | Rust `cdylib` CAN target via the Rust binding |
+| `can_python` (behaviour) | — (cross-process) | Python can't be `dlopen`'d; joins as an SHM receiver via the Python binding (`fss_can_shm_to_python`) |
 | — | `fss_minimal_echo` | **FSS-native** test fixture; no standalone model |
-| `can_systemc`, `can_python` | — | CAN targets awaiting a federation to wrap them |
+| `can_systemc` | — | CAN target awaiting a federation to wrap it |
 
 ## example-models — the CAN corpus (one shape, four languages)
 
@@ -76,6 +77,7 @@ are compiled directly by their FSS artefacts.)
 | `fss_sc_sc_federation/` | SystemC initiator ↔ SystemC target over in-proc (Path-1 live gp) | `fss_sc_sc_federation` |
 | `fss_sc_spi_chain/` | 3-node chain: initiator → controller (bridge) → memory, over in-proc | `fss_sc_spi_chain` (minimal driver), `fss_sc_spi_benchmark` (heavyweight driver) |
 | `fss_can_inproc_to_rust/` | C host → in-proc → **Rust** CAN target artefact (16 frames) | `fss_can_inproc_to_rust` |
+| `fss_can_shm_to_python/` | forked sender → **SHM** → **Python** CAN receiver (C reader thread → Python callback) | `fss_can_shm_to_python` |
 
 ## tools
 
