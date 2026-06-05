@@ -23,3 +23,10 @@ if(TARGET fss_initiator_systemc AND TARGET fss_spi_memory_systemc)
 else()
     message(STATUS "examples/federations/fss_sc_sc_federation skipped — needs fss_initiator_systemc + fss_spi_memory_systemc")
 endif()
+
+# 3-node chain: initiator -> controller (bridge) -> memory.
+if(TARGET fss_initiator_systemc AND TARGET fss_spi_controller_systemc AND TARGET fss_spi_memory_systemc)
+    add_subdirectory(fss_sc_spi_chain)
+else()
+    message(STATUS "examples/federations/fss_sc_spi_chain skipped — needs the 3 SystemC artefacts")
+endif()

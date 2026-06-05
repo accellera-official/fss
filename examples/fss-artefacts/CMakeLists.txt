@@ -12,13 +12,13 @@ else()
     message(STATUS "examples/fss-artefacts/fss_minimal_echo skipped — fss_inproc not built")
 endif()
 
-# SystemC artefacts: wrap example-models/spi_memory_systemc and a minimal initiator.
+# SystemC artefacts: wrap the example-models SystemC TLM building blocks.
 if(FSS_FETCH_SYSTEMC OR TARGET systemc)
-    add_subdirectory(fss_spi_memory_systemc)
-    add_subdirectory(fss_initiator_systemc)
+    add_subdirectory(fss_spi_memory_systemc)      # target (4 KiB RAM)
+    add_subdirectory(fss_initiator_systemc)       # minimal initiator
+    add_subdirectory(fss_spi_controller_systemc)  # bridge (target in / initiator out)
 else()
-    message(STATUS "examples/fss-artefacts/fss_spi_memory_systemc skipped — set FSS_FETCH_SYSTEMC=ON")
-    message(STATUS "examples/fss-artefacts/fss_initiator_systemc skipped — set FSS_FETCH_SYSTEMC=ON")
+    message(STATUS "examples/fss-artefacts/fss_*_systemc skipped — set FSS_FETCH_SYSTEMC=ON")
 endif()
 
 # FSS artefact wrapping the can_fmi can_target FMU (needs the fmi binding).

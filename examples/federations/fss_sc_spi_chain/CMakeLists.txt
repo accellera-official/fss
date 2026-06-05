@@ -1,0 +1,39 @@
+# fss_sc_spi_chain — 3-node SystemC federation: initiator -> controller -> memory.
+# Exercises a bridging artefact in the middle (the controller forwards the
+# memory-region transaction downstream). Oracle: the initiator's "FEDERATION PASS".
+
+if(NOT (TARGET fss_initiator_systemc AND TARGET fss_spi_controller_systemc
+        AND TARGET fss_spi_memory_systemc))
+    message(STATUS "fss_sc_spi_chain: skipped — needs the 3 SystemC artefacts")
+    return()
+endif()
+if(NOT TARGET fss_inproc)
+    message(STATUS "fss_sc_spi_chain: skipped — fss_inproc not built")
+    return()
+endif()
+if(NOT FSS_SIM_ID_HEADER_AVAILABLE)
+    message(STATUS "fss_sc_spi_chain: skipped — FSS_SIM_ID header not generated")
+    return()
+endif()
+
+add_executable(fss_sc_spi_chain_host federation_chain.c)
+
+target_link_libraries(fss_sc_spi_chain_host PRIVATE fss-abi ${CMAKE_DL_LIBS})
+
+target_include_directories(fss_sc_spi_chain_host PRIVATE
+    $<TARGET_PROPERTY:fss-sim-id,INTERFACE_INCLUDE_DIRECTORIES>)
+
+add_dependencies(fss_sc_spi_chain_host
+    fss-sim-id-gen fss_inproc
+    fss_spi_memory_systemc fss_spi_controller_systemc fss_initiator_systemc)
+
+enable_testing()
+add_test(NAME fss_sc_spi_chain
+         COMMAND $<TARGET_FILE:fss_sc_spi_chain_host>
+                 $<TARGET_FILE:fss_inproc>
+                 $<TARGET_FILE:fss_spi_memory_systemc>
+                 $<TARGET_FILE:fss_spi_controller_systemc>
+                 $<TARGET_FILE:fss_initiator_systemc>)
+set_tests_properties(fss_sc_spi_chain PROPERTIES
+    PASS_REGULAR_EXPRESSION "FEDERATION PASS"
+    TIMEOUT 30)
