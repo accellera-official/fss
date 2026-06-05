@@ -28,6 +28,9 @@ add_dependencies(fss_sc_spi_chain_host
     fss_spi_memory_systemc fss_spi_controller_systemc fss_initiator_systemc)
 
 enable_testing()
+
+# Same chain (ini -> ctrl -> mem), driven two ways. The host wires whatever
+# initiator module it's given; the driver's own output is the oracle.
 add_test(NAME fss_sc_spi_chain
          COMMAND $<TARGET_FILE:fss_sc_spi_chain_host>
                  $<TARGET_FILE:fss_inproc>
@@ -37,3 +40,19 @@ add_test(NAME fss_sc_spi_chain
 set_tests_properties(fss_sc_spi_chain PROPERTIES
     PASS_REGULAR_EXPRESSION "FEDERATION PASS"
     TIMEOUT 30)
+
+# Benchmark federation: drive the same chain with the heavyweight CCI/DMI
+# initiator (DMI self-skips across FSS; b_transport traffic forwarded through
+# the bridge to memory). Oracle: "SPI BENCHMARK COMPLETE".
+if(TARGET fss_spi_initiator_systemc)
+    add_test(NAME fss_sc_spi_benchmark
+             COMMAND $<TARGET_FILE:fss_sc_spi_chain_host>
+                     $<TARGET_FILE:fss_inproc>
+                     $<TARGET_FILE:fss_spi_memory_systemc>
+                     $<TARGET_FILE:fss_spi_controller_systemc>
+                     $<TARGET_FILE:fss_spi_initiator_systemc>)
+    set_tests_properties(fss_sc_spi_benchmark PROPERTIES
+        PASS_REGULAR_EXPRESSION "SPI BENCHMARK COMPLETE"
+        TIMEOUT 60)
+    add_dependencies(fss_sc_spi_chain_host fss_spi_initiator_systemc)
+endif()

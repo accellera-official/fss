@@ -17,6 +17,7 @@ if(FSS_FETCH_SYSTEMC OR TARGET systemc)
     add_subdirectory(fss_spi_memory_systemc)      # target (4 KiB RAM)
     add_subdirectory(fss_initiator_systemc)       # minimal initiator
     add_subdirectory(fss_spi_controller_systemc)  # bridge (target in / initiator out)
+    add_subdirectory(fss_spi_initiator_systemc)   # heavyweight CCI/DMI initiator
 else()
     message(STATUS "examples/fss-artefacts/fss_*_systemc skipped — set FSS_FETCH_SYSTEMC=ON")
 endif()

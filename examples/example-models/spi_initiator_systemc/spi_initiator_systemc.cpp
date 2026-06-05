@@ -1,6 +1,6 @@
-/* initiator.cpp — benchmark process: phases A–G covering b_transport and DMI. */
+/* spi_initiator_systemc.cpp — benchmark process: phases A–G covering b_transport and DMI. */
 
-#include "initiator.h"
+#include "spi_initiator_systemc.h"
 
 #include <cassert>
 #include <chrono>
@@ -38,7 +38,7 @@ static void phase_end(double wms, sc_core::sc_time sim_elapsed, uint64_t n)
                 mops);
 }
 
-void initiator::run()
+void spi_initiator_systemc::run()
 {
     const uint64_t n        = n_ops;   /* capture for the duration of run() */
     const uint64_t reg_base = register_base.get_value();
@@ -346,4 +346,9 @@ void initiator::run()
         delay = sc_core::SC_ZERO_TIME;
         phase_end(wall_ms(w0, w_end), sc_core::sc_time_stamp() - sim_t0, n);
     }
+
+    /* Every transaction above asserted TLM_OK, so reaching here means the full
+     * benchmark completed successfully — the federation oracle. */
+    std::printf("SPI BENCHMARK COMPLETE\n");
+    std::fflush(stdout);
 }

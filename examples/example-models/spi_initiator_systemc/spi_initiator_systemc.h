@@ -1,4 +1,4 @@
-/* initiator.h — TLM-2.0 initiator: CCI-parameterised address-space benchmark. */
+/* spi_initiator_systemc.h — TLM-2.0 initiator: CCI-parameterised address-space benchmark. */
 
 #pragma once
 
@@ -9,14 +9,14 @@
 
 #include <cstdint>
 
-class initiator : public sc_core::sc_module
+class spi_initiator_systemc : public sc_core::sc_module
 {
 public:
-    tlm_utils::simple_initiator_socket<initiator> socket;
+    tlm_utils::simple_initiator_socket<spi_initiator_systemc> socket;
 
-    SC_HAS_PROCESS(initiator);
+    SC_HAS_PROCESS(spi_initiator_systemc);
 
-    explicit initiator(sc_core::sc_module_name n)
+    explicit spi_initiator_systemc(sc_core::sc_module_name n)
         : sc_core::sc_module(n), socket("socket")
     {
         SC_THREAD(run);
@@ -25,6 +25,10 @@ public:
     /* Address-space constants (visible to test benches). */
     static constexpr uint64_t REGISTER_REGION_SIZE = 0x1000;   /* 4 KiB */
     static constexpr uint64_t MEMORY_REGION_SIZE   = 0x1000;   /* 4 KiB */
+
+    /* Override ops-per-phase before elaboration (e.g. an FSS federation runs a
+     * handful of ops, not the 1,000,000 benchmark default). */
+    void set_n_ops(uint64_t v) { n_ops = v; }
 
 private:
     void run();
