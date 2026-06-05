@@ -13,7 +13,7 @@
 #include "fss/systemc_tlm/artefact.h"
 #include "fss/artefact_abi.h"
 
-#include "spi_memory.h"
+#include "spi_memory_systemc.h"
 
 #include <tlm_utils/simple_initiator_socket.h>
 
@@ -21,7 +21,7 @@
 
 class fss_spi_memory_top : public sc_core::sc_module {
 public:
-    spi_memory                                              mem;
+    spi_memory_systemc                                      mem;
     tlm_utils::simple_initiator_socket<fss_spi_memory_top> initiator;
 
     explicit fss_spi_memory_top(sc_core::sc_module_name n)

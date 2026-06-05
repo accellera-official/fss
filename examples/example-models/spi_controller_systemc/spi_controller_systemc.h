@@ -1,4 +1,4 @@
-/* spi_controller.h — SPI-like bridge: routes by address to registers or downstream memory. */
+/* spi_controller_systemc.h — SPI-like bridge: routes by address to registers or downstream memory. */
 
 #pragma once
 
@@ -11,15 +11,15 @@
 #include <cstdint>
 #include <array>
 
-class spi_controller : public sc_core::sc_module
+class spi_controller_systemc : public sc_core::sc_module
 {
 public:
-    tlm_utils::simple_target_socket<spi_controller>    target_socket;
-    tlm_utils::simple_initiator_socket<spi_controller> initiator_socket;
+    tlm_utils::simple_target_socket<spi_controller_systemc>    target_socket;
+    tlm_utils::simple_initiator_socket<spi_controller_systemc> initiator_socket;
 
-    SC_HAS_PROCESS(spi_controller);
+    SC_HAS_PROCESS(spi_controller_systemc);
 
-    explicit spi_controller(sc_core::sc_module_name n);
+    explicit spi_controller_systemc(sc_core::sc_module_name n);
 
     /* Mirror of initiator's address-space constant. */
     static constexpr uint64_t REGISTER_REGION_SIZE = 0x1000;

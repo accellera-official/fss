@@ -21,7 +21,7 @@
 #include "fss/systemc_tlm/artefact.h"
 #include "fss/artefact_abi.h"
 
-#include "spi_controller.h"
+#include "spi_controller_systemc.h"
 
 #include <tlm_utils/simple_initiator_socket.h>
 
@@ -29,7 +29,7 @@
 
 class fss_spi_controller_top : public sc_core::sc_module {
 public:
-    spi_controller                                            bridge;
+    spi_controller_systemc                                    bridge;
     tlm_utils::simple_initiator_socket<fss_spi_controller_top> dummy_ini;
 
     explicit fss_spi_controller_top(sc_core::sc_module_name n)

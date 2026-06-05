@@ -17,7 +17,7 @@ set(_SC_CTRL_DIR "${CMAKE_SOURCE_DIR}/examples/example-models/spi_controller_sys
 fss_systemc_tlm_add_module(fss_spi_controller_systemc
     SOURCES
         module_main.cpp
-        "${_SC_CTRL_DIR}/spi_controller.cpp")
+        "${_SC_CTRL_DIR}/spi_controller_systemc.cpp")
 
 target_include_directories(fss_spi_controller_systemc PRIVATE
     "${_SC_CTRL_DIR}")

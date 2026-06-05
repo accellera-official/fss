@@ -1,25 +1,25 @@
-/* spi_controller.cpp — SPI bridge: routes by address to internal registers or downstream memory. */
+/* spi_controller_systemc.cpp — SPI bridge: routes by address to internal registers or downstream memory. */
 
-#include "spi_controller.h"
+#include "spi_controller_systemc.h"
 
 #include <cstring>
 
-spi_controller::spi_controller(sc_core::sc_module_name n)
+spi_controller_systemc::spi_controller_systemc(sc_core::sc_module_name n)
     : sc_core::sc_module(n)
     , target_socket("target_socket")
     , initiator_socket("initiator_socket")
 {
-    target_socket.register_b_transport(this, &spi_controller::b_transport);
-    target_socket.register_get_direct_mem_ptr(this, &spi_controller::get_direct_mem_ptr);
-    target_socket.register_transport_dbg(this, &spi_controller::transport_dbg);
+    target_socket.register_b_transport(this, &spi_controller_systemc::b_transport);
+    target_socket.register_get_direct_mem_ptr(this, &spi_controller_systemc::get_direct_mem_ptr);
+    target_socket.register_transport_dbg(this, &spi_controller_systemc::transport_dbg);
 
     initiator_socket.register_invalidate_direct_mem_ptr(
-        this, &spi_controller::invalidate_direct_mem_ptr);
+        this, &spi_controller_systemc::invalidate_direct_mem_ptr);
 
     reg_store_.fill(0);
 }
 
-void spi_controller::b_transport(tlm::tlm_generic_payload &gp, sc_core::sc_time &t)
+void spi_controller_systemc::b_transport(tlm::tlm_generic_payload &gp, sc_core::sc_time &t)
 {
     const uint64_t addr = gp.get_address();
     const uint32_t len  = gp.get_data_length();
@@ -67,7 +67,7 @@ void spi_controller::b_transport(tlm::tlm_generic_payload &gp, sc_core::sc_time 
     gp.set_response_status(tlm::TLM_ADDRESS_ERROR_RESPONSE);
 }
 
-bool spi_controller::get_direct_mem_ptr(tlm::tlm_generic_payload &gp, tlm::tlm_dmi &dmi)
+bool spi_controller_systemc::get_direct_mem_ptr(tlm::tlm_generic_payload &gp, tlm::tlm_dmi &dmi)
 {
     const uint64_t addr   = gp.get_address();
     const uint64_t mem_lo = memory_base.get_value();
@@ -89,7 +89,7 @@ bool spi_controller::get_direct_mem_ptr(tlm::tlm_generic_payload &gp, tlm::tlm_d
     return true;
 }
 
-unsigned int spi_controller::transport_dbg(tlm::tlm_generic_payload &gp)
+unsigned int spi_controller_systemc::transport_dbg(tlm::tlm_generic_payload &gp)
 {
     const uint64_t addr = gp.get_address();
     const uint32_t len  = gp.get_data_length();
@@ -123,7 +123,7 @@ unsigned int spi_controller::transport_dbg(tlm::tlm_generic_payload &gp)
     return 0;
 }
 
-void spi_controller::invalidate_direct_mem_ptr(sc_dt::uint64 start, sc_dt::uint64 end)
+void spi_controller_systemc::invalidate_direct_mem_ptr(sc_dt::uint64 start, sc_dt::uint64 end)
 {
     const uint64_t mem_lo = memory_base.get_value();
     target_socket->invalidate_direct_mem_ptr(start + mem_lo, end + mem_lo);

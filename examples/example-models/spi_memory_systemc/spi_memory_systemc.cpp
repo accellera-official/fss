@@ -1,18 +1,18 @@
-/* spi_memory.cpp — TLM target backed by a byte array; grants DMI over the full region. */
+/* spi_memory_systemc.cpp — TLM target backed by a byte array; grants DMI over the full region. */
 
-#include "spi_memory.h"
+#include "spi_memory_systemc.h"
 
 #include <cstring>
 
-spi_memory::spi_memory(sc_core::sc_module_name n)
+spi_memory_systemc::spi_memory_systemc(sc_core::sc_module_name n)
     : sc_core::sc_module(n), socket("socket"), mem_(size, 0)
 {
-    socket.register_b_transport(this, &spi_memory::b_transport);
-    socket.register_get_direct_mem_ptr(this, &spi_memory::get_direct_mem_ptr);
-    socket.register_transport_dbg(this, &spi_memory::transport_dbg);
+    socket.register_b_transport(this, &spi_memory_systemc::b_transport);
+    socket.register_get_direct_mem_ptr(this, &spi_memory_systemc::get_direct_mem_ptr);
+    socket.register_transport_dbg(this, &spi_memory_systemc::transport_dbg);
 }
 
-void spi_memory::b_transport(tlm::tlm_generic_payload &gp, sc_core::sc_time &t)
+void spi_memory_systemc::b_transport(tlm::tlm_generic_payload &gp, sc_core::sc_time &t)
 {
     sc_dt::uint64 addr = gp.get_address();
     unsigned int  len  = gp.get_data_length();
@@ -37,7 +37,7 @@ void spi_memory::b_transport(tlm::tlm_generic_payload &gp, sc_core::sc_time &t)
     t += access_latency;
 }
 
-bool spi_memory::get_direct_mem_ptr(tlm::tlm_generic_payload &gp, tlm::tlm_dmi &dmi)
+bool spi_memory_systemc::get_direct_mem_ptr(tlm::tlm_generic_payload &gp, tlm::tlm_dmi &dmi)
 {
     /* Grants DMI for the whole region; the spi_controller is responsible for
        gating which addresses are DMI-eligible (memory region only). */
@@ -51,7 +51,7 @@ bool spi_memory::get_direct_mem_ptr(tlm::tlm_generic_payload &gp, tlm::tlm_dmi &
     return true;
 }
 
-unsigned int spi_memory::transport_dbg(tlm::tlm_generic_payload &gp)
+unsigned int spi_memory_systemc::transport_dbg(tlm::tlm_generic_payload &gp)
 {
     sc_dt::uint64 addr = gp.get_address();
     unsigned int  len  = gp.get_data_length();

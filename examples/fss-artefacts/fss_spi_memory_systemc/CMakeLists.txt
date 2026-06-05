@@ -17,7 +17,7 @@ set(_SC_SPI_MEM_DIR "${CMAKE_SOURCE_DIR}/examples/example-models/spi_memory_syst
 fss_systemc_tlm_add_module(fss_spi_memory_systemc
     SOURCES
         module_main.cpp
-        "${_SC_SPI_MEM_DIR}/spi_memory.cpp")
+        "${_SC_SPI_MEM_DIR}/spi_memory_systemc.cpp")
 
 target_include_directories(fss_spi_memory_systemc PRIVATE
     "${_SC_SPI_MEM_DIR}")
