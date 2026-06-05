@@ -18,7 +18,8 @@ add_subdirectory(rust)      # Rust binding: ABI types + artefact-authoring glue
                             # (cdylib artefacts the transports dlopen).  Self-skips
                             # if cargo is absent.
 
-# Python binding is next (demand-driven, lands with the first federation that
-# crosses into Python — which, unlike C/Rust cdylibs, joins cross-process over
-# SHM rather than as a dlopen'd artefact).  C needs no binding — the ABI *is* C;
-# a C model includes the abi/ headers directly.
+add_subdirectory(python)    # Python binding (ctypes): Python as a host/driver or
+                            # a cross-process receiver (it can't be a dlopen'd
+                            # artefact).  Self-skips if python3 is absent.
+
+# C needs no binding — the ABI *is* C; a C model includes the abi/ headers directly.
