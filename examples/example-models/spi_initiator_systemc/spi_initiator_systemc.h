@@ -14,8 +14,6 @@ class spi_initiator_systemc : public sc_core::sc_module
 public:
     tlm_utils::simple_initiator_socket<spi_initiator_systemc> socket;
 
-    SC_HAS_PROCESS(spi_initiator_systemc);
-
     explicit spi_initiator_systemc(sc_core::sc_module_name n)
         : sc_core::sc_module(n), socket("socket")
     {

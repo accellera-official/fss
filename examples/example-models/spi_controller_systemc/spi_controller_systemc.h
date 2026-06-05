@@ -17,8 +17,6 @@ public:
     tlm_utils::simple_target_socket<spi_controller_systemc>    target_socket;
     tlm_utils::simple_initiator_socket<spi_controller_systemc> initiator_socket;
 
-    SC_HAS_PROCESS(spi_controller_systemc);
-
     explicit spi_controller_systemc(sc_core::sc_module_name n);
 
     /* Mirror of initiator's address-space constant. */

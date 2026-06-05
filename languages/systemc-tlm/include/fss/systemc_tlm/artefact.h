@@ -443,7 +443,6 @@ private:
         sc_core::sc_event   work_event;
         artefact           *owner;
 
-        SC_HAS_PROCESS(wrapper_hub);
         explicit wrapper_hub(sc_core::sc_module_name n, artefact *a)
             : sc_core::sc_module(n), owner(a)
         {
