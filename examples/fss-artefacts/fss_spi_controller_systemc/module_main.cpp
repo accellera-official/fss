@@ -12,32 +12,25 @@
  * it out the initiator socket -> "out" -> the downstream memory artefact. The
  * synchronous response rides back up the same chain.
  *
- * SystemC requires every socket bound by end-of-elaboration. The wrapper binds
- * the initiator socket to its outbound stub (at get_endpoint("out")); the target
- * socket needs an initiator bound to it for elaboration, so the top binds a
- * dummy initiator to it (never driven — the wrapper calls b_transport directly
- * on the target's fw interface, exactly as fss_spi_memory_systemc does).
+ * The model carries no FSS scaffolding.  The wrapper binds each socket's local
+ * counterpart at get_endpoint() so both are bound SystemC ports: a bw stub on
+ * the target socket ("in") and an outbound fw stub on the initiator socket
+ * ("out").  The real initiator/target are the remote FSS peers.
  */
 #include "fss/systemc_tlm/artefact.h"
 #include "fss/artefact_abi.h"
 
 #include "spi_controller_systemc.h"
 
-#include <tlm_utils/simple_initiator_socket.h>
-
 #include <cstring>
 
 class fss_spi_controller_top : public sc_core::sc_module {
 public:
-    spi_controller_systemc                                    bridge;
-    tlm_utils::simple_initiator_socket<fss_spi_controller_top> dummy_ini;
+    spi_controller_systemc bridge;
 
     explicit fss_spi_controller_top(sc_core::sc_module_name n)
-        : sc_core::sc_module(n), bridge("bridge"), dummy_ini("dummy_ini")
+        : sc_core::sc_module(n), bridge("bridge")
     {
-        /* Satisfy SC_ONE_OR_MORE_BOUND on the target socket; the wrapper drives
-         * b_transport directly via the fw interface, never through dummy_ini. */
-        dummy_ini.bind(bridge.target_socket);
     }
 };
 

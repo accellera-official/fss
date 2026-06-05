@@ -1,33 +1,26 @@
 /*
  * fss_spi_memory_systemc — FSS-binding form of the spi_memory_systemc model.
  *
- * The user's job: define a SystemC top module containing the model and
- * its sockets. The artefact wrapper auto-discovers TLM target sockets
- * on get_endpoint() and handles the cross-thread dispatch internally.
- *
- * The initiator socket is bound to spi_memory's target socket to satisfy
- * SystemC's port binding requirements (SC_ONE_OR_MORE_BOUND).  The
- * artefact wrapper's dispatch calls b_transport directly on the target
- * socket's fw interface — it does not use the initiator.
+ * The user's job is just to define a SystemC top module containing the model
+ * and its sockets — no FSS scaffolding.  The artefact wrapper auto-discovers
+ * TLM target sockets on get_endpoint(), binds its own bw counterpart to each
+ * (so the socket is a bound SystemC port — the real initiator is the remote
+ * FSS peer), and dispatches b_transport via the target's fw interface.
  */
 #include "fss/systemc_tlm/artefact.h"
 #include "fss/artefact_abi.h"
 
 #include "spi_memory_systemc.h"
 
-#include <tlm_utils/simple_initiator_socket.h>
-
 #include <cstring>
 
 class fss_spi_memory_top : public sc_core::sc_module {
 public:
-    spi_memory_systemc                                      mem;
-    tlm_utils::simple_initiator_socket<fss_spi_memory_top> initiator;
+    spi_memory_systemc mem;
 
     explicit fss_spi_memory_top(sc_core::sc_module_name n)
-        : sc_core::sc_module(n), mem("mem"), initiator("initiator")
+        : sc_core::sc_module(n), mem("mem")
     {
-        initiator.bind(mem.socket);
     }
 };
 

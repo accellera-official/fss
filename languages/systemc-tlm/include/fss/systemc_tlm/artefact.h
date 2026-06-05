@@ -171,6 +171,12 @@ public:
             e.endpoint.receive  = &artefact::endpoint_receive;
             e.endpoint.send     = nullptr;   /* installed by the transport at bind */
             e.endpoint.send_ctx = nullptr;
+            /* Bind the local bw counterpart so the model's target socket is a
+             * bound SystemC port (the remote FSS peer is the real initiator).
+             * The model carries no dummy initiator of its own.  Legal here: the
+             * bind window is before sc_start completes elaboration. */
+            e.bw_stub.reset(new target_bw_stub);
+            tgt->get_base_port().bind(*e.bw_stub);
             return &e.endpoint;
         }
 
@@ -255,11 +261,28 @@ private:
         { return 0; }
     };
 
+    /* Backward stub bound to a model TARGET socket's base port.  A TLM target
+     * socket must be bound to an initiator for SystemC elaboration (the bw
+     * channel: nb responses / invalidate_direct_mem_ptr).  In an FSS artefact
+     * the real initiator is the REMOTE peer, which the FSS bind reaches by a
+     * callback — not a SystemC port binding — so the model's target socket
+     * would be left unbound.  The wrapper therefore binds this local bw stub to
+     * it (the exact mirror of initiator_stub, which the wrapper binds to a
+     * model INITIATOR socket).  The model needs no scaffolding of its own.
+     * Forward delivery still goes via the target's fw interface (fw_if). */
+    struct target_bw_stub : tlm::tlm_bw_transport_if<> {
+        tlm::tlm_sync_enum nb_transport_bw(tlm::tlm_generic_payload &,
+                                           tlm::tlm_phase &, sc_core::sc_time &) override
+        { return tlm::TLM_COMPLETED; }
+        void invalidate_direct_mem_ptr(sc_dt::uint64, sc_dt::uint64) override {}
+    };
+
     struct endpoint_entry {
         std::string                  name;
         fss_endpoint_t               endpoint;
         tlm::tlm_fw_transport_if<>  *fw_if = nullptr;  /* target: resolved fw interface */
-        std::unique_ptr<initiator_stub> stub;          /* initiator: outbound bridge */
+        std::unique_ptr<initiator_stub>  stub;          /* initiator socket: outbound bridge */
+        std::unique_ptr<target_bw_stub>  bw_stub;       /* target socket: bw bind for elaboration */
         artefact                    *owner = nullptr;   /* back-pointer to wrapper */
         fss_meta_cache_t            *cache = nullptr;    /* (id,qname)→offset, foreign carriers */
     };
