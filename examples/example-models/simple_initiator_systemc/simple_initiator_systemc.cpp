@@ -4,25 +4,12 @@
 
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
-
-/* Target address: configurable so the same initiator can drive a target mapped
- * at any address.  Default 0 (a target whose memory starts at 0, e.g. a direct
- * spi_memory).  A federation that routes through an address-decoding bridge
- * (spi_controller maps its downstream memory at 0x1000) sets FSS_TARGET_ADDR so
- * the transaction reaches the memory rather than the bridge's own registers.
- * Reading config from the environment keeps the model FSS-independent. */
-static uint64_t target_address()
-{
-    const char *e = std::getenv("FSS_TARGET_ADDR");
-    return e ? (uint64_t)std::strtoull(e, nullptr, 0) : 0;
-}
 
 void simple_initiator_systemc::run()
 {
     sc_core::sc_time delay = sc_core::SC_ZERO_TIME;
-    const uint64_t   addr  = target_address();
+    const uint64_t   addr  = target_address.get_value();
 
     /* Write 0xDE 0xAD 0xBE 0xEF to the target address. */
     uint8_t                  wdata[4] = { 0xDE, 0xAD, 0xBE, 0xEF };

@@ -24,10 +24,6 @@ public:
     static constexpr uint64_t REGISTER_REGION_SIZE = 0x1000;   /* 4 KiB */
     static constexpr uint64_t MEMORY_REGION_SIZE   = 0x1000;   /* 4 KiB */
 
-    /* Override ops-per-phase before elaboration (e.g. an FSS federation runs a
-     * handful of ops, not the 1,000,000 benchmark default). */
-    void set_n_ops(uint64_t v) { n_ops = v; }
-
 private:
     void run();
 

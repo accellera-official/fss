@@ -18,6 +18,10 @@
  *                      standard control port; no model involvement needed.
  *   bind(local,"fss/sim") OR send_to("fss/sim", …) → a peer delivers a
  *                      sim::event carrier to the fss/sim control port.
+ *   send_to("fss/config", config::param_request) → set a model CCI parameter
+ *                      by name.  Sent in the bind window, so it is applied
+ *                      pre-elaboration (the in-band replacement for any
+ *                      C++ "configure" hook).  See config_receive.
  *   sim::event{Started} → closes the bind window:
  *                      sc_start(SC_ZERO_TIME) completes elaboration, then
  *                      sc_start() runs the kernel.  Host BLOCKS until
@@ -65,6 +69,9 @@
 #include "fss/known_carriers/tlm_id.h"   /* generated: FSS_TLM_ID / FSS_TLM_META */
 #include "fss/c/meta.h"                  /* Path-B: resolve fields by qname */
 #include "fss/core_protocols/sim.h"      /* generated: FSS_SIM_ID */
+#include "fss/core_protocols/config.h"   /* generated: FSS_CONFIG_ID */
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 #include <atomic>
@@ -83,20 +90,16 @@ namespace fss::systemc_tlm {
 template <class Module>
 class artefact {
 public:
-    using stop_fn      = std::function<void()>;
-    using configure_fn = std::function<stop_fn(Module &)>;
-
-    explicit artefact(const char  *name,
-                      configure_fn configure = nullptr)
-        : name_(name ? name : "fss_module"),
-          configure_(std::move(configure))
+    explicit artefact(const char *name)
+        : name_(name ? name : "fss_module")
     {
         kernel_ = std::thread([this]() { run(); });
 
-        /* Block until the kernel thread has constructed Module and run
-         * configure.  After this the bind window is open: sc_find_object
-         * over the constructed hierarchy is safe, and endpoints can be
-         * resolved.  Elaboration is deferred until start(). */
+        /* Block until the kernel thread has constructed Module.  After this the
+         * bind window is open: sc_find_object over the constructed hierarchy is
+         * safe, endpoints can be resolved, and configuration carriers may be
+         * delivered to the fss/config control port (applied pre-elaboration).
+         * Elaboration is deferred until start(). */
         std::unique_lock<std::mutex> lk(mu_);
         construct_cv_.wait(lk, [this] { return constructed_; });
     }
@@ -143,6 +146,21 @@ public:
                 sim_port_ready_            = true;
             }
             return &sim_port_.endpoint;
+        }
+
+        /* Standard control port: fss/config (binding-provided, not model).
+         * Receives config::param_request carriers and applies them to the
+         * model's CCI parameters by name — see config_receive. */
+        if (std::strcmp(local_name, "fss/config") == 0) {
+            if (!config_port_ready_) {
+                config_port_.owner            = this;
+                config_port_.endpoint.self     = &config_port_;
+                config_port_.endpoint.receive  = &artefact::config_receive;
+                config_port_.endpoint.send     = nullptr;
+                config_port_.endpoint.send_ctx = nullptr;
+                config_port_ready_            = true;
+            }
+            return &config_port_.endpoint;
         }
 
         /* Cache lookup. */
@@ -442,6 +460,73 @@ private:
         return FSS_SEND_OK;
     }
 
+    /* --- fss/config standard control port -------------------------------- */
+
+    struct config_port {
+        fss_endpoint_t  endpoint;
+        artefact       *owner = nullptr;
+    };
+
+    /* Static receive callback for the fss/config control port (self is
+     * config_port *).  Applies a config::param_request carrier to the model's
+     * CCI parameters by name.  Sent in the bind window (before Started), so the
+     * value is set pre-elaboration.  See docs/spec/05-abi-conventions.md. */
+    static int config_receive(void *self, fss_carrier_t *carrier)
+    {
+        auto *cp = static_cast<config_port *>(self);
+        if (!cp || !cp->owner || !carrier) return FSS_SEND_NO_RECEIVER;
+        if (carrier->id != FSS_CONFIG_ID || !carrier->data_ptr) return FSS_SEND_NO_RECEIVER;
+        return cp->owner->apply_config(carrier);
+    }
+
+    /* config::param_request field offsets (core_protocols/config/param_request.jsonnet,
+     * confirmed by the generated FSS_CONFIG_META): OpCode u32@0; ParamName
+     * (fss:local-ptr-nul, char*)@8; ParamValue (opaque, 40 bytes)@16;
+     * Status u32@56. */
+    enum : uint32_t {
+        CFG_OFF_OPCODE     = 0,
+        CFG_OFF_PARAM_NAME = 8,
+        CFG_OFF_PARAM_VALUE= 16,
+        CFG_OFF_STATUS     = 56,
+    };
+    enum : uint32_t { CFG_OP_GET = 0, CFG_OP_SET = 1, CFG_OP_DESCRIBE = 2 };
+    enum : int32_t  { CFG_OK = 0, CFG_NOT_FOUND = 1, CFG_TYPE_MISMATCH = 2, CFG_READ_ONLY = 3 };
+
+    /* Set a named CCI parameter from the carrier (member: has the broker).
+     * v0.1: integer values only (ParamValue's leading 8 bytes, little-endian) —
+     * typed config::ParamValue is deferred in the spec.  Writes Status back. */
+    int apply_config(fss_carrier_t *carrier)
+    {
+        auto    *data   = static_cast<uint8_t *>(carrier->data_ptr);
+        uint32_t opcode = 0;
+        std::memcpy(&opcode, data + CFG_OFF_OPCODE, sizeof(opcode));
+
+        /* ParamName is a NUL-terminated string pointer (in-process local-ptr). */
+        const char *pname = nullptr;
+        std::memcpy(&pname, data + CFG_OFF_PARAM_NAME, sizeof(pname));
+
+        int32_t status = CFG_OK;
+        if (opcode != CFG_OP_SET || !pname || !broker_if_) {
+            status = CFG_NOT_FOUND;   /* only Set is implemented in v0.1 */
+        } else {
+            /* Parameter name is relative to the model; CCI names are
+             * hierarchical under the top module's name. */
+            std::string full = std::string(name_) + "." + pname;
+            uint64_t    value = 0;
+            std::memcpy(&value, data + CFG_OFF_PARAM_VALUE, sizeof(value)); /* LE int */
+
+            cci::cci_param_untyped_handle h =
+                broker_if_->get_param_handle(full, cci::cci_originator("fss/config"));
+            if (!h.is_valid())
+                status = CFG_NOT_FOUND;
+            else
+                h.set_cci_value(cci::cci_value(static_cast<sc_dt::int64>(value)));
+        }
+
+        std::memcpy(data + CFG_OFF_STATUS, &status, sizeof(status));
+        return FSS_SEND_OK;
+    }
+
     /* Signal the kernel to stop, without destroying.  Idempotent:
      * stop_flag_ is atomic; calling twice is harmless.  Also unblocks
      * run() if it is still parked in the bind window. */
@@ -524,21 +609,20 @@ private:
     void run() noexcept
     {
         try {
-            cci::cci_register_broker(new cci_utils::broker("global_broker"));
+            /* Keep the broker so the fss/config control port can resolve the
+             * model's CCI parameters by name (apply_config). */
+            broker_if_ = new cci_utils::broker("global_broker");
+            cci::cci_register_broker(broker_if_);
 
             Module top(name_.c_str());
 
             wrapper_hub hub("_fss_hub", this);
             work_event_ = &hub.work_event;
 
-            stop_fn local_stop;
-            if (configure_) local_stop = configure_(top);
-
             /* Bind window: publish top_, signal host.  Do NOT elaborate yet. */
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 top_         = &top;
-                stop_kernel_ = std::move(local_stop);
                 constructed_ = true;
             }
             construct_cv_.notify_all();
@@ -580,12 +664,11 @@ private:
     /* --- state ------------------------------------------------------------ */
 
     std::string                 name_;
-    configure_fn                configure_;
-    stop_fn                     stop_kernel_;
 
     /* Set in run() before constructed_ is set; read-only afterwards. */
     Module                     *top_        = nullptr;
     sc_core::sc_event          *work_event_ = nullptr;
+    cci::cci_broker_if         *broker_if_  = nullptr;   /* for fss/config */
 
     /* Shared dispatch queue (host thread pushes, kernel thread drains). */
     std::deque<request>         queue_;
@@ -595,9 +678,11 @@ private:
     /* Endpoint cache; deque for stable element addresses. */
     std::deque<endpoint_entry>  endpoints_;
 
-    /* fss/sim standard control port (binding-provided). */
+    /* fss/sim + fss/config standard control ports (binding-provided). */
     sim_port                    sim_port_{};
     bool                        sim_port_ready_ = false;
+    config_port                 config_port_{};
+    bool                        config_port_ready_ = false;
 
     std::thread                 kernel_;
     std::mutex                  mu_;

@@ -148,12 +148,24 @@ Two endpoint kinds:
 - **Standard control ports** — binding-provided, FSS-named.  Advertised
   by presence: `get_endpoint` returns `NULL` for an unsupported port.
 
+**Each standard port is bound to exactly one base protocol** — the port name
+*is* the protocol selector, and the port accepts only that protocol's carrier.
+This is the normative rule for the reserved namespace: `fss/<name>` ⇒ the
+`<name>` base protocol.  Control of an artefact (lifecycle, configuration, time)
+is therefore ordinary carrier delivery to a named endpoint — never a side
+channel, a constructor argument, or an out-of-band hook.
+
 Defined standard ports:
 
-| Port path       | Carrier          | MUST / MAY |
-|-----------------|------------------|------------|
-| `<node>/fss/sim`    | `sim::event`         | MUST       |
-| `<node>/fss/config` | `config::param_request` | MAY        |
+| Port path       | Base protocol / carrier | MUST / MAY |
+|-----------------|-------------------------|------------|
+| `<node>/fss/sim`    | sim — `sim::event`           | MUST       |
+| `<node>/fss/config` | config — `config::param_request` | MAY    |
+| `<node>/fss/time`   | time/sync (protocol TBD)     | reserved   |
+
+`fss/time` is **reserved** for the forthcoming time/synchronisation protocol
+(time-grant negotiation, à la HLA TAR/TAG); the name is staked out here so
+implementations do not collide with it.  Its carrier set is design-pending.
 
 Lifecycle is a **protocol, not an ABI verb**.  A peer delivers `sim::event`
 carriers (`sim::EventCode`: Started, Stopped, …) to a node's `fss/sim` port,
@@ -162,6 +174,14 @@ or — for an occasional one-shot, the common case for lifecycle — by
 `send_to("…/fss/sim", carrier)` with no standing channel.  There is
 no `fss_start` ABI entry; the binding's `fss/sim` handler drives the kernel
 (`sc_start` / `sc_stop`).
+
+Configuration is likewise a protocol: a peer delivers `config::param_request`
+carriers to `fss/config` to Set/Get a model's named parameters.  Config sent in
+the **bind window** (after construction, before the `sim::event{Started}` that
+elaborates the model) is applied pre-elaboration — the standard, in-band
+replacement for any binding-specific "configure" hook.  (The reference SystemC
+binding maps `config::ParamName`/`ParamValue` onto the model's CCI parameters by
+name.)
 
 `get_endpoint` and `bind` are the two irreducible primitives: they
 establish the channel a carrier travels over and therefore cannot
