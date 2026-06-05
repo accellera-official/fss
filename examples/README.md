@@ -24,10 +24,10 @@ standalone model:
 |---|---|---|
 | `spi_memory_systemc` | `fss_spi_memory_systemc` | SystemC TLM target (4 KiB RAM) |
 | `initiator_systemc` | `fss_initiator_systemc` | minimal TLM initiator (write+read 0xDEADBEEF) |
+| `spi_controller_systemc` | `fss_spi_controller_systemc` | bridge: target endpoint "in", initiator endpoint "out" |
+| `spi_initiator_systemc` | `fss_spi_initiator_systemc` | heavyweight CCI/DMI benchmark initiator |
 | `can_fmi` (`can_target` FMU) | `fss_can_target_fmi` | wraps the FMU via the FMI binding |
 | — | `fss_minimal_echo` | **FSS-native** test fixture; no standalone model |
-| `spi_initiator_systemc` | — | heavyweight CCI/DMI benchmark; not yet wrapped |
-| `spi_controller_systemc` | — | pass-through SPI bridge; not yet wrapped |
 | `can_systemc`, `can_python`, `can_rust` | — | CAN targets awaiting a federation to wrap them |
 
 ## example-models — the CAN corpus (one shape, four languages)
@@ -73,6 +73,7 @@ are compiled directly by their FSS artefacts.)
 | `fss_inproc_multinode/` | two echo artefacts, independent routing over in-proc | `fss_inproc_multinode` |
 | `fss_shm_can/` | two processes exchanging `can::frame`s over the SHM transport | `fss_shm_can` |
 | `fss_sc_sc_federation/` | SystemC initiator ↔ SystemC target over in-proc (Path-1 live gp) | `fss_sc_sc_federation` |
+| `fss_sc_spi_chain/` | 3-node chain: initiator → controller (bridge) → memory, over in-proc | `fss_sc_spi_chain` (minimal driver), `fss_sc_spi_benchmark` (heavyweight driver) |
 
 ## tools
 
