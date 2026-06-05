@@ -97,16 +97,17 @@ int main(int argc, char *argv[])
         if (!ini)  { fprintf(stderr, "[FAIL] open ini\n");  goto cleanup; }
     }
 
-    /* Wire the chain: controller.out -> memory; initiator -> controller.in. */
-    ctrl_out = t->get_endpoint(t->self, ctrl, "out");
-    if (!ctrl_out) { fprintf(stderr, "[FAIL] get_endpoint(ctrl, out)\n"); goto cleanup; }
+    /* Wire the chain: controller.initiator_socket -> memory;
+     * initiator -> controller.target_socket. */
+    ctrl_out = t->get_endpoint(t->self, ctrl, "initiator_socket");
+    if (!ctrl_out) { fprintf(stderr, "[FAIL] get_endpoint(ctrl, initiator_socket)\n"); goto cleanup; }
     if (t->bind(t->self, ctrl_out, "mem/socket") != FSS_SEND_OK) {
-        fprintf(stderr, "[FAIL] bind(ctrl/out -> mem/socket)\n"); goto cleanup;
+        fprintf(stderr, "[FAIL] bind(ctrl/initiator_socket -> mem/socket)\n"); goto cleanup;
     }
     ini_ep = t->get_endpoint(t->self, ini, "socket");
     if (!ini_ep) { fprintf(stderr, "[FAIL] get_endpoint(ini, socket)\n"); goto cleanup; }
-    if (t->bind(t->self, ini_ep, "ctrl/in") != FSS_SEND_OK) {
-        fprintf(stderr, "[FAIL] bind(ini/socket -> ctrl/in)\n"); goto cleanup;
+    if (t->bind(t->self, ini_ep, "ctrl/target_socket") != FSS_SEND_OK) {
+        fprintf(stderr, "[FAIL] bind(ini/socket -> ctrl/target_socket)\n"); goto cleanup;
     }
 
     /* Downstream-first lifecycle: memory, then controller, then initiator. */
