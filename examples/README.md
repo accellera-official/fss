@@ -27,8 +27,9 @@ standalone model:
 | `spi_controller_systemc` | `fss_spi_controller_systemc` | bridge: target endpoint "in", initiator endpoint "out" |
 | `spi_initiator_systemc` | `fss_spi_initiator_systemc` | heavyweight CCI/DMI benchmark initiator |
 | `can_fmi` (`can_target` FMU) | `fss_can_target_fmi` | wraps the FMU via the FMI binding |
+| `can_rust` (behaviour) | `fss_can_target_rust` | Rust `cdylib` CAN target via the Rust binding |
 | — | `fss_minimal_echo` | **FSS-native** test fixture; no standalone model |
-| `can_systemc`, `can_python`, `can_rust` | — | CAN targets awaiting a federation to wrap them |
+| `can_systemc`, `can_python` | — | CAN targets awaiting a federation to wrap them |
 
 ## example-models — the CAN corpus (one shape, four languages)
 
@@ -74,6 +75,7 @@ are compiled directly by their FSS artefacts.)
 | `fss_shm_can/` | two processes exchanging `can::frame`s over the SHM transport | `fss_shm_can` |
 | `fss_sc_sc_federation/` | SystemC initiator ↔ SystemC target over in-proc (Path-1 live gp) | `fss_sc_sc_federation` |
 | `fss_sc_spi_chain/` | 3-node chain: initiator → controller (bridge) → memory, over in-proc | `fss_sc_spi_chain` (minimal driver), `fss_sc_spi_benchmark` (heavyweight driver) |
+| `fss_can_inproc_to_rust/` | C host → in-proc → **Rust** CAN target artefact (16 frames) | `fss_can_inproc_to_rust` |
 
 ## tools
 

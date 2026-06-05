@@ -24,6 +24,9 @@ else()
     message(STATUS "examples/federations/fss_sc_sc_federation skipped — needs fss_initiator_systemc + fss_spi_memory_systemc")
 endif()
 
+# Rust artefact federation: C host -> inproc -> Rust CAN target.
+add_subdirectory(fss_can_inproc_to_rust)
+
 # 3-node chain: initiator -> controller (bridge) -> memory.
 if(TARGET fss_initiator_systemc AND TARGET fss_spi_controller_systemc AND TARGET fss_spi_memory_systemc)
     add_subdirectory(fss_sc_spi_chain)

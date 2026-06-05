@@ -22,6 +22,14 @@ else()
     message(STATUS "examples/fss-artefacts/fss_*_systemc skipped — set FSS_FETCH_SYSTEMC=ON")
 endif()
 
+# Rust cdylib FSS artefact: CAN rx target.
+find_program(CARGO_EXE cargo)
+if(CARGO_EXE)
+    add_subdirectory(fss_can_target_rust)
+else()
+    message(STATUS "examples/fss-artefacts/fss_can_target_rust skipped — cargo not found")
+endif()
+
 # FSS artefact wrapping the can_fmi can_target FMU (needs the fmi binding).
 if(FMI_HEADERS_DIR AND FMI_LS_BUS_HEADERS_DIR)
     add_subdirectory(fss_can_target_fmi)
