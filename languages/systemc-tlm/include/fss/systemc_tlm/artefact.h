@@ -609,12 +609,43 @@ private:
     void run() noexcept
     {
         try {
-            /* Keep the broker so the fss/config control port can resolve the
-             * model's CCI parameters by name (apply_config). */
+            /* === SystemC context: this binding CREATES its own ===============
+             *
+             * A transport instantiates an artefact by dlopen + fss_create (see
+             * fss/artefact_abi.h).  For a SystemC model that means standing up a
+             * simulation kernel.  Four deployment cases:
+             *   (1) in-process, INSIDE an existing SystemC context (the artefact
+             *       shares the host's SystemC runtime) — a kernel already exists.
+             *   (2) in-process, NO SystemC context — need one.
+             *   (3) in-machine (forked for SHM) — own process, need one.
+             *   (4) remote (e.g. zenoh, far end) — own process, need one.
+             * Cases 2/3/4 (almost everything) need a fresh context; only (1)
+             * could reuse the host's.
+             *
+             * This binding ALWAYS creates its own — deliberately, for now: it is
+             * correct for 2/3/4, and (1) requires sharing the host's SystemC
+             * runtime, which the current per-DLL static-SystemC + RTLD_LOCAL
+             * packaging does not do (each artefact gets its own simcontext).
+             *
+             * OPTIMISATION (deferred): in case (1) the binding could detect a
+             * live host kernel and NOT create its own — skip the kernel thread,
+             * the sc_start below, AND the broker registration (a second global
+             * broker would clash), instead registering Module into the host's
+             * hierarchy and riding the host's elaboration.  A best-effort check
+             * is `sc_core::sc_is_running()` / `sc_core::sc_get_status()` once the
+             * runtime is shared; doing this *safely* whether or not a context
+             * exists is precisely what psystemc provides.  Vanilla + always-
+             * create is the v0.1 decision; this is the seam to revisit.
+             *
+             * NB: there is no explicit "create context" call — vanilla SystemC's
+             * sc_simcontext is a lazily-created global singleton, brought into
+             * being by constructing the first sc_module (Module top, below) and
+             * driven by sc_start().  The broker registration assumes we own the
+             * context; under the case-(1) optimisation it must be gated too. */
             broker_if_ = new cci_utils::broker("global_broker");
             cci::cci_register_broker(broker_if_);
 
-            Module top(name_.c_str());
+            Module top(name_.c_str());   /* first sc_module → implicitly creates our simcontext */
 
             wrapper_hub hub("_fss_hub", this);
             work_event_ = &hub.work_event;

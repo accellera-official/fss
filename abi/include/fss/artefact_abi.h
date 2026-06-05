@@ -1,17 +1,27 @@
 /*
  * fss/artefact_abi.h — C entry points an FSS-deployable artefact
- * (.dylib/.so/.dll, any source language) exports for binary-loader
- * transports.
+ * (.dylib/.so/.dll, any source language) exports.
  *
- * Normative for the binary-loader (dlopen) transport family: any
- * artefact loaded via dlopen + symbol lookup MUST export these entry
- * points (in-proc today; future FMI/WASM/SO-based loaders).  Out-of-
- * process transports (e.g. zenoh) don't use this — the artefact runs
- * as its own process and the transport just shuttles carriers.
+ * This is THE way a transport instantiates an artefact: an artefact is a
+ * dlopen-able binary, and a transport brings it to life by dlopen + symbol
+ * lookup + fss_create.  This is universal — the *deployment mode* only changes
+ * WHO performs the dlopen, whether a process is forked first, and which
+ * transport then connects the endpoints:
  *
- * An artefact owns its endpoints (fss/endpoint.h); a host loads it
- * and uses a transport (fss/transport_abi.h) to communicate carriers
- * between those endpoints.
+ *   - in-process     — the host dlopens the artefact in its own process (no
+ *                      fork); carriers move by in-process memory.
+ *   - in-machine SHM — the transport forks a child, which dlopens the artefact;
+ *                      carriers cross via a shared-memory segment + doorbell.
+ *   - remote (e.g. zenoh) — the remote node dlopens the artefact on its host;
+ *                      carriers cross the network.
+ *
+ * In every case the artefact itself is dlopened and created through these
+ * symbols.  They are therefore NORMATIVE for any artefact: a model author
+ * exports them (usually via a language binding) so that any transport, local
+ * or remote, can host the model.
+ *
+ * An artefact owns its endpoints (fss/endpoint.h); whoever loaded it uses a
+ * transport (fss/transport_abi.h) to communicate carriers between endpoints.
  *
  *   fss_create       — instantiate the artefact; transport + name.
  *   fss_destroy      — tear down the artefact.
@@ -21,6 +31,13 @@
  * Lifecycle (start/stop) is NOT an ABI verb — it is a sim::event
  * carrier sent to the artefact's fss/sim standard port (a binding-
  * provided endpoint returned by fss_get_endpoint(node, "fss/sim")).
+ * Likewise configuration is a config::param_request carrier to fss/config.
+ *
+ * Implication for a kernel-bearing model (e.g. SystemC): because the artefact
+ * is created fresh by fss_create in (almost) every deployment, the language
+ * binding must stand up that model's simulation kernel itself — see the
+ * SystemC binding (languages/systemc-tlm/.../artefact.h) for the four cases and
+ * the one where it could be elided.
  *
  * One artefact type per .dylib for now (singleton symbols).  A future
  * spec revision may add an optional `fss_artefact_manifest` entry
