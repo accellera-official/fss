@@ -11,8 +11,12 @@ build/
 
 # Rust build artefacts (crates build out-of-source via CMake, but guard
 # against an in-source `cargo build`/`cargo test` too)
-examples/can-rust/target/
+**/target/
 **/Cargo.lock
+
+# Python bytecode
+__pycache__/
+*.pyc
 
 # Generated docs/slides (reproducible from source)
 docs/*.pdf
