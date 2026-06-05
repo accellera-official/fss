@@ -23,7 +23,7 @@ standalone model:
 | `example-models/` model | `fss-artefacts/` wrapper | note |
 |---|---|---|
 | `spi_memory_systemc` | `fss_spi_memory_systemc` | SystemC TLM target (4 KiB RAM) |
-| `initiator_systemc` | `fss_initiator_systemc` | minimal TLM initiator (write+read 0xDEADBEEF) |
+| `simple_initiator_systemc` | `fss_simple_initiator_systemc` | minimal TLM initiator (write+read 0xDEADBEEF) |
 | `spi_controller_systemc` | `fss_spi_controller_systemc` | bridge: target endpoint "in", initiator endpoint "out" |
 | `spi_initiator_systemc` | `fss_spi_initiator_systemc` | heavyweight CCI/DMI benchmark initiator |
 | `can_fmi` (`can_target` FMU) | `fss_can_target_fmi` | wraps the FMU via the FMI binding |
@@ -61,7 +61,7 @@ three invent a deliberately CAN-like structure, enough to federate against.
 | Directory | Role | What |
 |---|---|---|
 | `spi_initiator_systemc/` | initiator | TLM-2.0 initiator: `b_transport` + DMI benchmark |
-| `initiator_systemc/` | initiator | minimal initiator: one write + read-back (federation oracle) |
+| `simple_initiator_systemc/` | initiator | minimal initiator: one write + read-back (federation oracle) |
 | `spi_controller_systemc/` | target+initiator | pass-through SPI bridge |
 | `spi_memory_systemc/` | target | 4 KiB SystemC TLM memory with DMI |
 

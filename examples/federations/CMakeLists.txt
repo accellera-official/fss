@@ -15,13 +15,13 @@ else()
     message(STATUS "examples/federations/fss_shm_can skipped — needs fss_shm + fss-known-carrier-can (jsonnet/python3)")
 endif()
 
-# SystemC<->SystemC federation: wires fss-artefacts/fss_initiator_systemc
+# SystemC<->SystemC federation: wires fss-artefacts/fss_simple_initiator_systemc
 # (initiator socket) to fss-artefacts/fss_spi_memory_systemc (target socket)
 # over in-proc.  Gated on both artefact targets existing.
-if(TARGET fss_initiator_systemc AND TARGET fss_spi_memory_systemc)
+if(TARGET fss_simple_initiator_systemc AND TARGET fss_spi_memory_systemc)
     add_subdirectory(fss_sc_sc_federation)
 else()
-    message(STATUS "examples/federations/fss_sc_sc_federation skipped — needs fss_initiator_systemc + fss_spi_memory_systemc")
+    message(STATUS "examples/federations/fss_sc_sc_federation skipped — needs fss_simple_initiator_systemc + fss_spi_memory_systemc")
 endif()
 
 # Rust artefact federation: C host -> inproc -> Rust CAN target.
@@ -31,7 +31,7 @@ add_subdirectory(fss_can_inproc_to_rust)
 add_subdirectory(fss_can_shm_to_python)
 
 # 3-node chain: initiator -> controller (bridge) -> memory.
-if(TARGET fss_initiator_systemc AND TARGET fss_spi_controller_systemc AND TARGET fss_spi_memory_systemc)
+if(TARGET fss_simple_initiator_systemc AND TARGET fss_spi_controller_systemc AND TARGET fss_spi_memory_systemc)
     add_subdirectory(fss_sc_spi_chain)
 else()
     message(STATUS "examples/federations/fss_sc_spi_chain skipped — needs the 3 SystemC artefacts")

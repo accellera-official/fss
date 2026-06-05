@@ -2,7 +2,7 @@
 # Exercises a bridging artefact in the middle (the controller forwards the
 # memory-region transaction downstream). Oracle: the initiator's "FEDERATION PASS".
 
-if(NOT (TARGET fss_initiator_systemc AND TARGET fss_spi_controller_systemc
+if(NOT (TARGET fss_simple_initiator_systemc AND TARGET fss_spi_controller_systemc
         AND TARGET fss_spi_memory_systemc))
     message(STATUS "fss_sc_spi_chain: skipped — needs the 3 SystemC artefacts")
     return()
@@ -25,7 +25,7 @@ target_include_directories(fss_sc_spi_chain_host PRIVATE
 
 add_dependencies(fss_sc_spi_chain_host
     fss-sim-id-gen fss_inproc
-    fss_spi_memory_systemc fss_spi_controller_systemc fss_initiator_systemc)
+    fss_spi_memory_systemc fss_spi_controller_systemc fss_simple_initiator_systemc)
 
 enable_testing()
 
@@ -36,7 +36,7 @@ add_test(NAME fss_sc_spi_chain
                  $<TARGET_FILE:fss_inproc>
                  $<TARGET_FILE:fss_spi_memory_systemc>
                  $<TARGET_FILE:fss_spi_controller_systemc>
-                 $<TARGET_FILE:fss_initiator_systemc>)
+                 $<TARGET_FILE:fss_simple_initiator_systemc>)
 set_tests_properties(fss_sc_spi_chain PROPERTIES
     PASS_REGULAR_EXPRESSION "FEDERATION PASS"
     TIMEOUT 30)

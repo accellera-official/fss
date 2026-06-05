@@ -5,8 +5,8 @@
 # (see ../fss-artefacts) and that federations wire together (see ../federations).
 # Each self-skips cleanly if its toolchain is absent.
 
-# A minimal SystemC TLM initiator (initiator_systemc/, write 0xDEADBEEF + read
-# back) — the model that fss-artefacts/fss_initiator_systemc wraps.  Like
+# A minimal SystemC TLM initiator (simple_initiator_systemc/, write 0xDEADBEEF + read
+# back) — the model that fss-artefacts/fss_simple_initiator_systemc wraps.  Like
 # spi_initiator_systemc / spi_controller_systemc / spi_memory_systemc, it has
 # no standalone CMake target: its source is compiled by the consumers that need
 # it (here, the FSS artefact).  No add_subdirectory — there is nothing to build

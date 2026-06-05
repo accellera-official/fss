@@ -1,6 +1,6 @@
-/* initiator_systemc.cpp — the write/read/compare process (see header). */
+/* simple_initiator_systemc.cpp — the write/read/compare process (see header). */
 
-#include "initiator_systemc.h"
+#include "simple_initiator_systemc.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -19,7 +19,7 @@ static uint64_t target_address()
     return e ? (uint64_t)std::strtoull(e, nullptr, 0) : 0;
 }
 
-void initiator_systemc::run()
+void simple_initiator_systemc::run()
 {
     sc_core::sc_time delay = sc_core::SC_ZERO_TIME;
     const uint64_t   addr  = target_address();
@@ -56,7 +56,7 @@ void initiator_systemc::run()
               rgp.get_response_status() == tlm::TLM_OK_RESPONSE &&
               std::memcmp(wdata, rdata, 4) == 0;
 
-    std::printf("[initiator_systemc] wrote 0xDEADBEEF to addr 0x%llX, read back "
+    std::printf("[simple_initiator_systemc] wrote 0xDEADBEEF to addr 0x%llX, read back "
                 "0x%02X%02X%02X%02X\n",
                 (unsigned long long)addr, rdata[0], rdata[1], rdata[2], rdata[3]);
     std::printf("FEDERATION %s\n", ok ? "PASS" : "FAIL");

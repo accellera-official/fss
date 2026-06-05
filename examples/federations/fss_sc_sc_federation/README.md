@@ -5,7 +5,7 @@ with its own statically-embedded kernel, wired together over the in-proc
 transport.
 
 ```
-  fss_initiator_systemc                    fss_spi_memory_systemc
+  fss_simple_initiator_systemc             fss_spi_memory_systemc
   ┌────────────────┐                       ┌────────────────┐
   │ initiator       │   TLM carrier         │  spi_memory     │
   │  socket  ───────┼──── bind ────────────▶│  socket (target)│

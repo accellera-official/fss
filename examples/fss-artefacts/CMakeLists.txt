@@ -15,7 +15,7 @@ endif()
 # SystemC artefacts: wrap the example-models SystemC TLM building blocks.
 if(FSS_FETCH_SYSTEMC OR TARGET systemc)
     add_subdirectory(fss_spi_memory_systemc)      # target (4 KiB RAM)
-    add_subdirectory(fss_initiator_systemc)       # minimal initiator
+    add_subdirectory(fss_simple_initiator_systemc)       # minimal initiator
     add_subdirectory(fss_spi_controller_systemc)  # bridge (target in / initiator out)
     add_subdirectory(fss_spi_initiator_systemc)   # heavyweight CCI/DMI initiator
 else()

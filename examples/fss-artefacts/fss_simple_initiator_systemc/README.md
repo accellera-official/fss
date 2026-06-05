@@ -1,7 +1,7 @@
-# fss_initiator_systemc
+# fss_simple_initiator_systemc
 
 An FSS artefact wrapping the minimal SystemC TLM **initiator**
-[`initiator_systemc`](../../example-models/initiator_systemc).
+[`simple_initiator_systemc`](../../example-models/simple_initiator_systemc).
 
 It is the initiator-socket counterpart of [`fss_spi_memory_systemc`](../fss_spi_memory_systemc)
 (a target).  The model is a top module with one
