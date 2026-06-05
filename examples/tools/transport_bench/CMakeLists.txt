@@ -3,6 +3,11 @@
 #   transport_bench inproc <libfss_inproc.so> <libfss_echo.so> [N]
 #   transport_bench shm    <libfss_shm.so>                     [N]
 
+if(NOT (TARGET fss_inproc AND TARGET fss_shm AND TARGET fss_echo))
+    message(STATUS "examples/tools/transport_bench skipped — needs fss_inproc + fss_shm + fss_echo")
+    return()
+endif()
+
 add_executable(transport_bench transport_bench.c)
 
 target_link_libraries(transport_bench PRIVATE
@@ -15,3 +20,4 @@ set_target_properties(transport_bench PROPERTIES
 
 # Ensure plugin modules are built before the benchmark binary is run.
 add_dependencies(transport_bench fss_inproc fss_shm fss_echo)
+

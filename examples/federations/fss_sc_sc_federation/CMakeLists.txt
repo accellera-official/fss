@@ -1,7 +1,7 @@
 # fss_sc_sc_federation — SystemC initiator ↔ SystemC target over FSS in-proc.
 #
-# Wires examples/fss_sc_initiator (initiator socket) to
-# examples/fss_sc_spi_memory (target socket) through the in-proc transport
+# Wires fss-artefacts/fss_sc_initiator (initiator socket) to
+# fss-artefacts/fss_sc_spi_memory (target socket) through the in-proc transport
 # plugin.  Pure-C host; the oracle is the initiator DLL's "FEDERATION PASS".
 #
 # Self-skips unless both SystemC artefact modules built, the in-proc transport

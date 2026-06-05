@@ -559,7 +559,7 @@ Phase-2 round-trip via inproc transport
 <div class="cols">
 <div>
 
-**Host program** (`examples/fss_load_probe/`):
+**Host program** (`examples/tools/fss_load_probe/`):
 
 1. Call `fss_inproc_transport_create("module.dylib")` — dlopen, resolve `fss_create` / `fss_destroy` / `fss_get_endpoint`.
 2. `transport->open(name)` — instantiates the artefact (parks in bind window).
@@ -573,7 +573,7 @@ Phase-2 round-trip via inproc transport
 </div>
 <div>
 
-**Bridge module** (`examples/fss_sc_spi_memory/`):
+**Bridge module** (`examples/fss-artefacts/fss_sc_spi_memory/`):
 
 - SystemC SPI memory model wrapped behind an FSS endpoint.
 - Incoming carrier pushed to a queue; kernel-thread `SC_THREAD` drains it via `b_transport`.

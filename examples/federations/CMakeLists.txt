@@ -1,0 +1,25 @@
+# federations — wire >= 2 components together over a transport.
+#
+# These assemble artefacts (../fss-artefacts) and/or models into a running
+# multi-component system. Each gates on the targets + toolchains it needs.
+
+if(TARGET fss_inproc)
+    add_subdirectory(fss_inproc_multinode)
+else()
+    message(STATUS "examples/federations/fss_inproc_multinode skipped — fss_inproc not built")
+endif()
+
+if(TARGET fss_shm AND TARGET fss-known-carrier-can)
+    add_subdirectory(fss_shm_can)
+else()
+    message(STATUS "examples/federations/fss_shm_can skipped — needs fss_shm + fss-known-carrier-can (jsonnet/python3)")
+endif()
+
+# SystemC<->SystemC federation: wires fss-artefacts/fss_sc_initiator (initiator
+# socket) to fss-artefacts/fss_sc_spi_memory (target socket) over in-proc.
+# Gated on both artefact targets existing.
+if(TARGET fss_sc_initiator AND TARGET fss_sc_spi_memory)
+    add_subdirectory(fss_sc_sc_federation)
+else()
+    message(STATUS "examples/federations/fss_sc_sc_federation skipped — needs fss_sc_initiator + fss_sc_spi_memory")
+endif()

@@ -1,6 +1,7 @@
 # fss_sc_initiator
 
-An FSS artefact wrapping a minimal SystemC TLM **initiator**.
+An FSS artefact wrapping the minimal SystemC TLM **initiator**
+[`sc_min_initiator`](../../example-models/sc_min_initiator).
 
 It is the initiator-socket counterpart of [`fss_sc_spi_memory`](../fss_sc_spi_memory)
 (a target).  The model is a top module with one
@@ -14,5 +15,6 @@ model's `b_transport` becomes a TLM carrier delivered to whatever peer the
 host bound `socket` to.  The model itself contains no FSS code — it runs the
 same whether bound to a local target or a remote one across a federation.
 
-Exercised by [`fss_sc_sc_federation`](../fss_sc_sc_federation), which binds
-this initiator to the `fss_sc_spi_memory` target over the in-proc transport.
+Exercised by [`fss_sc_sc_federation`](../../federations/fss_sc_sc_federation),
+which binds this initiator to the `fss_sc_spi_memory` target over the in-proc
+transport.

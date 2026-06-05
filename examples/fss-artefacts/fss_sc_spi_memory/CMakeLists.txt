@@ -12,7 +12,7 @@ if(NOT FSS_TLM_ID_HEADER_AVAILABLE)
     return()
 endif()
 
-set(_SC_SPI_MEM_DIR "${CMAKE_SOURCE_DIR}/examples/sc_spi_memory")
+set(_SC_SPI_MEM_DIR "${CMAKE_SOURCE_DIR}/examples/example-models/sc_spi_memory")
 
 fss_systemc_tlm_add_module(fss_sc_spi_memory
     SOURCES
@@ -22,10 +22,8 @@ fss_systemc_tlm_add_module(fss_sc_spi_memory
 target_include_directories(fss_sc_spi_memory PRIVATE
     "${_SC_SPI_MEM_DIR}")
 
-if(TARGET fss_load_probe)
-    enable_testing()
-    add_test(NAME fss_sc_spi_memory_load
-             COMMAND $<TARGET_FILE:fss_load_probe>
-                     $<TARGET_FILE:fss_inproc>
-                     $<TARGET_FILE:fss_sc_spi_memory>)
-endif()
+# The fss_sc_spi_memory_load smoke test (driving this artefact with
+# fss_load_probe) is registered in ../../tools/fss_load_probe, because that
+# bucket is configured after this one — so the fss_load_probe target exists
+# there but not here.
+

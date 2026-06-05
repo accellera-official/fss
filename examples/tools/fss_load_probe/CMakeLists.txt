@@ -37,3 +37,16 @@ add_dependencies(fss_load_probe fss-tlm-id-gen fss-sim-id-gen fss_inproc fss_sc_
 set_target_properties(fss_load_probe PROPERTIES
     CXX_STANDARD 17
     CXX_STANDARD_REQUIRED ON)
+
+# Smoke test for the fss_sc_spi_memory artefact: load it via the in-proc
+# transport and drive carriers through it.  Registered here (not in the
+# artefact's own CMakeLists) because tools/ is configured after fss-artefacts/,
+# so both fss_load_probe and fss_sc_spi_memory targets exist at this point.
+if(TARGET fss_sc_spi_memory)
+    enable_testing()
+    add_test(NAME fss_sc_spi_memory_load
+             COMMAND $<TARGET_FILE:fss_load_probe>
+                     $<TARGET_FILE:fss_inproc>
+                     $<TARGET_FILE:fss_sc_spi_memory>)
+endif()
+

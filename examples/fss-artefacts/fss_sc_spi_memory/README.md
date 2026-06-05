@@ -1,6 +1,7 @@
 # fss_sc_spi_memory
 
-FSS-binding form of the `sc_spi_memory` model (see `../sc_spi_memory/`).
+FSS-binding form of the `sc_spi_memory` model (see
+`../../example-models/sc_spi_memory/`).
 
 Built as a `.dylib` that statically embeds its own SystemC and CCI kernels.
 The host `dlopen`s it `RTLD_LOCAL` and calls `fss_create` / `fss_destroy` /

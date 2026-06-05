@@ -4,7 +4,7 @@
 protocol- and carrier-agnostic: it provides the FMI *mechanics* (load an
 FMU, drive its clocks/variables/steps) and nothing about any particular
 protocol. The CAN-over-FMI mapping, for example, lives in the example
-`examples/can-fmi-fss/`, not here.
+`examples/fss-artefacts/can-fmi-fss/`, not here.
 
 ## Scope (read this first)
 
