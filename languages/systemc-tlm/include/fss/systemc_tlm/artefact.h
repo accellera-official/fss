@@ -32,9 +32,11 @@
  * Each DLL statically embeds its own SystemC and is loaded RTLD_LOCAL,
  * so sc_curr_simcontext is per-DLL.  TLM b_transport is called directly
  * on the target socket's fw interface from the wrapper's dispatch
- * SC_THREAD; the keep-alive SC_THREAD keeps the kernel running deltas
- * so cross-thread notifies from the host's send() are picked up
- * promptly.
+ * SC_THREAD.  The host's send() crosses the thread boundary by ringing a
+ * suspending sc_prim_channel doorbell (async_request_update) — the only
+ * thread-safe way to poke the kernel from a foreign thread — so the kernel
+ * OS-blocks waiting for work rather than spinning a keep-alive thread.
+ * See wrapper_hub::doorbell.
  *
  * Endpoint discovery: get_endpoint("local_name") builds the full path
  * top_->name() + "." + local_name, calls sc_find_object, and wraps the
@@ -71,6 +73,7 @@
 #include "fss/core_protocols/sim.h"      /* generated: FSS_SIM_ID */
 #include "fss/core_protocols/config.h"   /* generated: FSS_CONFIG_ID */
 #include <cstdint>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 
@@ -89,10 +92,19 @@ namespace fss::systemc_tlm {
 
 template <class Module>
 class artefact {
+    struct endpoint_entry;   /* defined below; referenced by new_endpoint() */
 public:
     explicit artefact(const char *name)
-        : name_(name ? name : "fss_module")
+        : name_(name ? name : "")
     {
+        /* A deployable artefact instance must be named: the name roots the
+         * SystemC hierarchy (Module top(name_)) and prefixes CCI parameter
+         * paths in fss/config.  An absent/empty name is a deployment error,
+         * not something to paper over with a default. */
+        if (name_.empty())
+            SC_REPORT_FATAL("fss/systemc_tlm",
+                            "artefact instance name must be non-empty");
+
         kernel_ = std::thread([this]() { run(); });
 
         /* Block until the kernel thread has constructed Module.  After this the
@@ -135,84 +147,55 @@ public:
     {
         if (!local_name) return nullptr;
 
-        /* Standard control port: fss/sim (binding-provided, not model). */
-        if (std::strcmp(local_name, "fss/sim") == 0) {
-            if (!sim_port_ready_) {
-                sim_port_.owner            = this;
-                sim_port_.endpoint.self     = &sim_port_;
-                sim_port_.endpoint.receive  = &artefact::sim_receive;
-                sim_port_.endpoint.send     = nullptr;   /* artefact endpoints are inbound only */
-                sim_port_.endpoint.send_ctx = nullptr;
-                sim_port_ready_            = true;
-            }
-            return &sim_port_.endpoint;
-        }
-
-        /* Standard control port: fss/config (binding-provided, not model).
-         * Receives config::param_request carriers and applies them to the
-         * model's CCI parameters by name — see config_receive. */
-        if (std::strcmp(local_name, "fss/config") == 0) {
-            if (!config_port_ready_) {
-                config_port_.owner            = this;
-                config_port_.endpoint.self     = &config_port_;
-                config_port_.endpoint.receive  = &artefact::config_receive;
-                config_port_.endpoint.send     = nullptr;
-                config_port_.endpoint.send_ctx = nullptr;
-                config_port_ready_            = true;
-            }
-            return &config_port_.endpoint;
-        }
+        /* Standard control ports (binding-provided, not model): resolved and
+         * cached on first request.  Any other reserved "fss/" name returns
+         * nullptr (advertised by presence — null means unsupported). */
+        if (std::strcmp(local_name, "fss/sim") == 0)
+            return ready_control_port(sim_port_, sim_port_ready_,
+                                      &artefact::sim_receive);
+        if (std::strcmp(local_name, "fss/config") == 0)
+            return ready_control_port(config_port_, config_port_ready_,
+                                      &artefact::config_receive);
 
         /* Cache lookup. */
         for (auto &e : endpoints_) {
             if (e.name == local_name) return &e.endpoint;
         }
 
-        /* Build full hierarchical path. */
+        /* Walk the hierarchy ONCE, then classify the object by socket kind. */
         if (!top_) return nullptr;
         std::string full_path = std::string(top_->name()) + "." + local_name;
-
-        /* Walk the hierarchy. */
         sc_core::sc_object *obj = sc_core::sc_find_object(full_path.c_str());
         if (!obj) return nullptr;
 
         /* TLM TARGET socket → an endpoint that RECEIVES carriers (inbound:
-         * carrier → the model's target socket via b_transport). */
+         * carrier → the model's target socket via b_transport).  The base-class
+         * cast also matches multi_passthrough_target_socket and any other
+         * socket deriving from tlm_base_target_socket_b<32> with the default
+         * transport interfaces — they need no dedicated branch.  Bind a local
+         * bw stub so the model's target socket is a bound SystemC port (the real
+         * initiator is the REMOTE FSS peer, reached by callback, not a port
+         * binding).  Legal here: the bind window is before sc_start completes
+         * elaboration. */
         if (auto *tgt = dynamic_cast<tlm::tlm_base_target_socket_b<32> *>(obj)) {
-            endpoints_.emplace_back();
-            auto &e = endpoints_.back();
-            e.name             = local_name;
+            auto &e = new_endpoint(local_name);
             e.fw_if            = &tgt->get_base_interface();
-            e.owner            = this;
             e.cache            = fss_meta_cache_create();
-            e.endpoint.self     = &e;
-            e.endpoint.receive  = &artefact::endpoint_receive;
-            e.endpoint.send     = nullptr;   /* installed by the transport at bind */
-            e.endpoint.send_ctx = nullptr;
-            /* Bind the local bw counterpart so the model's target socket is a
-             * bound SystemC port (the remote FSS peer is the real initiator).
-             * The model carries no dummy initiator of its own.  Legal here: the
-             * bind window is before sc_start completes elaboration. */
+            e.endpoint.receive = &artefact::endpoint_receive;
             e.bw_stub.reset(new target_bw_stub);
             tgt->get_base_port().bind(*e.bw_stub);
             return &e.endpoint;
         }
 
-        /* TLM INITIATOR socket → an endpoint that SENDS carriers (outbound:
-         * the model's b_transport → carrier → endpoint.send).  Bind the
-         * model's initiator port to a fw stub that bridges b_transport to the
-         * transport-installed send.  receive is null — nothing is delivered
-         * inbound on an initiator endpoint.  Binding here is legal: we are in
-         * the bind window, before sc_start completes elaboration. */
+        /* TLM INITIATOR socket → an endpoint that SENDS carriers (outbound: the
+         * model's b_transport → carrier → endpoint.send).  Bind the model's
+         * initiator port to a fw stub that bridges b_transport to the transport-
+         * installed send; receive is null (nothing is delivered inbound on an
+         * initiator endpoint).  The base cast likewise matches the multi-socket
+         * initiators.  Binding here is legal: we are in the bind window. */
         if (auto *ini = dynamic_cast<tlm::tlm_base_initiator_socket_b<32> *>(obj)) {
-            endpoints_.emplace_back();
-            auto &e = endpoints_.back();
-            e.name             = local_name;
-            e.owner            = this;
-            e.endpoint.self     = &e;
-            e.endpoint.receive  = nullptr;   /* outbound endpoint: no inbound delivery */
-            e.endpoint.send     = nullptr;   /* installed by the transport at bind */
-            e.endpoint.send_ctx = nullptr;
+            auto &e = new_endpoint(local_name);
+            e.endpoint.receive = nullptr;   /* outbound endpoint: no inbound delivery */
             e.stub.reset(new initiator_stub);
             e.stub->ep = &e.endpoint;
             ini->get_base_port().bind(*e.stub);
@@ -222,6 +205,43 @@ public:
         return nullptr;  /* neither a target nor an initiator socket */
     }
 
+private:
+    /* Lazily initialise a binding-provided control port (fss/sim, fss/config)
+     * and return its endpoint.  The two ports share an identical inbound-only
+     * shape — owner back-pointer, self pointer, a static receive callback, no
+     * outbound send — differing only in which callback they carry. */
+    template <class Port>
+    fss_endpoint_t *ready_control_port(Port &p, bool &ready, fss_carrier_fn rx)
+    {
+        if (!ready) {
+            p.owner             = this;
+            p.endpoint.self     = &p;
+            p.endpoint.receive  = rx;
+            p.endpoint.send     = nullptr;   /* artefact endpoints are inbound only */
+            p.endpoint.send_ctx = nullptr;
+            ready = true;
+        }
+        return &p.endpoint;
+    }
+
+    /* Append a fresh data endpoint_entry for local_name with the fields common
+     * to both socket directions set (name, owner, self back-pointer, send/
+     * send_ctx null until the transport binds).  The caller fills the
+     * direction-specific bits.  endpoints_ is a deque, so the returned
+     * reference's address stays stable across later appends. */
+    endpoint_entry &new_endpoint(const char *local_name)
+    {
+        endpoints_.emplace_back();
+        auto &e = endpoints_.back();
+        e.name              = local_name;
+        e.owner             = this;
+        e.endpoint.self     = &e;
+        e.endpoint.send     = nullptr;   /* installed by the transport at bind */
+        e.endpoint.send_ctx = nullptr;
+        return e;
+    }
+
+public:
     /* Close the bind window: signal the kernel to elaborate + run, and
      * block until elaboration is complete (so subsequent sends are valid). */
     void start()
@@ -397,7 +417,16 @@ private:
             gp = &local;
         }
 
-        /* Dispatch gp on the kernel thread (cross-kernel hop), wait for it. */
+        /* Dispatch gp on the kernel thread (cross-kernel hop), wait for it.
+         *
+         * NB: this hop exists only because the binding ALWAYS runs the kernel
+         * on its own thread (run()), so endpoint_receive — called on the host's
+         * sender thread — is necessarily a foreign thread w.r.t. this kernel.
+         * If the caller were ON the kernel thread (the in-context case (1), and
+         * what psystemc enables: a foreign thread entering the kernel safely
+         * under lock), we could skip the queue+doorbell entirely and call
+         * b_transport directly here — the PASSIVE/zero-handoff path.  For v0.1
+         * we always spawn, so we always take the doorbell. */
         std::mutex              cm;
         std::condition_variable cv;
         bool                    done = false;
@@ -407,10 +436,14 @@ private:
             std::lock_guard<std::mutex> lk(art->queue_mu_);
             art->queue_.push_back(r);
         }
-        /* Delta-cycle notify wakes the dispatch SC_THREAD on the kernel side;
-         * the keep-alive SC_THREAD keeps the kernel running deltas so the
-         * notify is picked up promptly. */
-        art->work_event_->notify(sc_core::SC_ZERO_TIME);
+        /* Ring the doorbell: async_request_update is the one thread-safe way to
+         * poke the kernel from this (host) thread.  It wakes the OS-blocked
+         * kernel, whose doorbell::update() delta-notifies the dispatch
+         * SC_THREAD, which drains the queue.  A null doorbell means the kernel
+         * has already stopped — reject rather than block on a reply that will
+         * never come. */
+        if (!art->doorbell_) return FSS_SEND_NO_RECEIVER;
+        art->doorbell_->async_request_update();
 
         {
             std::unique_lock<std::mutex> lk(cm);
@@ -437,26 +470,40 @@ private:
         artefact       *owner = nullptr;
     };
 
-    /* Static receive callback for the fss/sim control port.
-     * self is sim_port *.  Dispatches lifecycle events:
-     *   EventCode 2 (Started) → start(): elaborate + run.
-     *   EventCode 5 (Stopped) → signal_stop(): stop without destroy.
-     * EventCode values from sim::EventCode.default_encoding in
-     * atoms/sim/EventCode.libsonnet; not emitted by fss_compile.py. */
+    /* sim::EventCode values (atoms/sim/EventCode.libsonnet default_encoding;
+     * not emitted as C constants by fss_compile.py, so mirrored here). */
+    enum : uint32_t {
+        SIM_BOUND       = 0, SIM_ELABORATED = 1, SIM_STARTED  = 2,
+        SIM_PAUSED      = 3, SIM_RESUMED    = 4, SIM_STOPPED  = 5,
+        SIM_ADVANCETIME = 6, SIM_EVENTBOUNDARY = 7,
+    };
+
+    /* Packed wire view of the sim::event carrier's leading field.  We recognise
+     * FSS_SIM_ID, so we own the layout (the in-proc analogue of the TLM Path-1
+     * fast cast): read EventCode by name instead of a memcpy at a magic offset.
+     * Packed so the access is byte-safe over the producer's unaligned buffer. */
+    struct __attribute__((packed)) sim_event_view {
+        uint32_t event_code;   /* sim::EventCode @0 (uint .size 4) */
+    };
+    static_assert(offsetof(sim_event_view, event_code) == 0,
+                  "sim::EventCode must be at byte_offset 0");
+
+    /* Static receive callback for the fss/sim control port (self is sim_port *).
+     * Dispatches lifecycle events: Started → start() (elaborate + run);
+     * Stopped → signal_stop() (stop without destroy).  Other codes are ignored
+     * for now (the bind/elaborate/time-advance events are not driven here). */
     static int sim_receive(void *self, fss_carrier_t *carrier)
     {
         auto *sp = static_cast<sim_port *>(self);
         if (!sp || !sp->owner || !carrier) return FSS_SEND_NO_RECEIVER;
         if (carrier->id != FSS_SIM_ID || !carrier->data_ptr) return FSS_SEND_NO_RECEIVER;
 
-        uint32_t code = 0;
-        /* EventCode is at byte_offset 0, size 4 (see core_protocols/sim-events/event.jsonnet). */
-        std::memcpy(&code, static_cast<uint8_t *>(carrier->data_ptr), sizeof(code));
-
-        if (code == 2)      /* sim::EventCode::Started */
-            sp->owner->start();
-        else if (code == 5) /* sim::EventCode::Stopped */
-            sp->owner->signal_stop();
+        const auto *ev = static_cast<const sim_event_view *>(carrier->data_ptr);
+        switch (ev->event_code) {
+        case SIM_STARTED: sp->owner->start();       break;
+        case SIM_STOPPED: sp->owner->signal_stop(); break;
+        default:          /* not handled in v0.1 */ break;
+        }
         return FSS_SEND_OK;
     }
 
@@ -479,16 +526,25 @@ private:
         return cp->owner->apply_config(carrier);
     }
 
-    /* config::param_request field offsets (core_protocols/config/param_request.jsonnet,
-     * confirmed by the generated FSS_CONFIG_META): OpCode u32@0; ParamName
-     * (fss:local-ptr-nul, char*)@8; ParamValue (opaque, 40 bytes)@16;
-     * Status u32@56. */
-    enum : uint32_t {
-        CFG_OFF_OPCODE     = 0,
-        CFG_OFF_PARAM_NAME = 8,
-        CFG_OFF_PARAM_VALUE= 16,
-        CFG_OFF_STATUS     = 56,
+    /* Packed wire view of config::param_request (param_request.jsonnet,
+     * confirmed against the generated FSS_CONFIG_META): OpCode u32@0; ParamName
+     * (fss:local-ptr-nul, char*)@8; ParamValue (opaque, 40 bytes)@16; Status
+     * u32@56.  As with sim_event_view we recognise FSS_CONFIG_ID and own the
+     * layout — named-field access, no memcpy.  Packed for the unaligned buffer;
+     * static_asserts pin the offsets to the meta. */
+    struct __attribute__((packed)) config_request_view {
+        uint32_t    opcode;          /* @0  config::OpCode                  */
+        uint32_t    _pad0;           /* @4  (ParamName is 8-byte aligned @8) */
+        const char *param_name;      /* @8  fss:local-ptr-nul                */
+        uint64_t    param_value;     /* @16 ParamValue (v0.1: leading LE int) */
+        uint8_t     _rest[40 - 8];   /* @24 remainder of the 40-byte ParamValue */
+        int32_t     status;          /* @56 config::Status (written back)     */
     };
+    static_assert(offsetof(config_request_view, opcode)     ==  0, "OpCode@0");
+    static_assert(offsetof(config_request_view, param_name) ==  8, "ParamName@8");
+    static_assert(offsetof(config_request_view, param_value)== 16, "ParamValue@16");
+    static_assert(offsetof(config_request_view, status)     == 56, "Status@56");
+
     enum : uint32_t { CFG_OP_GET = 0, CFG_OP_SET = 1, CFG_OP_DESCRIBE = 2 };
     enum : int32_t  { CFG_OK = 0, CFG_NOT_FOUND = 1, CFG_TYPE_MISMATCH = 2, CFG_READ_ONLY = 3 };
 
@@ -497,33 +553,25 @@ private:
      * typed config::ParamValue is deferred in the spec.  Writes Status back. */
     int apply_config(fss_carrier_t *carrier)
     {
-        auto    *data   = static_cast<uint8_t *>(carrier->data_ptr);
-        uint32_t opcode = 0;
-        std::memcpy(&opcode, data + CFG_OFF_OPCODE, sizeof(opcode));
-
-        /* ParamName is a NUL-terminated string pointer (in-process local-ptr). */
-        const char *pname = nullptr;
-        std::memcpy(&pname, data + CFG_OFF_PARAM_NAME, sizeof(pname));
+        auto *req = static_cast<config_request_view *>(carrier->data_ptr);
 
         int32_t status = CFG_OK;
-        if (opcode != CFG_OP_SET || !pname || !broker_if_) {
+        if (req->opcode != CFG_OP_SET || !req->param_name || !broker_if_) {
             status = CFG_NOT_FOUND;   /* only Set is implemented in v0.1 */
         } else {
             /* Parameter name is relative to the model; CCI names are
              * hierarchical under the top module's name. */
-            std::string full = std::string(name_) + "." + pname;
-            uint64_t    value = 0;
-            std::memcpy(&value, data + CFG_OFF_PARAM_VALUE, sizeof(value)); /* LE int */
+            std::string full = std::string(name_) + "." + req->param_name;
 
             cci::cci_param_untyped_handle h =
                 broker_if_->get_param_handle(full, cci::cci_originator("fss/config"));
             if (!h.is_valid())
                 status = CFG_NOT_FOUND;
             else
-                h.set_cci_value(cci::cci_value(static_cast<sc_dt::int64>(value)));
+                h.set_cci_value(cci::cci_value(static_cast<sc_dt::int64>(req->param_value)));
         }
 
-        std::memcpy(data + CFG_OFF_STATUS, &status, sizeof(status));
+        req->status = status;
         return FSS_SEND_OK;
     }
 
@@ -532,42 +580,65 @@ private:
      * run() if it is still parked in the bind window. */
     void signal_stop()
     {
-        /* Hold mu_ across the work_event_ notify: ~wrapper_hub clears
-         * work_event_ under the same lock immediately before the event is
-         * destroyed, so this can never notify a dangling event. */
+        /* Hold mu_ across the doorbell ring: ~wrapper_hub clears doorbell_ under
+         * the same lock immediately before the channel is destroyed, so this
+         * can never ring a dangling doorbell. */
         std::lock_guard<std::mutex> lk(mu_);
         stop_flag_.store(true, std::memory_order_release);
         started_ = true;   /* unblock run() if still parked in the bind window */
         start_cv_.notify_all();
-        if (work_event_)
-            work_event_->notify(sc_core::SC_ZERO_TIME);
+        if (doorbell_)
+            doorbell_->async_request_update();
     }
 
     /* --- kernel thread ---------------------------------------------------- */
 
-    /* Small sc_module that owns the dispatch + keep-alive SC_THREADs and
-     * the shared sc_event.  Constructed in run() alongside Module top. */
+    /* Cross-thread doorbell.  A foreign (host) thread must NOT touch a kernel
+     * sc_event — immediate/delta notification is not thread-safe.  The one
+     * sanctioned cross-thread entry point is sc_prim_channel::async_request_update():
+     * the host pushes a request (or sets stop_flag_) then rings the doorbell;
+     * the kernel wakes and runs update() ON THE KERNEL THREAD, which delta-
+     * notifies the dispatch thread's work_event (legal in the update phase).
+     *
+     * Attached as a SUSPENDING channel (async_attach_suspending, in the ctor):
+     * at event starvation the kernel OS-blocks on the registry's suspend
+     * semaphore waiting for the next ring, instead of falling out of sc_start.
+     * That is what lets us run the kernel on a bare sc_start() with no keep-
+     * alive spin — the host's ring is what advances it. */
+    struct doorbell : sc_core::sc_prim_channel {
+        sc_core::sc_event *evt;   /* the dispatch thread's work_event */
+        explicit doorbell(sc_core::sc_event *e)
+            : sc_core::sc_prim_channel("_fss_doorbell"), evt(e)
+        {
+            async_attach_suspending();   /* OS-block on starvation; wake on ring */
+        }
+        void update() override          /* kernel thread, update phase */
+        { evt->notify(sc_core::SC_ZERO_TIME); }
+    };
+
+    /* Small sc_module that owns the dispatch SC_THREAD, its work_event, and the
+     * cross-thread doorbell.  Constructed in run() alongside Module top. */
     struct wrapper_hub : sc_core::sc_module {
         sc_core::sc_event   work_event;
         artefact           *owner;
+        doorbell            bell;   /* declared after work_event: built last */
 
         explicit wrapper_hub(sc_core::sc_module_name n, artefact *a)
-            : sc_core::sc_module(n), owner(a)
+            : sc_core::sc_module(n), owner(a), bell(&work_event)
         {
             SC_THREAD(dispatch_thread);
-            SC_THREAD(keep_alive_thread);
         }
 
-        /* work_event_ aliases this->work_event, which lives on the kernel
-         * thread's stack (run()).  When the kernel thread leaves run() — normal
-         * stop or exception unwind — the hub is destroyed.  Clear the alias
-         * under owner->mu_ before work_event itself is destroyed, so a
-         * concurrent signal_stop() (e.g. from fss_destroy after the kernel has
-         * already stopped) can never notify a destroyed event. */
+        /* owner->doorbell_ aliases &bell, which lives on the kernel thread's
+         * stack (run()).  When the kernel thread leaves run() — normal stop or
+         * exception unwind — the hub (and bell) are destroyed.  Clear the alias
+         * under owner->mu_ before that, so a concurrent signal_stop() (e.g. from
+         * fss_destroy after the kernel has already stopped) can never ring a
+         * destroyed doorbell. */
         ~wrapper_hub() override
         {
             std::lock_guard<std::mutex> lk(owner->mu_);
-            owner->work_event_ = nullptr;
+            owner->doorbell_ = nullptr;
         }
 
         void dispatch_thread()
@@ -587,7 +658,16 @@ private:
                 }
                 for (auto &r : local) {
                     sc_core::sc_time delay = sc_core::SC_ZERO_TIME;
+                    /* A b_transport may wait() (loosely-timed models annotate
+                     * delay, but some consume real sim time).  Bracket it in
+                     * sc_unsuspendable/sc_suspendable so that if the kernel is
+                     * otherwise suspended (e.g. a peer holding it under
+                     * sc_suspend_all), this in-flight transaction's waits still
+                     * advance time to completion rather than deadlocking.  Same
+                     * idiom as qbox's runonsysc around its run_on_sysc job. */
+                    sc_core::sc_unsuspendable();
                     r.fw_if->b_transport(*r.gp, delay);
+                    sc_core::sc_suspendable();
                     {
                         std::lock_guard<std::mutex> lk(*r.mu);
                         *r.done = true;
@@ -595,14 +675,6 @@ private:
                     r.cv->notify_all();
                 }
             }
-        }
-
-        void keep_alive_thread()
-        {
-            while (!owner->stop_flag_.load(std::memory_order_acquire)) {
-                wait(sc_core::sc_time(1, sc_core::SC_MS));
-            }
-            work_event.notify(sc_core::SC_ZERO_TIME);
         }
     };
 
@@ -648,12 +720,14 @@ private:
             Module top(name_.c_str());   /* first sc_module → implicitly creates our simcontext */
 
             wrapper_hub hub("_fss_hub", this);
-            work_event_ = &hub.work_event;
 
-            /* Bind window: publish top_, signal host.  Do NOT elaborate yet. */
+            /* Bind window: publish top_ and the doorbell, signal host.  Do NOT
+             * elaborate yet.  doorbell_ is set under mu_ so signal_stop() and
+             * ~wrapper_hub serialise against it. */
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 top_         = &top;
+                doorbell_    = &hub.bell;
                 constructed_ = true;
             }
             construct_cv_.notify_all();
@@ -696,9 +770,9 @@ private:
 
     std::string                 name_;
 
-    /* Set in run() before constructed_ is set; read-only afterwards. */
+    /* Set in run() before constructed_ is set; cleared by ~wrapper_hub. */
     Module                     *top_        = nullptr;
-    sc_core::sc_event          *work_event_ = nullptr;
+    doorbell                   *doorbell_   = nullptr;   /* cross-thread kernel poke */
     cci::cci_broker_if         *broker_if_  = nullptr;   /* for fss/config */
 
     /* Shared dispatch queue (host thread pushes, kernel thread drains). */
