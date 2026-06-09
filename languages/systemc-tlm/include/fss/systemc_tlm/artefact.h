@@ -357,6 +357,23 @@ private:
         fss_meta_cache_t            *cache = nullptr;    /* (id,qname)→offset, foreign carriers */
     };
 
+    /* Is the carrier's txn::Data field carried INLINE (layout "") rather than as
+     * an fss:local-ptr?  The TLM GP carrier passes Data by pointer (the slot
+     * holds the payload's address); can::frame carries ≤8 inline bytes (the slot
+     * IS the payload).  Read the layout from the meta so endpoint_receive aliases
+     * the payload the right way.  Not found → treat as pointer (the TLM default). */
+    static bool data_is_inline(const void *meta, uint64_t meta_size)
+    {
+        int n = fss_meta_field_count(meta, meta_size);
+        for (int i = 0; i < n; ++i) {
+            fss_meta_field_t f;
+            if (!fss_meta_field_at(meta, meta_size, i, &f)) break;
+            if (std::strcmp(f.qname, "txn::Data") == 0)
+                return f.layout[0] == '\0';
+        }
+        return false;
+    }
+
     /* Static receive callback (fss_carrier_fn): self is endpoint_entry *.
      * Returns FSS_SEND_OK once dispatched, or a reason if rejected. */
     static int endpoint_receive(void *self, fss_carrier_t *carrier)
@@ -410,7 +427,16 @@ private:
             std::memcpy(&command, data + off_cmd,  sizeof(command));
             std::memcpy(&address, data + off_addr, sizeof(address));
             std::memcpy(&length,  data + off_len,  sizeof(length));
-            std::memcpy(&payload, data + off_data, sizeof(payload));
+            /* txn::Data is carried either BY POINTER (fss:local-ptr — the TLM GP
+             * carrier: the slot holds the payload's address) or INLINE (e.g.
+             * can::frame: classic CAN ≤8 bytes, the slot IS the payload).  The
+             * meta says which (the field's layout); alias accordingly — no copy
+             * either way.  Without this, an inline payload would be misread as a
+             * pointer and dereferenced. */
+            if (data_is_inline(m, ml))
+                payload = data + off_data;
+            else
+                std::memcpy(&payload, data + off_data, sizeof(payload));
 
             local.set_command(static_cast<tlm::tlm_command>(command)); /* 0/1/2 map exactly */
             local.set_address(address);

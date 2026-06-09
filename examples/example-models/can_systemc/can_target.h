@@ -28,7 +28,10 @@ SC_MODULE(can_target) {
     uint8_t  last_dlc   = 0;
     uint64_t rx_count   = 0;
 
-    SC_CTOR(can_target) : socket("socket") {
+    /* The TLM target socket is named "can_rx" — the CAN receive port — so an FSS
+     * wrapper exposes the same inbound endpoint name as the Rust/FMI CAN targets.
+     * The C++ member stays `socket`, so the standalone harness is unaffected. */
+    SC_CTOR(can_target) : socket("can_rx") {
         socket.register_b_transport(this, &can_target::b_transport);
     }
 

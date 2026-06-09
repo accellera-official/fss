@@ -62,6 +62,10 @@ endif()
 # Rust artefact federation: C host -> inproc -> Rust CAN target.
 add_subdirectory(fss_can_inproc_to_rust)
 
+# SystemC artefact federation: C host -> inproc -> SystemC CAN target (verifies
+# the SC CAN device + the binding's inline-txn::Data mapping).
+add_subdirectory(fss_can_inproc_to_systemc)
+
 # Python receiver federation: forked sender -> SHM -> Python CAN target.
 add_subdirectory(fss_can_shm_to_python)
 
