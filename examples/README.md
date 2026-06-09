@@ -117,11 +117,13 @@ emits one ctest per `(hop1 × hop2 × device)`:
 - **device**: SystemC / Rust / FMI / Python (the four-language CAN corpus, every
   one a `dlopen`'d artefact).
 
-Each combination skips cleanly if its transport or toolchain is absent. One
-documented gap: the **SystemC** device maps `can::frame` via the carrier *meta*,
-but SHM v0.1 ferries only `id` + flat bytes (inproc preserves the live carrier,
-zenoh serialises the meta), so `sc` rows on an `shm` hop are skipped until SHM
-carries meta. Rust/FMI/Python parse the raw bytes, so they run over every hop.
+Each combination skips cleanly if its transport or toolchain is absent. Every
+device runs over every hop: the **SystemC** device maps `can::frame` via the
+carrier *meta*, and all three transports carry it — inproc preserves the live
+carrier, zenoh serialises it into the frame, and SHM publishes it once per id
+into a shared meta table (free per-frame thereafter). (A by-*pointer* TLM
+payload over SHM still awaits the deferred pointer-serialisation work; the
+`can::frame` here is inline, so it is unaffected.)
 
 Test names are `platform_can_<hop1>_<hop2>_<device>` (e.g.
 `platform_can_zenoh_zenoh_sc` — a 3-process run with the device on the far end).

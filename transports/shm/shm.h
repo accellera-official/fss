@@ -7,8 +7,11 @@
  * can instantiate an artefact via open() — the universal "instantiate + connect
  * a node here" verb — hosting it in THIS (the receiver's) process; across the
  * boundary it bridges to a PEER PROCESS over a POSIX shared-memory segment +
- * named-semaphore doorbell, moving only atom BYTES (docs/design/shm-transport.md
- * §1).  (The in-proc transport instead loads both peers in one process.)
+ * named-semaphore doorbell.  Per frame it moves the carrier id + flat data
+ * bytes; the carrier META (per-type, keyed by id) is published ONCE into a
+ * shared table in the segment and reused, so a conformant carrier (id + meta +
+ * data) is delivered at no per-frame meta cost (docs/design/shm-transport.md §1).
+ * (The in-proc transport instead loads both peers in one process.)
  *
  * v0.1 scope (docs/design/shm-transport.md §6): INLINE carriers only (e.g.
  * can::frame, 16 bytes), SPSC, one directed channel per transport instance,

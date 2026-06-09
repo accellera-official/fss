@@ -27,6 +27,17 @@ across the boundary.  (And ownership is one-directional — the initiator owns
 the payload; a target never frees it — so the destructor, the GP's only
 virtual, never fires on a crossed payload either.)
 
+**Carrying the meta (conformance).**  A carrier is `id + meta + data`, and the
+receiver's resolve-by-meta path needs the meta — so SHM must carry it, not just
+the data, to be conformant.  But the meta is per-carrier-*type* (keyed by id),
+not per-frame, so it is published **once** by the first sender of each id into a
+small shared **meta table** in the segment (`meta_entry_t[]` keyed by id) and
+reused for every subsequent frame.  The per-frame cost stays `{id, data}`; the
+reader resolves the id to the published meta and delivers a conformant
+`fss_carrier_t` (meta_ptr into the mapped table).  This is what lets a
+meta-driven receiver — the SystemC binding mapping `can::frame` onto
+`b_transport` — work across SHM, exactly as over in-proc and zenoh.
+
 **Compile-time guard.**  A type a model hands to the SHM path as a carrier
 backing MUST be memcpy-safe.  The SHM-facing API `static_assert`s
 `std::is_trivially_copyable_v<T> && std::is_standard_layout_v<T>` — this fails
@@ -99,21 +110,31 @@ in the SHM header without changing the rest of the transport.
 ```
  ┌─────────────────────────────────────────────────────────┐
  │  shm_header_t  (64 bytes, cache-line aligned)            │
- │    magic     u32   0x46535348  ("FSSH")                  │
- │    version   u32   1                                      │
- │    ring_size u32   power-of-two slot count               │
- │    _pad      u32                                          │
- │    head      u64   (writer increments; reader reads)     │
- │    tail      u64   (reader increments; writer reads)     │
- │    _pad2     u8[32]                                       │
+ │    magic      u32   0x46535348  ("FSSH")                 │
+ │    version    u32   3                                     │
+ │    ring_size  u32   power-of-two slot count              │
+ │    meta_count u32   published meta entries (sender-side)  │
+ │    head/tail            u64 ×2  (request ring cursors)    │
+ │    reply_head/reply_tail u64 ×2 (reply ring, round-trip)  │
+ │    _pad2      u8[16]                                       │
  ├─────────────────────────────────────────────────────────┤
- │  slot_t [ring_size]                                      │
+ │  slot_t [ring_size]            (request ring)            │
  │    carrier_id  u64                                        │
  │    data_size   u32                                        │
- │    _pad        u32                                        │
+ │    status      i32   (reply ring: receiver's return code) │
  │    data        u8[SLOT_DATA_CAP]   (e.g. 64 bytes)       │
+ ├─────────────────────────────────────────────────────────┤
+ │  slot_t [ring_size]            (reply ring; round-trip)  │
+ ├─────────────────────────────────────────────────────────┤
+ │  meta_entry_t [FSS_SHM_META_TYPES]   (published meta)    │
+ │    id     u64   carrier id (0 = empty)                    │
+ │    size   u32   meta byte count                           │
+ │    bytes  u8[FSS_SHM_META_BYTES]   canonical CBOR meta    │
  └─────────────────────────────────────────────────────────┘
 ```
+
+(v2 added the optional reply ring for synchronous round-trips; v3 added the
+published-meta table so the carrier's meta crosses — see §1.)
 
 `SLOT_DATA_CAP` = 64 bytes for v0.1 (covers `can::frame`'s 16-byte region with
 room; future: configurable at segment-creation time).
@@ -219,7 +240,8 @@ loop:
         c.id        = slot[idx].carrier_id
         c.data_ptr  = slot[idx].data       // points into SHM — valid for duration of receive call
         c.data_size = slot[idx].data_size
-        c.meta_ptr  = NULL; c.meta_size = 0
+        c.meta_ptr  = resolve_meta(c.id)   // published-meta table (§1); NULL if sender carried none
+        c.meta_size = (size from the table)
     tail++ (atomic store, release)
     sem_post(sem_empty)              // free the slot
     bound_endpoint->receive(bound_endpoint->self, &c)

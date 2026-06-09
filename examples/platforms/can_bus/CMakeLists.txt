@@ -69,18 +69,14 @@ set(_HOP2_KINDS ${_HOP_KINDS})   # one-way hops    (inproc / shm one-way / zenoh
 foreach(h1 ${_HOP1_KINDS})
     foreach(h2 ${_HOP2_KINDS})
         # The SystemC device's generic binding maps a can::frame onto b_transport
-        # USING THE CARRIER META.  inproc preserves the live carrier and zenoh
-        # serialises the meta into the wire frame, but SHM v0.1 ferries only the
-        # id + flat data bytes (no meta) — so a meta-dependent SC device cannot
-        # receive across an SHM hop (rust/fmi parse the raw bytes, so they can).
-        # Skip those combos until SHM carries meta (the deferred "SHM-TLM" work).
+        # USING THE CARRIER META.  Every transport now carries the meta — inproc
+        # preserves the live carrier, zenoh serialises it into the frame, and SHM
+        # publishes it once per id into its shared meta table — so the SC device
+        # runs over every hop (can::frame carries txn::Data inline; the deferred
+        # pointer-payload work is only needed for by-pointer TLM carriers).
         if(TARGET fss_can_target_systemc)
-            if(h1 STREQUAL "shm" OR h2 STREQUAL "shm")
-                message(STATUS "platform_can_${h1}_${h2}_sc skipped — SHM v0.1 carries no meta (SC device needs it)")
-            else()
-                _can_bus_add_test(${h1} ${h2} sc fss_can_target_systemc
-                    "$<TARGET_FILE:fss_can_target_systemc>")
-            endif()
+            _can_bus_add_test(${h1} ${h2} sc fss_can_target_systemc
+                "$<TARGET_FILE:fss_can_target_systemc>")
         else()
             message(STATUS "platform_can_${h1}_${h2}_sc skipped — fss_can_target_systemc not built")
         endif()

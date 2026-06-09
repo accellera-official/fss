@@ -7,6 +7,10 @@
  * POSIX semaphores as the doorbell.  Only atom BYTES cross the boundary — the
  * carrier's flat data region is memcpy'd into a shared ring slot and the peer
  * is signalled; no C/C++ object, no pointer, ever crosses (design §1).  The
+ * carrier META travels too, but amortised: it is per-carrier-TYPE (keyed by id),
+ * so the first sender of each id publishes it once into a shared meta table and
+ * every later frame is just id + flat bytes — a conformant carrier (id + meta +
+ * data) at no per-frame meta cost.  The
  * data copy is therefore a flat memcpy of a trivially-copyable region; a model
  * that hands the SHM path a non-memcpy-safe type (e.g. tlm_generic_payload,
  * whose virtual dtor makes it non-trivially-copyable) is rejected at the
@@ -41,21 +45,38 @@
 /* ── segment layout (design §3) ───────────────────────────────────────────── */
 
 #define FSS_SHM_MAGIC      0x46535348u   /* "FSSH" */
-#define FSS_SHM_VERSION    2u             /* v2: optional synchronous reply ring */
+#define FSS_SHM_VERSION    3u             /* v3: + a published-meta table (carry the carrier meta) */
 #define FSS_SHM_RING_SIZE  256u          /* default slot count (power of two)   */
 #define SLOT_DATA_CAP      64u           /* per-slot inline data capacity       */
 
+/* Published-meta table (design: a carrier IS id + meta + data, so SHM must
+ * carry the meta to be conformant — see docs/spec/01-carrier.md).  But the meta
+ * is per-carrier-TYPE (keyed by id), not per-frame, so it is published ONCE into
+ * this shared region by the first sender of each id and reused thereafter — the
+ * per-frame cost stays id + flat bytes.  Sized for a handful of carrier types on
+ * a v0.1 SPSC channel; FSS_SHM_META_BYTES comfortably holds e.g. the can::frame
+ * meta (~412 B). */
+#define FSS_SHM_META_TYPES 8u
+#define FSS_SHM_META_BYTES 1024u
+
 typedef struct {
     uint32_t magic;       /* 0x46535348 */
-    uint32_t version;     /* 2 */
+    uint32_t version;     /* 3 */
     uint32_t ring_size;   /* slot count (each ring) */
-    uint32_t _pad;
+    uint32_t meta_count;  /* published meta entries (writer: the request sender) */
     uint64_t head;        /* request ring: writer increments; reader reads */
     uint64_t tail;        /* request ring: reader increments; writer reads */
     uint64_t reply_head;  /* reply ring: reader (receiver) increments       */
     uint64_t reply_tail;  /* reply ring: writer (sender) increments         */
     uint8_t  _pad2[16];   /* round the header to 64 bytes */
 } shm_header_t;
+
+/* One published carrier meta, addressed by carrier id. */
+typedef struct {
+    uint64_t id;                          /* carrier id (0 = empty)    */
+    uint32_t size;                        /* meta byte count           */
+    uint8_t  bytes[FSS_SHM_META_BYTES];   /* canonical CBOR meta       */
+} meta_entry_t;
 
 /* A request slot carries the carrier id + flat data bytes.  On the REPLY ring
  * the same struct also carries the receiver's status: a round-trip send writes
@@ -93,6 +114,7 @@ typedef struct {
     shm_header_t    *hdr;
     slot_t          *slots;        /* request ring */
     slot_t          *reply_slots;  /* reply ring (round_trip only) */
+    meta_entry_t    *metas;        /* published-meta table (after the rings) */
 
     sem_t           *sem_empty;    /* free request slots the writer may fill */
     sem_t           *sem_full;     /* ready request slots the reader may consume */
@@ -137,6 +159,45 @@ static void make_names(shm_state *s, const char *channel)
     snprintf(s->sem_reply_full_name,  sizeof(s->sem_reply_full_name),  "/fss_sem_%s_rf", channel);
 }
 
+/* ── published-meta table ─────────────────────────────────────────────────── */
+
+/* Sender side: ensure the carrier's meta is published once for its id.  Scans
+ * the (small) table; if absent and there is room, appends the entry and bumps
+ * meta_count with a release store so the reader, which loads meta_count with
+ * acquire, sees fully-written bytes.  Single writer (the request sender), so no
+ * lock is needed.  A carrier with no meta, or an over-size meta, publishes
+ * nothing (the reader then delivers meta_ptr=NULL, as before). */
+static void shm_publish_meta(shm_state *s, const fss_carrier_t *carrier)
+{
+    if (!carrier->meta_ptr || !carrier->meta_size) return;
+    if (carrier->meta_size > FSS_SHM_META_BYTES) return;
+
+    uint32_t n = atomic_load_explicit((_Atomic uint32_t *)&s->hdr->meta_count,
+                                      memory_order_acquire);
+    for (uint32_t i = 0; i < n; i++)
+        if (s->metas[i].id == carrier->id) return;   /* already published */
+    if (n >= FSS_SHM_META_TYPES) return;              /* table full */
+
+    s->metas[n].size = (uint32_t)carrier->meta_size;
+    memcpy(s->metas[n].bytes, carrier->meta_ptr, carrier->meta_size);
+    s->metas[n].id = carrier->id;
+    atomic_store_explicit((_Atomic uint32_t *)&s->hdr->meta_count, n + 1,
+                          memory_order_release);
+}
+
+/* Reader side: resolve an id to its published meta (bytes live in the mapped
+ * segment, valid for the receive call's duration).  Returns NULL if unpublished. */
+static const uint8_t *shm_resolve_meta(shm_state *s, uint64_t id, uint32_t *size_out)
+{
+    uint32_t n = atomic_load_explicit((_Atomic uint32_t *)&s->hdr->meta_count,
+                                      memory_order_acquire);
+    for (uint32_t i = 0; i < n; i++) {
+        if (s->metas[i].id == id) { *size_out = s->metas[i].size; return s->metas[i].bytes; }
+    }
+    *size_out = 0;
+    return NULL;
+}
+
 /* ── ring write (design §4: shm_send_fn / send_to share this) ─────────────── */
 
 static int shm_write_slot(shm_state *s, fss_carrier_t *carrier)
@@ -148,6 +209,10 @@ static int shm_write_slot(shm_state *s, fss_carrier_t *carrier)
                 (unsigned long long)carrier->data_size, SLOT_DATA_CAP);
         return 3;   /* non-zero, distinct from the standard FSS_SEND_* codes */
     }
+
+    /* Carry the carrier meta (conformance): publish it once for this id; every
+     * subsequent frame is just id + flat bytes. */
+    shm_publish_meta(s, carrier);
 
     if (sem_wait(s->sem_empty) < 0)            /* block if the ring is full */
         return FSS_SEND_UNBOUND;
@@ -240,8 +305,12 @@ static void *shm_reader(void *arg)
         c.id        = slot->carrier_id;
         c.data_ptr  = slot->data;
         c.data_size = slot->data_size;
-        c.meta_ptr  = NULL;
-        c.meta_size = 0;
+        /* Attach the published meta for this id (NULL if the sender carried
+         * none) — so a meta-driven receiver (e.g. the SystemC binding) can map
+         * the carrier, the same as in-proc / zenoh. */
+        uint32_t meta_sz = 0;
+        c.meta_ptr  = (void *)shm_resolve_meta(s, slot->carrier_id, &meta_sz);
+        c.meta_size = meta_sz;
 
         int status = FSS_SEND_NO_RECEIVER;
         if (s->sink && s->sink->receive)
@@ -279,9 +348,12 @@ static int shm_setup(shm_state *s, const char *channel, int is_creator, int roun
     make_names(s, channel);
     s->is_creator = is_creator;
     s->round_trip = round_trip;
-    /* One ring for one-way; a second (reply) ring of equal size for round-trip. */
+    /* One ring for one-way; a second (reply) ring of equal size for round-trip;
+     * plus the published-meta table at the tail of the segment. */
     size_t n_rings = round_trip ? 2u : 1u;
-    s->map_size   = sizeof(shm_header_t) + n_rings * (size_t)FSS_SHM_RING_SIZE * sizeof(slot_t);
+    s->map_size   = sizeof(shm_header_t)
+                  + n_rings * (size_t)FSS_SHM_RING_SIZE * sizeof(slot_t)
+                  + (size_t)FSS_SHM_META_TYPES * sizeof(meta_entry_t);
 
     int fd;
     if (is_creator) {
@@ -323,6 +395,8 @@ static int shm_setup(shm_state *s, const char *channel, int is_creator, int roun
     s->slots = (slot_t *)((uint8_t *)s->map + sizeof(shm_header_t));
     /* Reply ring (round_trip): immediately after the request ring. */
     s->reply_slots = round_trip ? &s->slots[FSS_SHM_RING_SIZE] : NULL;
+    /* Published-meta table: immediately after the ring(s). */
+    s->metas = (meta_entry_t *)&s->slots[n_rings * FSS_SHM_RING_SIZE];
 
     if (is_creator) {
         /* Initialise the header (magic published LAST, below) and create the
