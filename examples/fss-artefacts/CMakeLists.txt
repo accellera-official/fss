@@ -12,6 +12,9 @@ else()
     message(STATUS "examples/fss-artefacts/fss_minimal_echo skipped — fss_inproc not built")
 endif()
 
+# Language-neutral CAN controller (can::frame relay) — the platform's bridge.
+add_subdirectory(fss_can_controller)
+
 # SystemC artefacts: wrap the example-models SystemC TLM building blocks.
 if(FSS_FETCH_SYSTEMC OR TARGET systemc)
     add_subdirectory(fss_spi_memory_systemc)      # target (4 KiB RAM)
