@@ -154,13 +154,17 @@ static void bind_locator(int kind, const char *shm, const char *zkey, const char
     else               snprintf(out, n, "%s", zkey);
 }
 
-/* Client-side create: shm attach races the creator, so retry; zenoh connects
- * and discovers asynchronously, so create once and let a settle delay cover it. */
-static fss_transport_t *create_client(transport_lib *lib, int kind, const char *cfg)
+/* Create a transport, retrying transient failures (NULL): shm attach races the
+ * creator; a zenoh session can briefly fail to bind a just-freed port under heavy
+ * parallel load.  inproc never fails, so it is created once. */
+static fss_transport_t *create_retry(transport_lib *lib, int kind, const char *cfg)
 {
-    if (kind != K_SHM) return lib->create(cfg);
+    if (kind == K_INPROC) return lib->create(cfg);
+    /* shm attach races the creator; a zenoh session may transiently fail to bind
+     * a just-freed port (TIME_WAIT) under heavy parallel load — retry both. */
+    int tries = (kind == K_SHM) ? 400 : 40;
     fss_transport_t *t = NULL;
-    for (int i = 0; i < 400 && !t; i++) { t = lib->create(cfg); if (!t) msleep(5); }
+    for (int i = 0; i < tries && !t; i++) { t = lib->create(cfg); if (!t) msleep(5); }
     return t;
 }
 
@@ -206,7 +210,7 @@ static int run_device_child(int hop2_kind, const char *hop2_plugin, const char *
     if (load_transport(hop2_plugin, &lib)) _exit(1);
     char cfg[256];
     server_config(hop2_kind, 0, nm->shm_h2, nm->zkey_h2, nm->zep_h2, cfg, sizeof(cfg));
-    fss_transport_t *t = lib.create(cfg);
+    fss_transport_t *t = create_retry(&lib, hop2_kind, cfg);
     if (!t) { fprintf(stderr, "[FAIL] device child: create(%s)\n", cfg); _exit(1); }
 
     char opend[600]; snprintf(opend, sizeof(opend), "dev=%s", device);
@@ -246,7 +250,7 @@ static int run_controller_child(int hop1_kind, const char *hop1_plugin,
     if (load_transport(hop1_plugin, &l1)) _exit(1);
     char cfg1[256];
     server_config(hop1_kind, 1, nm->shm_h1, nm->zkey_h1, nm->zep_h1, cfg1, sizeof(cfg1));
-    fss_transport_t *t1 = l1.create(cfg1);
+    fss_transport_t *t1 = create_retry(&l1, hop1_kind, cfg1);
     if (!t1) { fprintf(stderr, "[FAIL] ctrl child: create(%s)\n", cfg1); _exit(1); }
 
     char openc[600]; snprintf(openc, sizeof(openc), "ctrl=%s", controller);
@@ -275,7 +279,7 @@ static int run_controller_child(int hop1_kind, const char *hop1_plugin,
         if (load_transport(hop2_plugin, &l2)) _exit(1);
         char cfg2[256];
         client_config(hop2_kind, 0, nm->shm_h2, nm->zkey_h2, nm->zep_h2, cfg2, sizeof(cfg2));
-        t2 = create_client(&l2, hop2_kind, cfg2);
+        t2 = create_retry(&l2, hop2_kind, cfg2);
         if (!t2) { fprintf(stderr, "[FAIL] ctrl child: hop2 client create\n"); _exit(1); }
         char bl[128]; bind_locator(hop2_kind, nm->shm_h2, nm->zkey_h2, "can_rx", bl, sizeof(bl));
         if (hop2_kind == K_ZENOH) msleep(1000);  /* let the device subscriber match before any publish */
@@ -339,7 +343,10 @@ int main(int argc, char *argv[])
     snprintf(nm.shm_h2,  sizeof(nm.shm_h2),  "p%ld_h2", pid);
     snprintf(nm.zkey_h1, sizeof(nm.zkey_h1), "fss/p%ld/h1", pid);
     snprintf(nm.zkey_h2, sizeof(nm.zkey_h2), "fss/p%ld/h2", pid);
-    int port = 17000 + (int)(pid % 800) * 2;
+    /* Wide port window: the full matrix forks ~1k pids in a run, so a narrow
+     * modulus can alias two tests onto one port (a listener still in TIME_WAIT
+     * then fails).  %9000 spans 20000..38000, well past one run's pid range. */
+    int port = 20000 + (int)(pid % 9000) * 2;
     snprintf(nm.zep_h1, sizeof(nm.zep_h1), "tcp/127.0.0.1:%d", port);
     snprintf(nm.zep_h2, sizeof(nm.zep_h2), "tcp/127.0.0.1:%d", port + 1);
 
@@ -383,7 +390,7 @@ int main(int argc, char *argv[])
     } else {
         char cfg1[256];
         client_config(hop1_kind, 1, nm.shm_h1, nm.zkey_h1, nm.zep_h1, cfg1, sizeof(cfg1));
-        tu = create_client(&up, hop1_kind, cfg1);
+        tu = create_retry(&up, hop1_kind, cfg1);
     }
     if (!tu) { fprintf(stderr, "[FAIL] principle: hop1 transport create\n"); goto pdone; }
 
@@ -429,7 +436,7 @@ int main(int argc, char *argv[])
                 have_down = 1;
                 char cfg2[256];
                 client_config(hop2_kind, 0, nm.shm_h2, nm.zkey_h2, nm.zep_h2, cfg2, sizeof(cfg2));
-                td = create_client(&down, hop2_kind, cfg2);
+                td = create_retry(&down, hop2_kind, cfg2);
                 if (!td) { fprintf(stderr, "[FAIL] principle: hop2 client create\n"); goto pdone; }
                 char bl[128]; bind_locator(hop2_kind, nm.shm_h2, nm.zkey_h2, "can_rx", bl, sizeof(bl));
                 if (hop2_kind == K_ZENOH) msleep(1000);
@@ -455,8 +462,12 @@ int main(int argc, char *argv[])
     /* Final settle so any zenoh pub/sub or queryable match completes before the
      * initiator starts (an unmatched publish is silently dropped).  The
      * two-zenoh-hop case sets up two sessions across three processes. */
-    if (hop1_kind == K_ZENOH && hop2_kind == K_ZENOH)      msleep(900);
-    else if (hop1_kind == K_ZENOH || hop2_kind == K_ZENOH) msleep(500);
+    /* Margins sized for the FULL matrix at high -j: a one-way zenoh hop2 drops a
+     * publish issued before the device's subscriber has matched, and the
+     * autonomous initiator has no per-frame resend, so the subscriber must be
+     * live before Started.  Under heavy mixed load discovery is slower. */
+    if (hop1_kind == K_ZENOH && hop2_kind == K_ZENOH)      msleep(1500);
+    else if (hop1_kind == K_ZENOH || hop2_kind == K_ZENOH) msleep(900);
 
     /* Start the initiator — its kernel thread now autonomously emits N TX
      * writes.  Downstream nodes were started already (children start their own;
