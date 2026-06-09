@@ -6,9 +6,10 @@ the flat can::frame bytes directly (no meta needed, like the Rust target):
 id u32@0, dlc u16@6, data[0]@8.
 
 Contract expected by the loader:
-  fss_create(name)        -> device object
-  device.receive(data)    -> int status (0 = FSS_SEND_OK)
-  device.report()         -> optional teardown summary
+  fss_create(name)               -> device object
+  device.receive(carrier_id, data) -> int status (0 = FSS_SEND_OK)
+  device.report()                -> optional teardown summary
+(no endpoints() → the loader defaults to a single inbound "can_rx".)
 """
 import struct
 
@@ -26,7 +27,7 @@ class CanDevice:
         self.last_id = 0
         self.last_b0 = 0
 
-    def receive(self, data):
+    def receive(self, carrier_id, data):
         if len(data) >= 9:
             self.last_id = struct.unpack_from("<I", data, 0)[0]
             self.last_b0 = data[8]

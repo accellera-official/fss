@@ -48,3 +48,21 @@ if(TARGET fss_can_initiator_rust AND TARGET fss_can_controller_rust
     add_dependencies(fss_can_chain_sc
         fss_can_initiator_rust fss_can_controller_rust fss_can_target_rust)
 endif()
+
+# The faithful chain, all Python, over in-proc — three Python-loader artefacts
+# (initiator/controller/device) sharing one embedded interpreter.  Proves the
+# loader's outbound + start hook + the flat-TLM derive in Python.
+if(TARGET fss_can_initiator_python AND TARGET fss_can_controller_python
+   AND TARGET fss_can_target_python)
+    add_test(NAME fss_can_chain_python
+             COMMAND fss_can_chain_sc
+                     $<TARGET_FILE:fss_inproc>
+                     $<TARGET_FILE:fss_can_initiator_python>
+                     $<TARGET_FILE:fss_can_controller_python>
+                     $<TARGET_FILE:fss_can_target_python>)
+    set_tests_properties(fss_can_chain_python PROPERTIES
+        PASS_REGULAR_EXPRESSION "PYTHON CAN TARGET PASS: rx=16 last_id=0x100 last_b0=15"
+        TIMEOUT 60)
+    add_dependencies(fss_can_chain_sc
+        fss_can_initiator_python fss_can_controller_python fss_can_target_python)
+endif()

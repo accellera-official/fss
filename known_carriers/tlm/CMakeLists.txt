@@ -36,6 +36,22 @@ if(JSONNET_EXE AND PYTHON3_EXE)
     add_custom_target(fss-tlm-id-rs-gen DEPENDS ${_gen_rs})
     set(FSS_TLM_FLAT_RS ${_gen_rs} CACHE INTERNAL "Path to generated tlm_id.rs")
 
+    # Flat-form Python constants (tlm_flat.py) for a python-loader artefact.
+    # Emitted into a shared gen-py dir so one FSS_PY_GEN_DIR covers tlm + can.
+    set(_gen_py_dir ${CMAKE_BINARY_DIR}/gen-py)
+    set(_gen_py ${_gen_py_dir}/tlm_flat.py)
+    add_custom_command(
+        OUTPUT ${_gen_py}
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${_gen_py_dir}
+        COMMAND ${PYTHON3_EXE} ${CMAKE_SOURCE_DIR}/tools/fss_compile.py
+                --emit-py-flat FSS_TLM ${_tlm_shape} ${_gen_py}
+        DEPENDS ${_tlm_shape} ${CMAKE_SOURCE_DIR}/tools/fss_compile.py
+        COMMENT "Generating FSS_TLM flat Python constants from transaction.jsonnet"
+        VERBATIM)
+    add_custom_target(fss-tlm-id-py-gen DEPENDS ${_gen_py})
+    set(FSS_FLAT_PY_DIR ${_gen_py_dir} CACHE INTERNAL "Dir of generated flat-carrier Python constants")
+    set(FSS_TLM_FLAT_PY ${_gen_py} CACHE INTERNAL "Path to generated tlm_flat.py")
+
     add_library(fss-known-carrier-tlm INTERFACE)
     add_dependencies(fss-known-carrier-tlm fss-tlm-id-gen)
     target_include_directories(fss-known-carrier-tlm INTERFACE
