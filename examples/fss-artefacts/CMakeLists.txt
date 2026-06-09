@@ -31,12 +31,14 @@ else()
     message(STATUS "examples/fss-artefacts/fss_*_systemc skipped — set FSS_FETCH_SYSTEMC=ON")
 endif()
 
-# Rust cdylib FSS artefact: CAN rx target.
+# Rust cdylib FSS artefacts: CAN rx target + the faithful initiator + controller.
 find_program(CARGO_EXE cargo)
 if(CARGO_EXE)
     add_subdirectory(fss_can_target_rust)
+    add_subdirectory(fss_can_initiator_rust)    # CAN initiator (sends N flat-TLM TX-writes)
+    add_subdirectory(fss_can_controller_rust)   # CAN controller (flat-TLM -> derive -> can::frame)
 else()
-    message(STATUS "examples/fss-artefacts/fss_can_target_rust skipped — cargo not found")
+    message(STATUS "examples/fss-artefacts/fss_can_{target,initiator,controller}_rust skipped — cargo not found")
 endif()
 
 # FSS artefact wrapping the can_fmi can_target FMU (needs the fmi binding).

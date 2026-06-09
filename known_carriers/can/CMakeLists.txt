@@ -20,6 +20,20 @@ if(JSONNET_EXE AND PYTHON3_EXE)
         VERBATIM)
     add_custom_target(fss-can-id-gen DEPENDS ${_gen_hdr})
 
+    # Flat-form Rust constants (FSS_CAN_FLAT_ID / _FLAT_META / _OFF_*) for a
+    # non-C++ artefact that authors/consumes the can::frame carrier.
+    set(_gen_rs ${_gen_dir}/can_id.rs)
+    add_custom_command(
+        OUTPUT ${_gen_rs}
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${_gen_dir}
+        COMMAND ${PYTHON3_EXE} ${CMAKE_SOURCE_DIR}/tools/fss_compile.py
+                --emit-rust-flat FSS_CAN ${_can_shape} ${_gen_rs}
+        DEPENDS ${_can_shape} ${CMAKE_SOURCE_DIR}/tools/fss_compile.py
+        COMMENT "Generating FSS_CAN flat Rust constants from frame.jsonnet"
+        VERBATIM)
+    add_custom_target(fss-can-id-rs-gen DEPENDS ${_gen_rs})
+    set(FSS_CAN_FLAT_RS ${_gen_rs} CACHE INTERNAL "Path to generated can_id.rs")
+
     add_library(fss-known-carrier-can INTERFACE)
     add_dependencies(fss-known-carrier-can fss-can-id-gen)
     target_include_directories(fss-known-carrier-can INTERFACE

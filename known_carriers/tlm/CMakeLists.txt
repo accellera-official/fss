@@ -21,6 +21,21 @@ if(JSONNET_EXE AND PYTHON3_EXE)
 
     add_custom_target(fss-tlm-id-gen DEPENDS ${_gen_hdr})
 
+    # Flat-form Rust constants (FSS_TLM_FLAT_ID / _FLAT_META / _OFF_*) for a
+    # non-C++ artefact that authors/consumes the flat tlm::transaction carrier
+    # (the wire form a transport derives from the live GP — see fss_meta_flatten).
+    set(_gen_rs ${_gen_dir}/tlm_id.rs)
+    add_custom_command(
+        OUTPUT ${_gen_rs}
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${_gen_dir}
+        COMMAND ${PYTHON3_EXE} ${CMAKE_SOURCE_DIR}/tools/fss_compile.py
+                --emit-rust-flat FSS_TLM ${_tlm_shape} ${_gen_rs}
+        DEPENDS ${_tlm_shape} ${CMAKE_SOURCE_DIR}/tools/fss_compile.py
+        COMMENT "Generating FSS_TLM flat Rust constants from transaction.jsonnet"
+        VERBATIM)
+    add_custom_target(fss-tlm-id-rs-gen DEPENDS ${_gen_rs})
+    set(FSS_TLM_FLAT_RS ${_gen_rs} CACHE INTERNAL "Path to generated tlm_id.rs")
+
     add_library(fss-known-carrier-tlm INTERFACE)
     add_dependencies(fss-known-carrier-tlm fss-tlm-id-gen)
     target_include_directories(fss-known-carrier-tlm INTERFACE

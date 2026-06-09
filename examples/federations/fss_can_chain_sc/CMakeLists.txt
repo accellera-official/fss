@@ -30,3 +30,21 @@ add_test(NAME fss_can_chain_sc
 set_tests_properties(fss_can_chain_sc PROPERTIES
     PASS_REGULAR_EXPRESSION "SC CAN TARGET PASS: rx=16 last_id=0x100 last_b0=15"
     TIMEOUT 60)
+
+# The faithful chain, all Rust, over in-proc — the same generic driver with the
+# Rust initiator/controller/target.  Proves the Rust binding's outbound + start
+# hook drive a real federation and the flat-TLM derive (FSS_TLM_FLAT) round-trips.
+if(TARGET fss_can_initiator_rust AND TARGET fss_can_controller_rust
+   AND TARGET fss_can_target_rust)
+    add_test(NAME fss_can_chain_rust
+             COMMAND fss_can_chain_sc
+                     $<TARGET_FILE:fss_inproc>
+                     ${FSS_CAN_INITIATOR_RUST_LIB}
+                     ${FSS_CAN_CONTROLLER_RUST_LIB}
+                     ${FSS_CAN_TARGET_RUST_LIB})
+    set_tests_properties(fss_can_chain_rust PROPERTIES
+        PASS_REGULAR_EXPRESSION "RUST CAN TARGET PASS: rx=16 last_id=0x100 last_b0=15"
+        TIMEOUT 60)
+    add_dependencies(fss_can_chain_sc
+        fss_can_initiator_rust fss_can_controller_rust fss_can_target_rust)
+endif()
