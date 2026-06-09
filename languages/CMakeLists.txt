@@ -22,7 +22,10 @@ add_subdirectory(rust)      # Rust binding: ABI types + artefact-authoring glue
                             # if cargo is absent.
 
 add_subdirectory(python)    # Python binding (ctypes): Python as a host/driver or
-                            # a cross-process receiver (it can't be a dlopen'd
-                            # artefact).  Self-skips if python3 is absent.
+                            # a cross-process receiver.  Self-skips if python3 absent.
+
+add_subdirectory(python-loader)  # Embeds CPython so a Python model IS a dlopen'd
+                                 # artefact (open()-able like C/Rust/SystemC).
+                                 # Self-skips if Python3 Development.Embed absent.
 
 # C needs no binding — the ABI *is* C; a C model includes the abi/ headers directly.

@@ -96,5 +96,13 @@ foreach(h1 ${_HOP1_KINDS})
         else()
             message(STATUS "platform_can_${h1}_${h2}_fmi skipped — fss_can_target_fmi not built (FMI headers)")
         endif()
+        # Python device (CPython-embedding loader) parses raw bytes like Rust, so
+        # it needs no meta and works across every hop.
+        if(TARGET fss_can_target_python)
+            _can_bus_add_test(${h1} ${h2} python fss_can_target_python
+                "$<TARGET_FILE:fss_can_target_python>")
+        else()
+            message(STATUS "platform_can_${h1}_${h2}_python skipped — fss_can_target_python not built (Python3 embed)")
+        endif()
     endforeach()
 endforeach()

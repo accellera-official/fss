@@ -1,0 +1,20 @@
+# languages/python-loader — embed CPython so a Python model is a dlopen'd FSS
+# artefact (vs. the python/ binding, where Python is only a host or a
+# cross-process sink).  Provides the loader source + an INTERFACE target that
+# carries the CPython embed link/include; an artefact compiles the source with
+# its own FSS_PY_MODULE / FSS_PY_DIR bakes (cf. the FMI artefact's FMU path).
+
+find_package(Python3 COMPONENTS Development.Embed QUIET)
+if(NOT Python3_FOUND)
+    message(STATUS "languages/python-loader skipped — Python3 Development.Embed not found")
+    return()
+endif()
+
+set(FSS_PYLOADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/py_loader.c"
+    CACHE INTERNAL "path to the python-loader artefact source")
+
+add_library(fss-python-loader INTERFACE)
+target_link_libraries(fss-python-loader INTERFACE fss-abi Python3::Python)
+
+# Signal availability to consumers (the per-model python artefacts).
+set(FSS_PYTHON_LOADER_AVAILABLE ON CACHE INTERNAL "python-loader is buildable")

@@ -15,6 +15,9 @@ endif()
 # Language-neutral CAN controller (can::frame relay) — the platform's bridge.
 add_subdirectory(fss_can_controller)
 
+# Python CAN device as a dlopen'd artefact (via the CPython-embedding loader).
+add_subdirectory(fss_can_target_python)
+
 # SystemC artefacts: wrap the example-models SystemC TLM building blocks.
 if(FSS_FETCH_SYSTEMC OR TARGET systemc)
     add_subdirectory(fss_spi_memory_systemc)      # target (4 KiB RAM)
