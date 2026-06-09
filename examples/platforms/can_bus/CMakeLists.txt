@@ -4,11 +4,14 @@
 #
 # One platform; the matrix enumerates (hop1-transport, hop2-transport,
 # device-language) and emits one ctest per viable combination, message-skipping
-# any whose transport/toolchain is absent.  Phase 3a wires the all-inproc rows
-# (hop1=hop2=inproc); shm/zenoh hops arrive in Phase 3b.
+# any whose transport/toolchain is absent.  The platform is FAITHFUL: a SystemC
+# TLM initiator emits TX register-writes, and a SystemC controller DERIVES the
+# can::frame (Phase B-2) — the host hosts them, it does not drive frames.
 
-if(NOT TARGET fss_inproc OR NOT TARGET fss_can_controller OR NOT TARGET fss-known-carrier-can)
-    message(STATUS "examples/platforms/can_bus skipped — needs fss_inproc + fss_can_controller + fss-known-carrier-can")
+if(NOT TARGET fss_inproc
+   OR NOT TARGET fss_can_initiator_systemc
+   OR NOT TARGET fss_can_controller_systemc)
+    message(STATUS "examples/platforms/can_bus skipped — needs fss_inproc + the SC CAN initiator + controller")
     return()
 endif()
 if(NOT FSS_SIM_ID_HEADER_AVAILABLE)
@@ -19,14 +22,14 @@ endif()
 add_executable(fss_can_platform_host platform_host.c)
 target_link_libraries(fss_can_platform_host PRIVATE
     fss-abi
-    fss-known-carrier-can
     ${CMAKE_DL_LIBS})
 target_include_directories(fss_can_platform_host PRIVATE
     $<TARGET_PROPERTY:fss-sim-id,INTERFACE_INCLUDE_DIRECTORIES>)
 set_target_properties(fss_can_platform_host PROPERTIES
     C_STANDARD 11
     C_STANDARD_REQUIRED ON)
-add_dependencies(fss_can_platform_host fss_inproc fss_can_controller fss-sim-id-gen)
+add_dependencies(fss_can_platform_host
+    fss_inproc fss_can_initiator_systemc fss_can_controller_systemc fss-sim-id-gen)
 
 # Map a transport kind to its plugin file, and build the available hop-kind
 # lists.  A hop kind is offered only if its transport plugin was built; the host
@@ -51,7 +54,8 @@ function(_can_bus_add_test hop1 hop2 dev_lang dev_target dev_file)
         COMMAND fss_can_platform_host
             --hop1 ${hop1}:${_HOP_PLUGIN_${hop1}}
             --hop2 ${hop2}:${_HOP_PLUGIN_${hop2}}
-            --controller $<TARGET_FILE:fss_can_controller>
+            --initiator  $<TARGET_FILE:fss_can_initiator_systemc>
+            --controller $<TARGET_FILE:fss_can_controller_systemc>
             --device ${dev_file}
             --frames 16)
     set_tests_properties(${_name} PROPERTIES

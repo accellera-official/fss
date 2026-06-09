@@ -1,38 +1,49 @@
 /*
- * platform_host.c — the CAN-bus platform driver.
+ * platform_host.c — the CAN-bus platform principle (central deploy).
  *
  *     initiator ──(hop1: round-trip)──▶ CAN controller ──(hop2: one-way)──▶ CAN device
  *
- * One platform, two carrier-flow shapes, a matrix of (hop1-transport,
- * hop2-transport, device-language).  The initiator (this process) sends N
- * can::frames as ROUND-TRIPS to the controller's "tx"; the controller relays
- * each ONE-WAY out "can_tx" to the device's "can_rx".  All three nodes carry the
- * one carrier type — can::frame (FSS_CAN_ID + FSS_CAN_META, 16 inline bytes).
+ * One platform, a matrix of (hop1-transport, hop2-transport, device-language).
+ * The three nodes are FAITHFUL hosted artefacts, not driven by this process:
+ *   • initiator — a SystemC TLM initiator that, once Started, autonomously emits
+ *     N TX register-WRITEs (a live tlm_generic_payload — FSS_TLM_ID) on "socket";
+ *   • controller — DERIVES a can::frame from each round-trip TX write on "tx"
+ *     (zero-copy fast path when the initiator is in-proc) and broadcasts it
+ *     ONE-WAY on "can_tx";
+ *   • device — receives the can::frame (FSS_CAN_ID, 16 inline bytes) on "can_rx".
+ * Two carrier shapes meet at the controller: a TLM txn in (hop1), a can::frame
+ * out (hop2).
  *
- * Process model (transport_abi.h universal open()): nodes joined by an INPROC
- * hop share a process; a CROSS-PROCESS hop (shm/zenoh) splits them.  The host
- * forks one child per cross hop (0/1/2 children), and each child hosts its
- * artefact(s) via the transport's open() — the cross-process analogue of
- * inproc's open().  Per (hop1-cross?, hop2-cross?):
+ * Central deploy (transport_abi.h universal open()): the principle ALWAYS hosts
+ * the initiator itself; it co-hosts the controller when hop1 is inproc (creating
+ * the hop2 transport too) and the device when hop2 is also inproc.  A
+ * CROSS-PROCESS hop (shm/zenoh) splits the downstream node into a forked child
+ * that creates its own server transport and hosts its artefact via open() — the
+ * cross-process analogue of inproc's open().  A node's two endpoints may be bound
+ * by DIFFERENT transports (the
+ * controller is opened on hop1 but its can_tx is bound over hop2 — fine, bind()
+ * only installs send/send_ctx).  Per (hop1-cross?, hop2-cross?):
  *     (-,-)  1 proc {I,C,D}        (-,X)  {I,C} | {D}
  *     (X,-)  {I} | {C,D}           (X,Y)  {I} | {C} | {D}
  *
- * Verification.  The parent counts I→C round-trip acks; each child counts its
- * inbound frames (a counting sink wrapping the hosted artefact's inbound
- * endpoint) and exits 0 once it has seen N.  The parent prints
- * "PLATFORM CAN PASS: acked=N/N" iff every round-trip returned OK AND every
- * child exited 0 — so one-way C→D delivery is checked by the device child even
- * though the round-trip ack only covers I→C.
+ * Verification.  Delivery is counted AT THE DEVICE (rc == FSS_SEND_OK): when the
+ * device is co-hosted with the principle (all-inproc) the principle interposes a
+ * counting sink on ctrl/can_tx and waits for N; otherwise each forked child
+ * counts its inbound frames and exits 0 once it has seen N.  The principle prints
+ * "PLATFORM CAN PASS: acked=N/N" iff the device saw N (locally) AND every child
+ * exited 0.  (The controller-child counts at "tx", whose receive returns the
+ * downstream rc, so an inproc hop2 device is covered transitively; a cross hop2
+ * device is covered by its own child.)
  *
  * CLI:
- *   --frames N              can::frames to drive (default 16)
+ *   --frames N              can::frames the initiator emits (default 16, baked)
  *   --hop1 <kind>:<plugin>  round-trip hop transport (kind ∈ inproc|shm|zenoh)
  *   --hop2 <kind>:<plugin>  one-way   hop transport
- *   --controller <path>     fss_can_controller artefact
+ *   --initiator <path>      initiator artefact (outbound endpoint "socket")
+ *   --controller <path>     controller artefact (inbound "tx", outbound "can_tx")
  *   --device <path>         CAN device artefact (inbound endpoint "can_rx")
  */
 #include "fss/transport_abi.h"
-#include "fss/known_carriers/can_id.h"   /* FSS_CAN_ID, FSS_CAN_META */
 #include "fss/core_protocols/sim.h"      /* FSS_SIM_ID */
 
 #include <dlfcn.h>
@@ -45,7 +56,6 @@
 #include <sys/wait.h>
 
 #define DEFAULT_FRAMES 16
-#define CAN_ID         0x100u
 #define SIM_STARTED    2u
 #define SIM_STOPPED    5u
 
@@ -188,24 +198,6 @@ static void local_sim(fss_endpoint_t *sim, uint32_t code)
     sim->receive(sim->self, &c);
 }
 
-static void make_frame(uint8_t buf[16], int i)
-{
-    memset(buf, 0, 16);
-    uint32_t id = CAN_ID; uint16_t dlc = 1;
-    memcpy(buf + 0, &id, 4);   /* txn::Locator (CAN id) */
-    buf[4] = 0;                 /* can::Ide=Standard     */
-    buf[5] = 0;                 /* txn::Operation=Write  */
-    memcpy(buf + 6, &dlc, 2);  /* txn::Length (dlc)     */
-    buf[8] = (uint8_t)i;        /* txn::Data[0]          */
-}
-
-static void fill_can_carrier(fss_carrier_t *c, uint8_t buf[16])
-{
-    memset(c, 0, sizeof(*c));
-    c->id = FSS_CAN_ID; c->data_ptr = buf; c->data_size = 16;
-    c->meta_ptr = (void *)FSS_CAN_META; c->meta_size = sizeof(FSS_CAN_META);
-}
-
 /* ── child: host the CAN device on its hop2 server, count N inbound frames ── */
 static int run_device_child(int hop2_kind, const char *hop2_plugin, const char *device,
                             const names_t *nm, int frames)
@@ -307,29 +299,6 @@ static int run_controller_child(int hop1_kind, const char *hop1_plugin,
     _exit(ok ? 0 : 1);
 }
 
-/* ── parent: drive N round-trip frames over hop1 to the controller ── */
-/* `send_ep` is the bound initiator endpoint; returns acked count. */
-static int drive_frames(fss_endpoint_t *send_ep, int frames)
-{
-    int acked = 0;
-    for (int i = 0; i < frames; i++) {
-        uint8_t buf[16]; make_frame(buf, i);
-        fss_carrier_t c; fill_can_carrier(&c, buf);
-        /* Retry an unacked round-trip a few times: on a freshly-connected zenoh
-         * query-reply hop the queryable may not be matched for the very first
-         * send.  Re-sending is safe — the device counts to >=N either way. */
-        int ok = 0;
-        for (int attempt = 0; attempt < 5 && !ok; attempt++) {
-            fill_can_carrier(&c, buf);
-            if (send_ep->send(send_ep->send_ctx, &c) == FSS_SEND_OK) ok = 1;
-            else msleep(50);
-        }
-        if (ok) acked++;
-        else fprintf(stderr, "[WARN] frame %d not acked after retries\n", i);
-    }
-    return acked;
-}
-
 static int all_children_ok(pid_t *pids, int n)
 {
     int ok = 1;
@@ -340,46 +309,9 @@ static int all_children_ok(pid_t *pids, int n)
     return ok;
 }
 
-/* All-inproc: one process, one inproc transport hosts controller + device. */
-static int run_all_inproc(const char *plugin, const char *controller, const char *device, int frames)
-{
-    transport_lib lib;
-    if (load_transport(plugin, &lib)) return 1;
-    fss_transport_t *t = lib.create(NULL);
-    if (!t) { fprintf(stderr, "[FAIL] inproc create\n"); return 1; }
-
-    int rc = 1;
-    char openc[600], opend[600];
-    snprintf(openc, sizeof(openc), "ctrl=%s", controller);
-    snprintf(opend, sizeof(opend), "dev=%s",  device);
-    fss_node_t *ctrl = t->open(t->self, openc);
-    fss_node_t *dev  = ctrl ? t->open(t->self, opend) : NULL;
-    if (!ctrl || !dev) { fprintf(stderr, "[FAIL] open ctrl/dev\n"); goto out; }
-
-    fss_endpoint_t *can_tx = t->get_endpoint(t->self, ctrl, "can_tx");
-    if (!can_tx || t->bind(t->self, can_tx, "dev/can_rx") != FSS_SEND_OK) {
-        fprintf(stderr, "[FAIL] bind ctrl/can_tx -> dev/can_rx\n"); goto out;
-    }
-    local_sim(t->get_endpoint(t->self, dev, "fss/sim"), SIM_STARTED);
-
-    fss_endpoint_t ini; memset(&ini, 0, sizeof(ini));
-    if (t->bind(t->self, &ini, "ctrl/tx") != FSS_SEND_OK || !ini.send) {
-        fprintf(stderr, "[FAIL] bind ini -> ctrl/tx\n"); goto out;
-    }
-    int acked = drive_frames(&ini, frames);
-    local_sim(t->get_endpoint(t->self, dev, "fss/sim"), SIM_STOPPED);
-    if (acked == frames) { printf("PLATFORM CAN PASS: acked=%d/%d\n", acked, frames); rc = 0; }
-    else fprintf(stderr, "[FAIL] acked=%d/%d\n", acked, frames);
-
-out:
-    if (dev)  t->close(t->self, dev);
-    if (ctrl) t->close(t->self, ctrl);
-    lib.destroy(t);
-    return rc;
-}
-
 int main(int argc, char *argv[])
 {
+    const char *initiator  = opt_value(argc, argv, "--initiator");
     const char *controller = opt_value(argc, argv, "--controller");
     const char *device     = opt_value(argc, argv, "--device");
     const char *framess    = opt_value(argc, argv, "--frames");
@@ -387,18 +319,20 @@ int main(int argc, char *argv[])
     const char *hop1_plugin, *hop2_plugin;
     int frames = framess ? atoi(framess) : DEFAULT_FRAMES;
 
-    if (!controller || !device ||
+    if (!initiator || !controller || !device ||
         !parse_hop(opt_value(argc, argv, "--hop1"), &hop1_kind, &hop1_plugin) ||
         !parse_hop(opt_value(argc, argv, "--hop2"), &hop2_kind, &hop2_plugin)) {
         fprintf(stderr, "usage: %s --hop1 <kind>:<plugin> --hop2 <kind>:<plugin> "
-                        "--controller <path> --device <path> [--frames N]\n", argv[0]);
+                        "--initiator <path> --controller <path> --device <path> "
+                        "[--frames N]\n", argv[0]);
         return 2;
     }
 
-    if (hop1_kind == K_INPROC && hop2_kind == K_INPROC)
-        return run_all_inproc(hop1_plugin, controller, device, frames);
+    int cross1 = (hop1_kind != K_INPROC);
+    int cross2 = (hop2_kind != K_INPROC);
 
-    /* Unique rendezvous names (inherited by forked children). */
+    /* Unique rendezvous names (inherited by forked children; only cross hops
+     * use them). */
     names_t nm;
     long pid = (long)getpid();
     snprintf(nm.shm_h1,  sizeof(nm.shm_h1),  "p%ld_h1", pid);
@@ -409,24 +343,20 @@ int main(int argc, char *argv[])
     snprintf(nm.zep_h1, sizeof(nm.zep_h1), "tcp/127.0.0.1:%d", port);
     snprintf(nm.zep_h2, sizeof(nm.zep_h2), "tcp/127.0.0.1:%d", port + 1);
 
-    int cross1 = (hop1_kind != K_INPROC);
-    int cross2 = (hop2_kind != K_INPROC);
-
     pid_t kids[2]; int nkids = 0;
 
-    /* Fork downstream-first so servers exist before their clients attach:
-     * device child (hop2 server) before controller child (its hop2 client). */
-    pid_t dev_pid = -1;
+    /* Fork the downstream nodes that sit across a cross hop, downstream-first so
+     * servers exist before their clients attach: device child (hop2 server)
+     * before controller child (its hop2 client).  Each child hosts + starts its
+     * own artefact and counts inbound frames to N. */
     if (cross2) {
-        dev_pid = fork();
+        pid_t dev_pid = fork();
         if (dev_pid < 0) { perror("fork dev"); return 1; }
         if (dev_pid == 0) run_device_child(hop2_kind, hop2_plugin, device, &nm, frames);
         kids[nkids++] = dev_pid;
     }
-
     if (cross1) {
-        /* Controller runs in its own process; it co-hosts the device when hop2
-         * is inproc (the {C,D} case). */
+        /* Controller in its own process; co-hosts the device when hop2 is inproc. */
         pid_t ctrl_pid = fork();
         if (ctrl_pid < 0) { perror("fork ctrl"); return 1; }
         if (ctrl_pid == 0)
@@ -435,74 +365,130 @@ int main(int argc, char *argv[])
         kids[nkids++] = ctrl_pid;
     }
 
-    /* ── parent = initiator ── */
+    /* ── principle: hosts the initiator (always); co-hosts the controller when
+     * hop1 is inproc, and the device when hop2 is also inproc. ── */
     int rc = 1;
-    transport_lib up;      /* hop1 transport on the initiator side */
-    fss_transport_t *tu = NULL;
-    fss_node_t *ctrl_local = NULL;
-    transport_lib down; int have_down = 0; fss_transport_t *td = NULL;
-    fss_endpoint_t ini; memset(&ini, 0, sizeof(ini));
+    transport_lib up;   fss_transport_t *tu = NULL;   /* hop1 (hosts initiator) */
+    transport_lib down; fss_transport_t *td = NULL; int have_down = 0; /* hop2 */
+    fss_node_t *init_node = NULL, *ctrl_node = NULL, *dev_node = NULL;
+    fss_endpoint_t *init_sim = NULL, *dev_sim = NULL;
+    volatile int dev_count = 0;          /* set only when the device is co-hosted */
+    counting_ctx dev_cs = { NULL, NULL };
 
+    /* hop1 transport: inproc hosts I (+C); a cross hop attaches to C's hop1
+     * server (round-trip = shm reply-ring / zenoh query-reply). */
+    if (load_transport(hop1_plugin, &up)) goto pdone;
     if (!cross1) {
-        /* hop1 inproc: parent hosts I + C in one inproc transport; hop2 is cross
-         * (else run_all_inproc handled it), so bind C.can_tx over a hop2 client. */
-        if (load_transport(hop1_plugin, &up)) goto pdone;
         tu = up.create(NULL);
-        if (!tu) { fprintf(stderr, "[FAIL] parent inproc create\n"); goto pdone; }
-        char openc[600]; snprintf(openc, sizeof(openc), "ctrl=%s", controller);
-        ctrl_local = tu->open(tu->self, openc);
-        if (!ctrl_local) { fprintf(stderr, "[FAIL] parent open ctrl\n"); goto pdone; }
-        fss_endpoint_t *can_tx = tu->get_endpoint(tu->self, ctrl_local, "can_tx");
-
-        if (load_transport(hop2_plugin, &down)) goto pdone;
-        have_down = 1;
-        char cfg2[256];
-        client_config(hop2_kind, 0, nm.shm_h2, nm.zkey_h2, nm.zep_h2, cfg2, sizeof(cfg2));
-        td = create_client(&down, hop2_kind, cfg2);
-        if (!td) { fprintf(stderr, "[FAIL] parent hop2 client create\n"); goto pdone; }
-        char bl[128]; bind_locator(hop2_kind, nm.shm_h2, nm.zkey_h2, "can_rx", bl, sizeof(bl));
-        if (hop2_kind == K_ZENOH) msleep(500);
-        if (td->bind(td->self, can_tx, bl) != FSS_SEND_OK) {
-            fprintf(stderr, "[FAIL] parent bind can_tx -> %s\n", bl); goto pdone;
-        }
-        if (tu->bind(tu->self, &ini, "ctrl/tx") != FSS_SEND_OK || !ini.send) {
-            fprintf(stderr, "[FAIL] parent bind ini -> ctrl/tx\n"); goto pdone;
-        }
     } else {
-        /* hop1 cross: parent is the initiator only; attach to the controller's
-         * hop1 server. */
-        if (load_transport(hop1_plugin, &up)) goto pdone;
         char cfg1[256];
         client_config(hop1_kind, 1, nm.shm_h1, nm.zkey_h1, nm.zep_h1, cfg1, sizeof(cfg1));
         tu = create_client(&up, hop1_kind, cfg1);
-        if (!tu) { fprintf(stderr, "[FAIL] parent hop1 client create\n"); goto pdone; }
-        char bl[128]; bind_locator(hop1_kind, nm.shm_h1, nm.zkey_h1, "tx", bl, sizeof(bl));
-        if (hop1_kind == K_ZENOH) msleep(1000);
-        if (tu->bind(tu->self, &ini, bl) != FSS_SEND_OK || !ini.send) {
-            fprintf(stderr, "[FAIL] parent bind ini -> %s\n", bl); goto pdone;
+    }
+    if (!tu) { fprintf(stderr, "[FAIL] principle: hop1 transport create\n"); goto pdone; }
+
+    /* Open the initiator (local to this process whatever hop1 is). */
+    {
+        char openi[600]; snprintf(openi, sizeof(openi), "init=%s", initiator);
+        init_node = tu->open(tu->self, openi);
+    }
+    if (!init_node) { fprintf(stderr, "[FAIL] principle: open initiator\n"); goto pdone; }
+    {
+        fss_endpoint_t *init_socket = tu->get_endpoint(tu->self, init_node, "socket");
+        init_sim = tu->get_endpoint(tu->self, init_node, "fss/sim");
+        if (!init_socket) { fprintf(stderr, "[FAIL] principle: initiator socket\n"); goto pdone; }
+
+        if (!cross1) {
+            /* hop1 inproc: the controller is co-hosted.  Open it, wire its
+             * can_tx downstream over hop2, then bind init/socket -> ctrl/tx. */
+            char openc[600]; snprintf(openc, sizeof(openc), "ctrl=%s", controller);
+            ctrl_node = tu->open(tu->self, openc);
+            if (!ctrl_node) { fprintf(stderr, "[FAIL] principle: open controller\n"); goto pdone; }
+            fss_endpoint_t *can_tx = tu->get_endpoint(tu->self, ctrl_node, "can_tx");
+            if (!can_tx) { fprintf(stderr, "[FAIL] principle: controller can_tx\n"); goto pdone; }
+
+            if (!cross2) {
+                /* device co-hosted on a second inproc transport; interpose a
+                 * counting sink on can_tx so we observe device deliveries. */
+                if (load_transport(hop2_plugin, &down)) goto pdone;
+                have_down = 1;
+                td = down.create(NULL);
+                if (!td) { fprintf(stderr, "[FAIL] principle: hop2 inproc create\n"); goto pdone; }
+                char opend[600]; snprintf(opend, sizeof(opend), "dev=%s", device);
+                dev_node = td->open(td->self, opend);
+                if (!dev_node) { fprintf(stderr, "[FAIL] principle: open device\n"); goto pdone; }
+                fss_endpoint_t *dev_can_rx = td->get_endpoint(td->self, dev_node, "can_rx");
+                if (!dev_can_rx) { fprintf(stderr, "[FAIL] principle: device can_rx\n"); goto pdone; }
+                dev_sim = td->get_endpoint(td->self, dev_node, "fss/sim");
+                dev_cs.inner = dev_can_rx; dev_cs.count = &dev_count;
+                can_tx->send = counting_receive; can_tx->send_ctx = &dev_cs;
+                local_sim(dev_sim, SIM_STARTED);
+            } else {
+                /* device across hop2 (dev-child): bind can_tx over a hop2 client. */
+                if (load_transport(hop2_plugin, &down)) goto pdone;
+                have_down = 1;
+                char cfg2[256];
+                client_config(hop2_kind, 0, nm.shm_h2, nm.zkey_h2, nm.zep_h2, cfg2, sizeof(cfg2));
+                td = create_client(&down, hop2_kind, cfg2);
+                if (!td) { fprintf(stderr, "[FAIL] principle: hop2 client create\n"); goto pdone; }
+                char bl[128]; bind_locator(hop2_kind, nm.shm_h2, nm.zkey_h2, "can_rx", bl, sizeof(bl));
+                if (hop2_kind == K_ZENOH) msleep(1000);
+                if (td->bind(td->self, can_tx, bl) != FSS_SEND_OK) {
+                    fprintf(stderr, "[FAIL] principle: bind can_tx -> %s\n", bl); goto pdone;
+                }
+            }
+
+            if (tu->bind(tu->self, init_socket, "ctrl/tx") != FSS_SEND_OK) {
+                fprintf(stderr, "[FAIL] principle: bind init/socket -> ctrl/tx\n"); goto pdone;
+            }
+        } else {
+            /* hop1 cross: the controller lives in the ctrl-child (the hop1
+             * server).  Bind init/socket to the remote tx (round-trip). */
+            char bl[128]; bind_locator(hop1_kind, nm.shm_h1, nm.zkey_h1, "tx", bl, sizeof(bl));
+            if (hop1_kind == K_ZENOH) msleep(1000);
+            if (tu->bind(tu->self, init_socket, bl) != FSS_SEND_OK) {
+                fprintf(stderr, "[FAIL] principle: bind init/socket -> %s\n", bl); goto pdone;
+            }
         }
     }
 
+    /* Final settle so any zenoh pub/sub or queryable match completes before the
+     * initiator starts (an unmatched publish is silently dropped).  The
+     * two-zenoh-hop case sets up two sessions across three processes. */
+    if (hop1_kind == K_ZENOH && hop2_kind == K_ZENOH)      msleep(900);
+    else if (hop1_kind == K_ZENOH || hop2_kind == K_ZENOH) msleep(500);
+
+    /* Start the initiator — its kernel thread now autonomously emits N TX
+     * writes.  Downstream nodes were started already (children start their own;
+     * a co-hosted device above). */
+    local_sim(init_sim, SIM_STARTED);
+
     {
-        /* Final settle so any zenoh pub/sub or queryable match completes before
-         * the first frame (an unmatched publish is silently dropped).  The
-         * two-zenoh-hop case sets up two sessions across three processes, so
-         * give it more margin. */
-        if (hop1_kind == K_ZENOH && hop2_kind == K_ZENOH)      msleep(900);
-        else if (hop1_kind == K_ZENOH || hop2_kind == K_ZENOH) msleep(500);
-        int acked = drive_frames(&ini, frames);
-        int kids_ok = all_children_ok(kids, nkids);
-        if (acked == frames && kids_ok) {
-            printf("PLATFORM CAN PASS: acked=%d/%d\n", acked, frames);
+        int delivered;
+        if (!cross1 && !cross2) {
+            /* principle hosts the device: count successful deliveries here. */
+            wait_for_count(&dev_count, frames, 10000);
+            delivered = dev_count;
+        } else {
+            /* cross hop(s): the forked children count + exit 0 on N. */
+            delivered = all_children_ok(kids, nkids) ? frames : -1;
+        }
+        if (delivered >= frames) {
+            printf("PLATFORM CAN PASS: acked=%d/%d\n", frames, frames);
             rc = 0;
         } else {
-            fprintf(stderr, "[FAIL] acked=%d/%d children_ok=%d\n", acked, frames, kids_ok);
+            fprintf(stderr, "[FAIL] delivered=%d/%d\n", delivered, frames);
         }
     }
+
+    local_sim(init_sim, SIM_STOPPED);
+    if (dev_sim) local_sim(dev_sim, SIM_STOPPED);
 
 pdone:
     if (rc != 0) all_children_ok(kids, nkids);   /* reap on the failure path too */
-    if (ctrl_local && tu) tu->close(tu->self, ctrl_local);
+    if (init_node && tu) tu->close(tu->self, init_node);
+    if (ctrl_node && tu) tu->close(tu->self, ctrl_node);
+    if (dev_node  && td) td->close(td->self, dev_node);
     if (tu) up.destroy(tu);
     if (have_down && td) down.destroy(td);
     return rc;
