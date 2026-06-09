@@ -28,8 +28,21 @@ set_target_properties(fss_can_platform_host PROPERTIES
     C_STANDARD_REQUIRED ON)
 add_dependencies(fss_can_platform_host fss_inproc fss_can_controller fss-sim-id-gen)
 
-# Map a transport kind to its plugin file.  Phase 3a: inproc only.
+# Map a transport kind to its plugin file, and build the available hop-kind
+# lists.  A hop kind is offered only if its transport plugin was built; the host
+# itself forks per cross-process hop (shm/zenoh) using the universal open().
 set(_HOP_PLUGIN_inproc "$<TARGET_FILE:fss_inproc>")
+set(_HOP_KINDS inproc)
+if(TARGET fss_shm)
+    set(_HOP_PLUGIN_shm "$<TARGET_FILE:fss_shm>")
+    list(APPEND _HOP_KINDS shm)
+    add_dependencies(fss_can_platform_host fss_shm)
+endif()
+if(TARGET fss_zenoh)
+    set(_HOP_PLUGIN_zenoh "$<TARGET_FILE:fss_zenoh>")
+    list(APPEND _HOP_KINDS zenoh)
+    add_dependencies(fss_can_platform_host fss_zenoh)
+endif()
 
 # Add one platform test: (hop1, hop2, device-language) → one ctest.
 function(_can_bus_add_test hop1 hop2 dev_lang dev_target dev_file)
@@ -42,21 +55,32 @@ function(_can_bus_add_test hop1 hop2 dev_lang dev_target dev_file)
             --device ${dev_file}
             --frames 16)
     set_tests_properties(${_name} PROPERTIES
-        PASS_REGULAR_EXPRESSION "PLATFORM CAN PASS: acked=16/16")
+        PASS_REGULAR_EXPRESSION "PLATFORM CAN PASS: acked=16/16"
+        TIMEOUT 60)
     # Force the device artefact to be built before the test runs.
     add_dependencies(fss_can_platform_host ${dev_target})
 endfunction()
 
 # Device-language axis.  Each row gated on its artefact target existing.
 # (Python joins in Phase 4 via the python-loader cdylib.)
-set(_HOP1_KINDS inproc)   # round-trip hops  (Phase 3b adds shm, zenoh)
-set(_HOP2_KINDS inproc)   # one-way   hops   (Phase 3b adds shm, zenoh)
+set(_HOP1_KINDS ${_HOP_KINDS})   # round-trip hops (inproc identity / shm reply-ring / zenoh query-reply)
+set(_HOP2_KINDS ${_HOP_KINDS})   # one-way hops    (inproc / shm one-way / zenoh pub-sub)
 
 foreach(h1 ${_HOP1_KINDS})
     foreach(h2 ${_HOP2_KINDS})
+        # The SystemC device's generic binding maps a can::frame onto b_transport
+        # USING THE CARRIER META.  inproc preserves the live carrier and zenoh
+        # serialises the meta into the wire frame, but SHM v0.1 ferries only the
+        # id + flat data bytes (no meta) — so a meta-dependent SC device cannot
+        # receive across an SHM hop (rust/fmi parse the raw bytes, so they can).
+        # Skip those combos until SHM carries meta (the deferred "SHM-TLM" work).
         if(TARGET fss_can_target_systemc)
-            _can_bus_add_test(${h1} ${h2} sc fss_can_target_systemc
-                "$<TARGET_FILE:fss_can_target_systemc>")
+            if(h1 STREQUAL "shm" OR h2 STREQUAL "shm")
+                message(STATUS "platform_can_${h1}_${h2}_sc skipped — SHM v0.1 carries no meta (SC device needs it)")
+            else()
+                _can_bus_add_test(${h1} ${h2} sc fss_can_target_systemc
+                    "$<TARGET_FILE:fss_can_target_systemc>")
+            endif()
         else()
             message(STATUS "platform_can_${h1}_${h2}_sc skipped — fss_can_target_systemc not built")
         endif()
