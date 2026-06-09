@@ -52,14 +52,18 @@ in the meta).
 | carrier kind | data region | v0.1? |
 |---|---|---|
 | INLINE (e.g. `can::frame`, 16 bytes, no local-ptr) | self-contained atom bytes | YES — shallow-copy the bytes into the slot |
-| POINTER (e.g. TLM GP: data_ptr / byte_enable separate heap allocs) | atom bytes + out-of-region pointers | mechanism ready (see §6) — inline the pointed-to bytes via `fss_carrier_serialize`; not yet wired into SHM |
+| POINTER (e.g. TLM GP: data_ptr / byte_enable separate heap allocs) | atom bytes + out-of-region pointers | YES — `shm_write_slot` flattens + `fss_carrier_serialize`s into the slot, `shm_reader` deserialises, the reply ring applies the write-back (mirrors zenoh; verified by `fss_tlm_over_shm`) |
 
 `can::frame` is the motivating first payload: its entire data region is 16
 self-contained bytes (fields at fixed offsets, no indirection).  Crossing it
 is a flat `memcpy` of `{id, data[16]}` into a shared slot — no pointer chasing,
-no object.  Pointer-carriers (TLM GP) are **not yet wired into SHM**: they need
-their pointed-to bytes serialised (inlined) into the slot via the generic
-`fss_carrier_serialize` — the same mechanism proven over zenoh (see §6).  (A
+no object.  Pointer-carriers (TLM GP) now cross too: `shm_write_slot` flattens
+the carrier (drops the non_serializable `core::TypeId`, re-hashes to the flat
+id) and `fss_carrier_serialize`s the pointed-to bytes into the slot; `shm_reader`
+deserialises into a local region+scratch before delivery, and the round-trip
+reply re-serialises the mutated carrier so `fss_carrier_apply_reply` lands the
+read-data back in the caller's buffers — the same mechanism proven over zenoh
+(see §6), verified end-to-end by `examples/federations/fss_tlm_over_shm`.  (A
 zero-copy `MAP_FIXED` same-address arena was prototyped and **rejected** — the
 copy is negligible against the doorbell; see the Decision note below.)
 
@@ -294,22 +298,20 @@ unlinks on destroy.  For multi-peer (future): a refcount field in
   read-data field is written back now federates over SHM.  The one-way mode
   (`create:`/`attach:`) remains for immutable / fan-out carriers (`can::frame`).
 
+- **TLM `b_transport` over SHM** — **DONE** (was the deferred item).
+  `shm_write_slot` links `fss-lang-c-meta`, flattens the carrier, and
+  `fss_carrier_serialize`s the pointed-to bytes into the slot when
+  `fss_carrier_has_pointers(meta)`; `shm_reader` deserialises; the reply ring
+  re-serialises so `fss_carrier_apply_reply` writes read-data back to the
+  caller — verified by `fss_tlm_over_shm` (mirrors `fss_tlm_over_wire`).
+
 ### Out of scope (future)
 
-- **TLM `b_transport` over SHM** — *mechanism ready, not yet wired here.*  A TLM
-  carrier is a POINTER-carrier (`data_ptr` / `byte_enable_ptr` → separate
-  buffers).  The generic serializer that inlines those pointers
-  (`languages/core-c`, `fss/c/wire.h`) is built and proven over zenoh
-  (`fss_tlm_over_wire`); SHM gets it by the same recipe — link `fss-lang-c-meta`
-  and, when `fss_carrier_has_pointers(meta)`, `fss_carrier_serialize` into the
-  request slot / `fss_carrier_deserialize` on the reader side (today
-  `shm_write_slot` does a flat `memcpy` of `data_size`, so it carries only
-  self-contained carriers).  A small follow-up, no longer a design gap.  See
-  `docs/design/zenoh-transport.md` §"TLM over the wire".
-- Large pointer-carriers (TLM GP `data_ptr`/`byte_enable` exceeding the slot):
-  copy the pointed-to bytes into a larger per-slot region.  Still a copy — NOT
-  the zero-copy arena / `MAP_FIXED` approach, which was prototyped and rejected
-  (see the Decision note in §1: the copy is negligible against the doorbell).
+- Large pointer-carriers whose serialised form exceeds `SLOT_DATA_CAP` (now
+  256 B — fits a small TLM txn): grow the per-slot region or chunk it.  Still a
+  copy — NOT the zero-copy arena / `MAP_FIXED` approach, which was prototyped and
+  rejected (see the Decision note in §1: the copy is negligible against the
+  doorbell).
 - MPMC / multi-peer: multiple writers or readers on one segment.  The
   request/reply mode is one outstanding request at a time (SPSC synchronous).
 - Windows: `CreateFileMapping` / `CreateSemaphore` shim.

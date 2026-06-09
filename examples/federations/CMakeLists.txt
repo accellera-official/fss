@@ -59,6 +59,15 @@ else()
     message(STATUS "examples/federations/fss_tlm_over_wire skipped — needs fss_zenoh + fss_inproc + fss_spi_memory_systemc")
 endif()
 
+# TLM b_transport over SHM: the SHM counterpart of fss_tlm_over_wire — proves the
+# pointer-payload (txn::Data) is serialised/deserialised + applied back across the
+# shared-memory reply-ring.  Needs fss_shm, in-proc, and the SystemC memory.
+if(TARGET fss_shm AND TARGET fss_inproc AND TARGET fss_spi_memory_systemc)
+    add_subdirectory(fss_tlm_over_shm)
+else()
+    message(STATUS "examples/federations/fss_tlm_over_shm skipped — needs fss_shm + fss_inproc + fss_spi_memory_systemc")
+endif()
+
 # Rust artefact federation: C host -> inproc -> Rust CAN target.
 add_subdirectory(fss_can_inproc_to_rust)
 

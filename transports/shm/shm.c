@@ -27,6 +27,8 @@
 
 #include "fss/carrier.h"
 #include "fss/endpoint.h"
+#include "fss/c/wire.h"   /* pointer-payload (fss:local-ptr) inlining across the boundary */
+#include "fss/c/meta.h"   /* fss_meta_flatten: drop non_serializable atoms + re-hash to the flat id */
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -47,7 +49,9 @@
 #define FSS_SHM_MAGIC      0x46535348u   /* "FSSH" */
 #define FSS_SHM_VERSION    3u             /* v3: + a published-meta table (carry the carrier meta) */
 #define FSS_SHM_RING_SIZE  256u          /* default slot count (power of two)   */
-#define SLOT_DATA_CAP      64u           /* per-slot inline data capacity       */
+#define SLOT_DATA_CAP      256u          /* per-slot payload capacity (inline OR
+                                          * a serialised pointer-carrier, e.g. a
+                                          * TLM txn with its txn::Data inlined)  */
 
 /* Published-meta table (design: a carrier IS id + meta + data, so SHM must
  * carry the meta to be conformant — see docs/spec/01-carrier.md).  But the meta
@@ -57,7 +61,7 @@
  * a v0.1 SPSC channel; FSS_SHM_META_BYTES comfortably holds e.g. the can::frame
  * meta (~412 B). */
 #define FSS_SHM_META_TYPES 8u
-#define FSS_SHM_META_BYTES 1024u
+#define FSS_SHM_META_BYTES 2048u   /* holds e.g. the flat TLM meta (~1.1 KB) */
 
 typedef struct {
     uint32_t magic;       /* 0x46535348 */
@@ -161,26 +165,25 @@ static void make_names(shm_state *s, const char *channel)
 
 /* ── published-meta table ─────────────────────────────────────────────────── */
 
-/* Sender side: ensure the carrier's meta is published once for its id.  Scans
- * the (small) table; if absent and there is room, appends the entry and bumps
+/* Sender side: publish a (flat) meta once under its (flat) id.  Scans the
+ * (small) table; if absent and there is room, appends the entry and bumps
  * meta_count with a release store so the reader, which loads meta_count with
  * acquire, sees fully-written bytes.  Single writer (the request sender), so no
- * lock is needed.  A carrier with no meta, or an over-size meta, publishes
- * nothing (the reader then delivers meta_ptr=NULL, as before). */
-static void shm_publish_meta(shm_state *s, const fss_carrier_t *carrier)
+ * lock is needed.  No-op for an empty or over-size meta (the reader then
+ * delivers meta_ptr=NULL). */
+static void shm_publish_meta(shm_state *s, uint64_t id, const uint8_t *meta, uint32_t size)
 {
-    if (!carrier->meta_ptr || !carrier->meta_size) return;
-    if (carrier->meta_size > FSS_SHM_META_BYTES) return;
+    if (!meta || !size || size > FSS_SHM_META_BYTES) return;
 
     uint32_t n = atomic_load_explicit((_Atomic uint32_t *)&s->hdr->meta_count,
                                       memory_order_acquire);
     for (uint32_t i = 0; i < n; i++)
-        if (s->metas[i].id == carrier->id) return;   /* already published */
-    if (n >= FSS_SHM_META_TYPES) return;              /* table full */
+        if (s->metas[i].id == id) return;   /* already published */
+    if (n >= FSS_SHM_META_TYPES) return;     /* table full */
 
-    s->metas[n].size = (uint32_t)carrier->meta_size;
-    memcpy(s->metas[n].bytes, carrier->meta_ptr, carrier->meta_size);
-    s->metas[n].id = carrier->id;
+    s->metas[n].size = size;
+    memcpy(s->metas[n].bytes, meta, size);
+    s->metas[n].id = id;
     atomic_store_explicit((_Atomic uint32_t *)&s->hdr->meta_count, n + 1,
                           memory_order_release);
 }
@@ -203,16 +206,37 @@ static const uint8_t *shm_resolve_meta(shm_state *s, uint64_t id, uint32_t *size
 static int shm_write_slot(shm_state *s, fss_carrier_t *carrier)
 {
     if (!carrier) return FSS_SEND_NO_RECEIVER;
-    if (carrier->data_size > SLOT_DATA_CAP) {
-        fprintf(stderr,
-                "fss_shm: carrier data_size %llu exceeds SLOT_DATA_CAP %u\n",
-                (unsigned long long)carrier->data_size, SLOT_DATA_CAP);
-        return 3;   /* non-zero, distinct from the standard FSS_SEND_* codes */
+
+    /* FLATTEN, then publish the FLAT meta under the FLAT id.  Crossing a boundary
+     * drops every non_serializable atom (core::TypeId — the live-object marker)
+     * and re-hashes, so the slot carries the flat id; a receiver therefore never
+     * sees the live id and never casts flat bytes as a live object (mirrors
+     * zenoh's build_frame).  A self-contained carrier (e.g. can::frame) flattens
+     * to itself — same id, same meta. */
+    uint64_t flat_id = carrier->id;
+    if (carrier->meta_ptr && carrier->meta_size) {
+        uint8_t flat_meta[FSS_SHM_META_BYTES];
+        long fl = fss_meta_flatten(carrier->meta_ptr, carrier->meta_size,
+                                   flat_meta, sizeof(flat_meta), &flat_id);
+        if (fl < 0) {
+            fprintf(stderr, "fss_shm: meta flatten failed (meta > %u?)\n", FSS_SHM_META_BYTES);
+            return 3;
+        }
+        shm_publish_meta(s, flat_id, flat_meta, (uint32_t)fl);
     }
 
-    /* Carry the carrier meta (conformance): publish it once for this id; every
-     * subsequent frame is just id + flat bytes. */
-    shm_publish_meta(s, carrier);
+    /* A pointer-carrier (fss:local-ptr fields, e.g. a TLM txn's txn::Data) is
+     * SERIALISED — its pointed-to bytes inlined — into the slot; a self-contained
+     * carrier is a verbatim region copy.  Either way the slot holds a flat
+     * payload bounded by SLOT_DATA_CAP.  (We serialise with the carrier's OWN
+     * meta — real offsets + local-ptr fields — exactly as zenoh's frame_payload.) */
+    int has_ptr = carrier->meta_ptr &&
+                  fss_carrier_has_pointers(carrier->meta_ptr, carrier->meta_size);
+    if (!has_ptr && carrier->data_size > SLOT_DATA_CAP) {
+        fprintf(stderr, "fss_shm: carrier data_size %llu exceeds SLOT_DATA_CAP %u\n",
+                (unsigned long long)carrier->data_size, SLOT_DATA_CAP);
+        return 3;
+    }
 
     if (sem_wait(s->sem_empty) < 0)            /* block if the ring is full */
         return FSS_SEND_UNBOUND;
@@ -221,11 +245,23 @@ static int shm_write_slot(shm_state *s, fss_carrier_t *carrier)
                                          memory_order_relaxed);
     slot_t *slot = &s->slots[head % s->hdr->ring_size];
 
-    slot->carrier_id = carrier->id;
-    slot->data_size  = (uint32_t)carrier->data_size;
+    slot->carrier_id = flat_id;
     slot->status     = 0;
-    if (carrier->data_size && carrier->data_ptr)
-        memcpy(slot->data, carrier->data_ptr, carrier->data_size);
+    if (has_ptr) {
+        long n = fss_carrier_serialize(carrier->meta_ptr, carrier->meta_size,
+                                       carrier, slot->data, SLOT_DATA_CAP);
+        if (n < 0) {
+            fprintf(stderr, "fss_shm: serialize failed (payload > SLOT_DATA_CAP %u?)\n",
+                    SLOT_DATA_CAP);
+            sem_post(s->sem_empty);   /* release the slot we reserved */
+            return 3;
+        }
+        slot->data_size = (uint32_t)n;
+    } else {
+        slot->data_size = (uint32_t)carrier->data_size;
+        if (carrier->data_size && carrier->data_ptr)
+            memcpy(slot->data, carrier->data_ptr, carrier->data_size);
+    }
 
     /* release: the slot writes above must be visible before the reader, woken
      * by sem_post, observes the advanced head.  (The sem itself is also a
@@ -265,9 +301,16 @@ static int shm_request_reply(void *send_ctx, fss_carrier_t *carrier)
                                        memory_order_relaxed);
     slot_t *rslot = &s->reply_slots[rt % s->hdr->ring_size];
 
-    /* Copy the mutated data region back over the caller's carrier (bounded by
-     * what the caller provided), then read the receiver's status. */
-    if (carrier->data_ptr && carrier->data_size) {
+    /* Write the receiver's (possibly mutated) bytes back over the caller's
+     * ORIGINAL carrier, then read the status.  A pointer-carrier applies the
+     * reply through the meta — read-data lands in the caller's own pointed-to
+     * buffers, pointers preserved (the write-back half of the return-path
+     * contract); a self-contained carrier copies the region verbatim. */
+    if (carrier->meta_ptr &&
+        fss_carrier_has_pointers(carrier->meta_ptr, carrier->meta_size)) {
+        fss_carrier_apply_reply(carrier->meta_ptr, carrier->meta_size,
+                                carrier, rslot->data, rslot->data_size);
+    } else if (carrier->data_ptr && carrier->data_size) {
         uint32_t n = rslot->data_size;
         if (n > carrier->data_size) n = (uint32_t)carrier->data_size;
         memcpy(carrier->data_ptr, rslot->data, n);
@@ -297,43 +340,69 @@ static void *shm_reader(void *arg)
                                              memory_order_relaxed);
         slot_t *slot = &s->slots[tail % s->hdr->ring_size];
 
-        /* Reconstruct a local carrier whose data_ptr points INTO the SHM slot
-         * — valid only for the duration of the receive call (design §4).  The
-         * receive may MUTATE these bytes in place (e.g. write back a Status
-         * field); on a round-trip channel we echo the mutated bytes back. */
+        /* Reconstruct a local carrier.  Attach the published (flat) meta for this
+         * id — so a meta-driven receiver (e.g. the SystemC binding) can map the
+         * carrier, the same as in-proc / zenoh.  A pointer-carrier's slot bytes
+         * are the SERIALISED form: DESERIALISE into local region+scratch (the
+         * carrier's data home for this call) and repoint its local-ptr fields; a
+         * self-contained carrier points straight into the slot.  The receive may
+         * MUTATE these bytes in place (e.g. write back a Status field / read data);
+         * on a round-trip channel we re-serialise and echo them back. */
         fss_carrier_t c;
         c.id        = slot->carrier_id;
-        c.data_ptr  = slot->data;
-        c.data_size = slot->data_size;
-        /* Attach the published meta for this id (NULL if the sender carried
-         * none) — so a meta-driven receiver (e.g. the SystemC binding) can map
-         * the carrier, the same as in-proc / zenoh. */
         uint32_t meta_sz = 0;
         c.meta_ptr  = (void *)shm_resolve_meta(s, slot->carrier_id, &meta_sz);
         c.meta_size = meta_sz;
+
+        uint8_t region[SLOT_DATA_CAP], scratch[SLOT_DATA_CAP];
+        int has_ptr = c.meta_ptr && fss_carrier_has_pointers(c.meta_ptr, c.meta_size);
+        if (has_ptr) {
+            long rn = fss_carrier_deserialize(c.meta_ptr, c.meta_size,
+                                              slot->data, slot->data_size,
+                                              region, sizeof(region),
+                                              scratch, sizeof(scratch));
+            if (rn < 0) {
+                fprintf(stderr, "fss_shm: deserialize failed\n");
+                goto advance;   /* drop a malformed frame rather than deliver garbage */
+            }
+            c.data_ptr  = region;
+            c.data_size = (uint64_t)rn;
+        } else {
+            c.data_ptr  = slot->data;
+            c.data_size = slot->data_size;
+        }
 
         int status = FSS_SEND_NO_RECEIVER;
         if (s->sink && s->sink->receive)
             status = s->sink->receive(s->sink->self, &c);
 
         if (s->round_trip) {
-            /* Echo the (possibly mutated) bytes + status onto the reply ring,
-             * unblocking the sender waiting in shm_request_reply. */
+            /* Echo the (possibly mutated) carrier + status onto the reply ring,
+             * unblocking the sender waiting in shm_request_reply.  Re-serialise a
+             * pointer-carrier (the receiver may have written read-data into its
+             * pointed-to bytes); copy the region verbatim otherwise. */
             if (sem_wait(s->sem_reply_empty) == 0) {
                 uint64_t rh = atomic_load_explicit((_Atomic uint64_t *)&s->hdr->reply_head,
                                                    memory_order_relaxed);
                 slot_t *rslot = &s->reply_slots[rh % s->hdr->ring_size];
                 rslot->carrier_id = slot->carrier_id;
-                rslot->data_size  = slot->data_size;
                 rslot->status     = status;
-                if (slot->data_size)
-                    memcpy(rslot->data, slot->data, slot->data_size);
+                if (has_ptr) {
+                    long rn = fss_carrier_serialize(c.meta_ptr, c.meta_size,
+                                                    &c, rslot->data, SLOT_DATA_CAP);
+                    rslot->data_size = (rn < 0) ? 0 : (uint32_t)rn;
+                } else {
+                    rslot->data_size = (uint32_t)c.data_size;
+                    if (c.data_size)
+                        memcpy(rslot->data, c.data_ptr, c.data_size);
+                }
                 atomic_store_explicit((_Atomic uint64_t *)&s->hdr->reply_head, rh + 1,
                                       memory_order_release);
                 sem_post(s->sem_reply_full);
             }
         }
 
+    advance:
         atomic_store_explicit((_Atomic uint64_t *)&s->hdr->tail, tail + 1,
                               memory_order_release);
         sem_post(s->sem_empty);   /* free the slot */
