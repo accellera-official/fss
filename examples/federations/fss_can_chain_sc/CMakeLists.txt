@@ -66,3 +66,22 @@ if(TARGET fss_can_initiator_python AND TARGET fss_can_controller_python
     add_dependencies(fss_can_chain_sc
         fss_can_initiator_python fss_can_controller_python fss_can_target_python)
 endif()
+
+# The faithful FMI initiator (wraps the can_initiator FMU) into the SC controller
+# + SC device.  Proves the FMI binding's get_binary/get_clock frame-harvest and
+# the FMU-CanTransmit → flat-TLM mapping interoperate with the rest.  (There is
+# no natural CAN-controller FMU — a controller is a pure translate — so the FMI
+# controller is deferred; the SC controller stands in here.)
+if(TARGET fss_can_initiator_fmi AND TARGET fss_can_controller_systemc
+   AND TARGET fss_can_target_systemc)
+    add_test(NAME fss_can_chain_fmi
+             COMMAND fss_can_chain_sc
+                     $<TARGET_FILE:fss_inproc>
+                     $<TARGET_FILE:fss_can_initiator_fmi>
+                     $<TARGET_FILE:fss_can_controller_systemc>
+                     $<TARGET_FILE:fss_can_target_systemc>)
+    set_tests_properties(fss_can_chain_fmi PROPERTIES
+        PASS_REGULAR_EXPRESSION "SC CAN TARGET PASS: rx=16 last_id=0x100 last_b0=15"
+        TIMEOUT 60)
+    add_dependencies(fss_can_chain_sc fss_can_initiator_fmi)
+endif()

@@ -32,6 +32,8 @@ struct fss_fmi {
     fmi3TerminateTYPE               *Terminate;
     fmi3SetBinaryTYPE               *SetBinary;
     fmi3SetClockTYPE                *SetClock;
+    fmi3GetClockTYPE                *GetClock;
+    fmi3GetBinaryTYPE               *GetBinary;
     fmi3GetUInt32TYPE               *GetUInt32;
     fmi3GetUInt64TYPE               *GetUInt64;
     fmi3Instance                     inst;
@@ -78,12 +80,17 @@ fss_fmi_t *fss_fmi_open(const char *fmu_path)
     h->Terminate      = (fmi3TerminateTYPE *)              dlsym(h->lib, "fmi3Terminate");
     h->SetBinary      = (fmi3SetBinaryTYPE *)              dlsym(h->lib, "fmi3SetBinary");
     h->SetClock       = (fmi3SetClockTYPE *)               dlsym(h->lib, "fmi3SetClock");
+    h->GetClock       = (fmi3GetClockTYPE *)               dlsym(h->lib, "fmi3GetClock");
+    h->GetBinary      = (fmi3GetBinaryTYPE *)              dlsym(h->lib, "fmi3GetBinary");
     h->GetUInt32      = (fmi3GetUInt32TYPE *)              dlsym(h->lib, "fmi3GetUInt32");
     h->GetUInt64      = (fmi3GetUInt64TYPE *)              dlsym(h->lib, "fmi3GetUInt64");
 
+    /* Required = the lifecycle + step machinery every Co-Simulation FMU has.
+     * The accessors (Set/Get Binary/Clock/UIntN) are DIRECTION-specific — a
+     * sender FMU has no SetBinary/SetClock, a receiver no GetBinary/GetClock —
+     * so they are optional here and null-checked at the call site. */
     if (!h->Instantiate || !h->FreeInstance || !h->EnterInit || !h->ExitInit ||
-        !h->EnterEvent  || !h->EnterStep    || !h->UpdateDiscrete ||
-        !h->DoStep      || !h->SetBinary    || !h->SetClock) {
+        !h->EnterEvent  || !h->EnterStep    || !h->UpdateDiscrete || !h->DoStep) {
         fprintf(stderr, "fss-fmi: %s: missing required fmi3 exports\n", fmu_path);
         dlclose(h->lib); free(h); return NULL;
     }
@@ -139,6 +146,7 @@ void fss_fmi_close(fss_fmi_t *h)
 int fss_fmi_set_binary(fss_fmi_t *h, unsigned vr,
                        const void *bytes, size_t len)
 {
+    if (!h->SetBinary) return -1;
     const fmi3ValueReference ref = (fmi3ValueReference)vr;
     const fmi3Binary         val = (fmi3Binary)bytes;
     h->SetBinary(h->inst, &ref, 1, &len, &val, 1);
@@ -147,6 +155,7 @@ int fss_fmi_set_binary(fss_fmi_t *h, unsigned vr,
 
 int fss_fmi_set_clock(fss_fmi_t *h, unsigned vr)
 {
+    if (!h->SetClock) return -1;
     const fmi3ValueReference ref = (fmi3ValueReference)vr;
     const fmi3Clock          clk = fmi3ClockActive;
     h->SetClock(h->inst, &ref, 1, &clk);
@@ -169,6 +178,27 @@ uint64_t fss_fmi_get_u64(fss_fmi_t *h, unsigned vr)
     fmi3UInt64 val = 0;
     h->GetUInt64(h->inst, &ref, 1, &val, 1);
     return (uint64_t)val;
+}
+
+int fss_fmi_get_clock(fss_fmi_t *h, unsigned vr)
+{
+    if (!h->GetClock) return 0;
+    const fmi3ValueReference ref = (fmi3ValueReference)vr;
+    fmi3Clock val = fmi3ClockInactive;
+    h->GetClock(h->inst, &ref, 1, &val);
+    return val == fmi3ClockActive ? 1 : 0;
+}
+
+int fss_fmi_get_binary(fss_fmi_t *h, unsigned vr, const void **bytes, size_t *len)
+{
+    if (!h->GetBinary) return -1;
+    const fmi3ValueReference ref = (fmi3ValueReference)vr;
+    size_t      sz  = 0;
+    fmi3Binary  val = NULL;
+    h->GetBinary(h->inst, &ref, 1, &sz, &val, 1);
+    if (bytes) *bytes = (const void *)val;
+    if (len)   *len   = sz;
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */

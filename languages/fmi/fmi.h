@@ -76,6 +76,20 @@ uint32_t fss_fmi_get_u32(fss_fmi_t *h, unsigned vr);
 uint64_t fss_fmi_get_u64(fss_fmi_t *h, unsigned vr);
 
 /*
+ * fss_fmi_get_clock — GetClock(vr): returns 1 if the (output) clock is active,
+ * else 0.  Reading an output clock typically CONSUMES the tick.  Returns 0 if
+ * the FMU exports no GetClock.
+ */
+int fss_fmi_get_clock(fss_fmi_t *h, unsigned vr);
+
+/*
+ * fss_fmi_get_binary — GetBinary(vr): hand back the FMU-owned byte buffer and
+ * its length via *bytes / *len.  The pointer is valid only until the next FMU
+ * call.  Returns 0 on success, non-zero if the FMU exports no GetBinary.
+ */
+int fss_fmi_get_binary(fss_fmi_t *h, unsigned vr, const void **bytes, size_t *len);
+
+/*
  * fss_fmi_enter_event — transition to event mode: EnterEventMode.
  * Call before fss_fmi_set_clock / fss_fmi_set_binary in each step cycle.
  */

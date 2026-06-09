@@ -44,9 +44,11 @@ else()
     message(STATUS "examples/fss-artefacts/fss_can_{target,initiator,controller}_rust skipped — cargo not found")
 endif()
 
-# FSS artefact wrapping the can_fmi can_target FMU (needs the fmi binding).
+# FSS artefacts wrapping the can_fmi FMUs (need the fmi binding): the can_target
+# device, and the faithful initiator (wraps can_initiator, maps to flat TLM).
 if(FMI_HEADERS_DIR AND FMI_LS_BUS_HEADERS_DIR)
     add_subdirectory(fss_can_target_fmi)
+    add_subdirectory(fss_can_initiator_fmi)   # CAN initiator (FMU CanTransmit -> flat-TLM TX-write)
 else()
-    message(STATUS "examples/fss-artefacts/fss_can_target_fmi skipped — set FSS_FETCH_FMI=ON (needs FMI 3.0 + LS-BUS headers)")
+    message(STATUS "examples/fss-artefacts/fss_can_{target,initiator}_fmi skipped — set FSS_FETCH_FMI=ON (needs FMI 3.0 + LS-BUS headers)")
 endif()
