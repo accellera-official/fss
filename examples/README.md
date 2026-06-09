@@ -1,6 +1,6 @@
 # Examples
 
-Organised into four buckets by role:
+Organised into five buckets by role:
 
 | bucket | what lives here |
 |---|---|
@@ -8,17 +8,17 @@ Organised into four buckets by role:
 | [`fss-artefacts/`](fss-artefacts) | **FSS-wrapped** artefacts: dlopen-loadable plugins exporting the artefact ABI (`fss_create` / `fss_get_endpoint` / `fss_destroy`). Mostly thin wrappers around an `example-models/` model. |
 | [`federations/`](federations) | Assemble **≥ 2 components** into a running system over a transport. |
 | [`tools/`](tools) | Drive or measure a **single** artefact (a host probe, a benchmark). |
+| [`platforms/`](platforms) | One platform × a **matrix** of transports and model languages — a CMake generator emits one test per viable combination. |
 
 The split mirrors the layering: a *model* knows nothing of FSS; an *artefact*
 wraps a model for FSS; a *federation* wires artefacts together; a *tool*
-exercises one artefact.
+exercises one artefact; a *platform* sweeps one wiring across every transport ×
+language combination.
 
 ## Model ↔ artefact mapping
 
 An artefact wraps a model. The correspondence is intentionally **not** 1-1
-everywhere — there are clean models with no artefact yet (they exist so future
-federations can be built against them), and one FSS-native artefact with no
-standalone model:
+everywhere — there are FSS-native artefacts with no standalone model:
 
 | `example-models/` model | `fss-artefacts/` wrapper | note |
 |---|---|---|
@@ -26,11 +26,18 @@ standalone model:
 | `simple_initiator_systemc` | `fss_simple_initiator_systemc` | minimal TLM initiator (write+read 0xDEADBEEF) |
 | `spi_controller_systemc` | `fss_spi_controller_systemc` | bridge: target endpoint "in", initiator endpoint "out" |
 | `spi_initiator_systemc` | `fss_spi_initiator_systemc` | heavyweight CCI/DMI benchmark initiator |
+| `can_systemc` (`can_target`) | `fss_can_target_systemc` | SystemC CAN device; inbound endpoint "can_rx" |
 | `can_fmi` (`can_target` FMU) | `fss_can_target_fmi` | wraps the FMU via the FMI binding |
 | `can_rust` (behaviour) | `fss_can_target_rust` | Rust `cdylib` CAN target via the Rust binding |
-| `can_python` (behaviour) | — (cross-process) | Python can't be `dlopen`'d; joins as an SHM receiver via the Python binding (`fss_can_shm_to_python`) |
+| `can_device.py` (in the artefact) | `fss_can_target_python` | Python CAN device, dlopen'd via the CPython-embedding **python-loader** |
+| — | `fss_can_controller` | **FSS-native** can::frame relay (bridge): "tx" in → "can_tx" out |
 | — | `fss_minimal_echo` | **FSS-native** test fixture; no standalone model |
-| `can_systemc` | — | CAN target awaiting a federation to wrap it |
+
+Python is now a first-class `dlopen`'d artefact: `languages/python-loader`
+embeds CPython so `open()` can instantiate a `.py` model exactly like a
+C/Rust/SystemC one — there is no longer a cross-process exception. (The older
+`fss_can_shm_to_python` federation keeps the alternative path: Python as a
+cross-process SHM receiver via the ctypes binding.)
 
 ## example-models — the CAN corpus (one shape, four languages)
 
@@ -77,7 +84,9 @@ are compiled directly by their FSS artefacts.)
 | `fss_sc_sc_federation/` | SystemC initiator ↔ SystemC target over in-proc (Path-1 live gp) | `fss_sc_sc_federation` |
 | `fss_sc_spi_chain/` | 3-node chain: initiator → controller (bridge) → memory, over in-proc | `fss_sc_spi_chain` (minimal driver), `fss_sc_spi_benchmark` (heavyweight driver) |
 | `fss_can_inproc_to_rust/` | C host → in-proc → **Rust** CAN target artefact (16 frames) | `fss_can_inproc_to_rust` |
+| `fss_can_inproc_to_systemc/` | C host → in-proc → **SystemC** CAN target (verifies the inline-`txn::Data` mapping) | `fss_can_inproc_to_systemc` |
 | `fss_can_shm_to_python/` | forked sender → **SHM** → **Python** CAN receiver (C reader thread → Python callback) | `fss_can_shm_to_python` |
+| `fss_shm_hosted_echo/` | shm's universal `open()` hosts `fss_minimal_echo` in-process; a carrier round-trips to it | `fss_shm_hosted_echo` |
 
 ## tools
 
@@ -85,6 +94,37 @@ are compiled directly by their FSS artefacts.)
 |---|---|
 | `fss_load_probe/` | host driver: loads one artefact and drives carriers through it (also the smoke test `fss_spi_memory_systemc_load`). A driver, **not** a model. |
 | `transport_bench/` | send-latency micro-benchmark for the transport plugins (inproc vs shm). Not a ctest. |
+
+## platforms
+
+One platform, swept across a matrix of transports and device languages.
+
+`platforms/can_bus/` — the CAN bus:
+
+```
+initiator ──(hop1: round-trip)──▶ CAN controller ──(hop2: one-way)──▶ CAN device
+```
+
+Both carrier-flow shapes meet at one node, with a single carrier type
+(`can::frame`) across every hop and language. `platform_host.c` is configured
+entirely by CLI (`--hop1`/`--hop2` `<kind>:<plugin>`, `--controller`,
+`--device`, `--frames`); it forks one child per **cross-process** hop and hosts
+each node via the universal `open()` (transport_abi.h). The CMake generator
+emits one ctest per `(hop1 × hop2 × device)`:
+
+- **hop1** (round-trip): inproc identity / shm reply-ring / zenoh query-reply.
+- **hop2** (one-way): inproc / shm one-way / zenoh pub-sub.
+- **device**: SystemC / Rust / FMI / Python (the four-language CAN corpus, every
+  one a `dlopen`'d artefact).
+
+Each combination skips cleanly if its transport or toolchain is absent. One
+documented gap: the **SystemC** device maps `can::frame` via the carrier *meta*,
+but SHM v0.1 ferries only `id` + flat bytes (inproc preserves the live carrier,
+zenoh serialises the meta), so `sc` rows on an `shm` hop are skipped until SHM
+carries meta. Rust/FMI/Python parse the raw bytes, so they run over every hop.
+
+Test names are `platform_can_<hop1>_<hop2>_<device>` (e.g.
+`platform_can_zenoh_zenoh_sc` — a 3-process run with the device on the far end).
 
 ## Build
 

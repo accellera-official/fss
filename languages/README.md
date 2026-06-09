@@ -20,7 +20,8 @@ language is to C.** The ABI *is* C, so:
 | C (carrier helpers) | `core-c/` | carrier-agnostic meta resolver (`fss/c/meta.h`), wire serialiser (`fss/c/wire.h`), runtime hash (`fss/c/meta_hash.h`) — compiled per consumer, not a shared lib | working (`c_meta_resolver`, `c_wire_serializer`, `c_meta_hash`) |
 | C++ / SystemC | `systemc-tlm/` | artefact wrapper (`fss/systemc_tlm/artefact.h`) + carrier↔`tlm_generic_payload` translation | working (drives `fss_sc_*` federations, `fss_spi_memory_systemc_load`) |
 | Rust | `rust/` | `#[repr(C)]` ABI mirror + `fss_export_artefact!` macro | working (`rust_binding`, `can_rust`, `fss_can_inproc_to_rust`) |
-| Python | `python/` | ctypes ABI mirror (`fss.py`) | working (`python_binding`, `can_python`, `fss_can_shm_to_python`) |
+| Python | `python/` | ctypes ABI mirror (`fss.py`): Python as host/driver or cross-process sink | working (`python_binding`, `can_python`, `fss_can_shm_to_python`) |
+| Python (loader) | `python-loader/` | C cdylib that embeds CPython so a `.py` model is itself a `dlopen`'d artefact (`open()`-able like any other) | working (`platform_can_*_python`) |
 | FMI / FMU | `fmi/` | FMI-3.0 Co-Simulation importer (`fmi.h`) turning an FMI-LS-BUS FMU into an FSS artefact | working (`can_fmi_roundtrip`, `fss_fmi_can_rx`) |
 
 `bind` and `send` are **transport** operations (docs/spec/05 §Transport), not

@@ -400,7 +400,7 @@ FSS_EXPORT fss_endpoint_t *fss_get_endpoint(fss_node_t *node,
 <div>
 
 <div class="callout green" style="font-size:0.88em">
-Any source language can emit these three symbols.  The host loads the .dylib and drives it through this ABI — no shared headers beyond <code>fss/artefact_abi.h</code>.  Lifecycle is a <strong>protocol</strong>: send a <code>sim::event{Started}</code> carrier to the <code>fss/sim</code> standard endpoint; the binding drives <code>sc_start</code>.  Out-of-process transports (e.g. zenoh, built in <code>transports/zenoh/</code>) don't use this ABI.
+Any source language can emit these three symbols.  The host loads the .dylib and drives it through this ABI — no shared headers beyond <code>fss/artefact_abi.h</code>.  Lifecycle is a <strong>protocol</strong>: send a <code>sim::event{Started}</code> carrier to the <code>fss/sim</code> standard endpoint; the binding drives <code>sc_start</code>.  This is the <strong>universal create path</strong>: every transport's <code>open("&lt;node&gt;=&lt;path&gt;")</code> dlopens + <code>fss_create</code>s the artefact — the deployment mode only changes <em>where</em> (host process / receiver process / remote host) and whether a process is forked first.
 </div>
 
 </div>
@@ -513,10 +513,15 @@ abi/                ← the ABI (normative for dlopen family)
     └── artefact_abi.h   .dylib entry points (normative for dlopen)
 
 languages/          ← one per language, all see the same ABI
-└── systemc/        (SystemC/TLM binding; today's only binding)
+├── core-c/         (carrier-agnostic C helpers: meta, wire, hash)
+├── systemc-tlm/    (SystemC/TLM binding)
+├── rust/  fmi/  python/   (cdylib / FMU / ctypes bindings)
+└── python-loader/  (embeds CPython → a .py model is a dlopen'd artefact)
 
 transports/         ← one per transport, all see the same ABI
-└── inproc/         (dlopen + dispatch; working POC)
+├── inproc/         (identity send; in-process)
+├── shm/            (shared-memory ring + reply-ring, cross-process)
+└── zenoh/          (query-reply + pub-sub, network / cross-host)
 ```
 
 <div class="callout green" style="margin-top:0.5em; text-align:center">

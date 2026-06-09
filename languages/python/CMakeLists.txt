@@ -1,8 +1,10 @@
 # languages/python — FSS Python language binding (ctypes, carrier-agnostic).
 #
-# Python can't be a dlopen'd artefact (it's an embedded interpreter), so it
-# participates as a HOST/driver (load a transport plugin, drive its vtable) or
-# as a receiver process (register a Python receive sink).
+# Via THIS binding (ctypes) Python participates as a HOST/driver (load a
+# transport plugin, drive its vtable) or a receiver process (register a Python
+# receive sink) — the interpreter itself is not a cdylib.  (To run a .py model
+# as a dlopen'd artefact instead, see languages/python-loader, which embeds
+# CPython.)
 #
 # The interop self-test drives the real in-proc transport + fss_minimal_echo
 # artefact from Python. Those targets live under examples/ (configured AFTER

@@ -1,9 +1,9 @@
 """fss — Python language binding for the Federated Simulation Standard.
 
 The carrier-agnostic glue that lets Python speak the reference C ABI
-(``abi/include/fss/*.h``) via ``ctypes``. Unlike C/Rust — which compile to a
-``cdylib`` the binary-loader transports ``dlopen`` as an artefact — a Python
-interpreter cannot be loaded as an artefact. So Python participates as either:
+(``abi/include/fss/*.h``) via ``ctypes``. A Python interpreter is not itself a
+``cdylib``, so it is not directly ``dlopen``-able; via this binding Python
+participates as either:
 
 * a **host/driver**: load a transport plugin (.so/.dylib), create it, and use
   its vtable (open / get_endpoint / bind / send_to) to drive carriers — the
@@ -11,6 +11,10 @@ interpreter cannot be loaded as an artefact. So Python participates as either:
 * a **receiver process**: register a Python ``receive`` callback as an endpoint
   sink (e.g. the SHM transport's ``fss_shm_set_sink``) and consume carriers
   cross-process.
+
+(A Python *model* can also be a fully ``dlopen``'d artefact — see
+``languages/python-loader``, a C cdylib that embeds CPython and bridges a ``.py``
+model's endpoints, so a transport's ``open()`` instantiates it like any other.)
 
 It is a language binding, not a carrier binding: it knows nothing about any
 particular carrier. Carrier-specific parsing lives in the model/example.
