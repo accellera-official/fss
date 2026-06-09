@@ -315,8 +315,17 @@ static int drive_frames(fss_endpoint_t *send_ep, int frames)
     for (int i = 0; i < frames; i++) {
         uint8_t buf[16]; make_frame(buf, i);
         fss_carrier_t c; fill_can_carrier(&c, buf);
-        if (send_ep->send(send_ep->send_ctx, &c) == FSS_SEND_OK) acked++;
-        else fprintf(stderr, "[WARN] frame %d not acked\n", i);
+        /* Retry an unacked round-trip a few times: on a freshly-connected zenoh
+         * query-reply hop the queryable may not be matched for the very first
+         * send.  Re-sending is safe — the device counts to >=N either way. */
+        int ok = 0;
+        for (int attempt = 0; attempt < 5 && !ok; attempt++) {
+            fill_can_carrier(&c, buf);
+            if (send_ep->send(send_ep->send_ctx, &c) == FSS_SEND_OK) ok = 1;
+            else msleep(50);
+        }
+        if (ok) acked++;
+        else fprintf(stderr, "[WARN] frame %d not acked after retries\n", i);
     }
     return acked;
 }
@@ -476,8 +485,11 @@ int main(int argc, char *argv[])
 
     {
         /* Final settle so any zenoh pub/sub or queryable match completes before
-         * the first frame (an unmatched publish is silently dropped). */
-        if (hop1_kind == K_ZENOH || hop2_kind == K_ZENOH) msleep(500);
+         * the first frame (an unmatched publish is silently dropped).  The
+         * two-zenoh-hop case sets up two sessions across three processes, so
+         * give it more margin. */
+        if (hop1_kind == K_ZENOH && hop2_kind == K_ZENOH)      msleep(900);
+        else if (hop1_kind == K_ZENOH || hop2_kind == K_ZENOH) msleep(500);
         int acked = drive_frames(&ini, frames);
         int kids_ok = all_children_ok(kids, nkids);
         if (acked == frames && kids_ok) {
