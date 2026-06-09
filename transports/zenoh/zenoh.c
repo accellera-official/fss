@@ -22,12 +22,23 @@
 #include "fss/c/wire.h"      /* generic pointer-inlining serializer */
 #include "fss/c/meta.h"      /* fss_meta_flatten: drop non_serializable atoms + re-hash */
 
+#include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include <zenoh.h>
+
+/* ── artefact ABI (fss/artefact_abi.h) ────────────────────────────────────── */
+/* open("<node>=<path>[@<inbound-endpoint>]") brings an artefact to life on THIS
+ * (the remote) host (dlopen + fss_create) and wires its inbound endpoint as the
+ * receive sink — the universal "a transport instantiates the artefact" path
+ * (transport_abi.h / artefact_abi.h).  Only atom BYTES cross the zenoh session;
+ * the hosted artefact runs in this process. */
+typedef fss_node_t     *(*fss_create_fn)      (fss_transport_t *, const char *);
+typedef void            (*fss_destroy_fn)     (fss_node_t *);
+typedef fss_endpoint_t *(*fss_get_endpoint_fn)(fss_node_t *, const char *);
 
 /* ── wire framing ─────────────────────────────────────────────────────────── */
 /*
@@ -126,6 +137,13 @@ typedef struct {
     int               recv_declared;
 
     fss_node_t       *open_sentinel;
+
+    /* Hosted artefact (open("<node>=<path>[@<ep>]")); all NULL when open() took
+     * the legacy sentinel form or a bare endpoint was wired via set_sink. */
+    void                *art_dl;
+    fss_destroy_fn       art_destroy;
+    fss_get_endpoint_fn  art_get_endpoint;
+    fss_node_t          *art_node;
 } zenoh_state;
 
 /* A non-null, non-dereferenced sentinel returned by open(): zenoh does not load
@@ -352,21 +370,142 @@ static void sample_handler(z_loaned_sample_t *sample, void *context)
 
 /* ── vtable ───────────────────────────────────────────────────────────────── */
 
-static fss_node_t *zenoh_open_vt(void *self, const char *name)
+/* Register the receive delivery target and declare this node's queryable
+ * (request/reply) or subscriber (pub/sub) on its key prefix.  Shared by
+ * fss_zenoh_set_sink and open()'s auto-wire.  Idempotent on recv_declared. */
+static void zenoh_install_sink(zenoh_state *s, fss_endpoint_t *sink)
 {
-    (void)name;
-    zenoh_state *s = (zenoh_state *)self;
-    s->open_sentinel = (fss_node_t *)&g_open_sentinel;
-    return s->open_sentinel;
+    s->sink = sink;
+    if (!sink || !s->session_open || s->recv_declared) return;
+
+    z_view_keyexpr_t ke;
+    if (z_view_keyexpr_from_str(&ke, s->key_prefix) < 0) {
+        fprintf(stderr, "fss_zenoh: bad key prefix '%s'\n", s->key_prefix);
+        return;
+    }
+
+    if (s->pubsub) {
+        z_owned_closure_sample_t closure;
+        z_closure(&closure, sample_handler, NULL, s);
+        if (z_declare_subscriber(z_loan(s->session), &s->subscriber,
+                                 z_loan(ke), z_move(closure), NULL) < 0) {
+            fprintf(stderr, "fss_zenoh: declare_subscriber failed\n");
+            return;
+        }
+    } else {
+        z_owned_closure_query_t closure;
+        z_closure(&closure, query_handler, NULL, s);
+        if (z_declare_queryable(z_loan(s->session), &s->queryable,
+                                z_loan(ke), z_move(closure), NULL) < 0) {
+            fprintf(stderr, "fss_zenoh: declare_queryable failed\n");
+            return;
+        }
+    }
+    s->recv_declared = 1;
 }
 
-static void zenoh_close_vt(void *self, fss_node_t *node) { (void)self; (void)node; }
+/* open(name): the universal "instantiate + connect a node here" verb
+ * (transport_abi.h).  "<node>=<path>[@<ep>]" dlopens + fss_create's the artefact
+ * on this host and (if @<ep>) wires that inbound endpoint as the receive sink
+ * (declaring the queryable/subscriber); returns the real node so get_endpoint
+ * can resolve its other endpoints.  A name with no '=' is the legacy sentinel
+ * form (host wires the receive side via fss_zenoh_set_sink). */
+static fss_node_t *zenoh_open_vt(void *self, const char *name)
+{
+    zenoh_state *s = (zenoh_state *)self;
+
+    const char *eq = name ? strchr(name, '=') : NULL;
+    if (!eq) {
+        s->open_sentinel = (fss_node_t *)&g_open_sentinel;
+        return s->open_sentinel;
+    }
+    if (s->art_node) {
+        fprintf(stderr, "fss_zenoh: open: an artefact is already hosted\n");
+        return NULL;
+    }
+
+    /* Parse "<node>=<path>[@<inbound-endpoint>]". */
+    char node_name[128], path[512], inbound[128];
+    size_t nlen = (size_t)(eq - name);
+    if (nlen == 0 || nlen >= sizeof(node_name)) {
+        fprintf(stderr, "fss_zenoh: open: bad node name in '%s'\n", name);
+        return NULL;
+    }
+    memcpy(node_name, name, nlen);
+    node_name[nlen] = '\0';
+
+    const char *rest = eq + 1;
+    const char *at   = strchr(rest, '@');
+    inbound[0] = '\0';
+    if (at) {
+        size_t plen = (size_t)(at - rest);
+        if (plen >= sizeof(path)) return NULL;
+        memcpy(path, rest, plen);
+        path[plen] = '\0';
+        snprintf(inbound, sizeof(inbound), "%s", at + 1);
+    } else {
+        snprintf(path, sizeof(path), "%s", rest);
+    }
+
+    void *dl = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!dl) {
+        fprintf(stderr, "fss_zenoh: open: dlopen %s: %s\n", path, dlerror());
+        return NULL;
+    }
+    fss_create_fn       create_fn  = (fss_create_fn)      dlsym(dl, "fss_create");
+    fss_destroy_fn      destroy_fn = (fss_destroy_fn)     dlsym(dl, "fss_destroy");
+    fss_get_endpoint_fn get_ep_fn  = (fss_get_endpoint_fn)dlsym(dl, "fss_get_endpoint");
+    if (!create_fn || !destroy_fn || !get_ep_fn) {
+        fprintf(stderr, "fss_zenoh: open: dlsym on %s: %s\n", path, dlerror());
+        dlclose(dl);
+        return NULL;
+    }
+    fss_node_t *node = create_fn(&s->transport, node_name);
+    if (!node) {
+        fprintf(stderr, "fss_zenoh: open: fss_create failed for '%s'\n", node_name);
+        dlclose(dl);
+        return NULL;
+    }
+
+    s->art_dl           = dl;
+    s->art_destroy      = destroy_fn;
+    s->art_get_endpoint = get_ep_fn;
+    s->art_node         = node;
+
+    if (inbound[0]) {
+        fss_endpoint_t *ep = get_ep_fn(node, inbound);
+        if (!ep) {
+            fprintf(stderr, "fss_zenoh: open: artefact '%s' has no endpoint '%s'\n",
+                    node_name, inbound);
+            destroy_fn(node);
+            dlclose(dl);
+            s->art_dl = NULL; s->art_destroy = NULL;
+            s->art_get_endpoint = NULL; s->art_node = NULL;
+            return NULL;
+        }
+        zenoh_install_sink(s, ep);
+    }
+    return node;
+}
+
+static void zenoh_close_vt(void *self, fss_node_t *node)
+{
+    zenoh_state *s = (zenoh_state *)self;
+    if (s->art_node && node == s->art_node) {
+        if (s->art_destroy) s->art_destroy(node);
+        if (s->art_dl)      dlclose(s->art_dl);
+        s->art_node = NULL; s->art_dl = NULL;
+        s->art_destroy = NULL; s->art_get_endpoint = NULL;
+    }
+}
 
 static fss_endpoint_t *zenoh_get_endpoint_vt(void *self, fss_node_t *node,
                                              const char *endpoint_name)
 {
-    (void)self; (void)node; (void)endpoint_name;
-    return NULL;   /* sink installed via fss_zenoh_set_sink */
+    zenoh_state *s = (zenoh_state *)self;
+    if (s->art_node && node == s->art_node && s->art_get_endpoint)
+        return s->art_get_endpoint(node, endpoint_name);
+    return NULL;   /* no hosted artefact; sink wired via fss_zenoh_set_sink */
 }
 
 /* bind(local, peer_key): install the send fn (request/reply or publish) with a
@@ -405,34 +544,7 @@ static int zenoh_send_to_vt(void *self, const char *peer_locator, fss_carrier_t 
 FSS_EXPORT void fss_zenoh_set_sink(fss_transport_t *transport, fss_endpoint_t *sink)
 {
     if (!transport) return;
-    zenoh_state *s = (zenoh_state *)transport->self;
-    s->sink = sink;
-    if (!sink || !s->session_open || s->recv_declared) return;
-
-    z_view_keyexpr_t ke;
-    if (z_view_keyexpr_from_str(&ke, s->key_prefix) < 0) {
-        fprintf(stderr, "fss_zenoh: bad key prefix '%s'\n", s->key_prefix);
-        return;
-    }
-
-    if (s->pubsub) {
-        z_owned_closure_sample_t closure;
-        z_closure(&closure, sample_handler, NULL, s);
-        if (z_declare_subscriber(z_loan(s->session), &s->subscriber,
-                                 z_loan(ke), z_move(closure), NULL) < 0) {
-            fprintf(stderr, "fss_zenoh: declare_subscriber failed\n");
-            return;
-        }
-    } else {
-        z_owned_closure_query_t closure;
-        z_closure(&closure, query_handler, NULL, s);
-        if (z_declare_queryable(z_loan(s->session), &s->queryable,
-                                z_loan(ke), z_move(closure), NULL) < 0) {
-            fprintf(stderr, "fss_zenoh: declare_queryable failed\n");
-            return;
-        }
-    }
-    s->recv_declared = 1;
+    zenoh_install_sink((zenoh_state *)transport->self, sink);
 }
 
 /* ── config parsing ───────────────────────────────────────────────────────── */
@@ -517,6 +629,12 @@ FSS_EXPORT void fss_transport_destroy(fss_transport_t *transport)
     if (s->recv_declared) {
         if (s->pubsub) z_drop(z_move(s->subscriber));
         else           z_drop(z_move(s->queryable));
+    }
+    /* Tear down a hosted artefact (open("<node>=<path>[@<ep>]")); the receive
+     * side is dropped above, so no handler can be calling into it. */
+    if (s->art_node) {
+        if (s->art_destroy) s->art_destroy(s->art_node);
+        if (s->art_dl)      dlclose(s->art_dl);
     }
     if (s->session_open) z_drop(z_move(s->session));
     free(s);

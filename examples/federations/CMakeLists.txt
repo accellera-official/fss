@@ -15,6 +15,14 @@ else()
     message(STATUS "examples/federations/fss_shm_can skipped — needs fss_shm + fss-known-carrier-can (jsonnet/python3)")
 endif()
 
+# Phase-1 smoke: shm's universal open() hosts fss_minimal_echo in-process and a
+# carrier round-trips to it (proves open()=instantiate+connect on shm).
+if(TARGET fss_shm AND TARGET fss_minimal_echo)
+    add_subdirectory(fss_shm_hosted_echo)
+else()
+    message(STATUS "examples/federations/fss_shm_hosted_echo skipped — needs fss_shm + fss_minimal_echo")
+endif()
+
 # Transport-agnostic request/reply test: proves the cross-process return-path
 # (status + in-place write-back).  Runs over the SHM reply-ring always, and over
 # zenoh query/reply when fss_zenoh was built.  Needs fss_shm at minimum.

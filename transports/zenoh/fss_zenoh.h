@@ -27,11 +27,15 @@
  * e.g. "key=fss/spi;mode=peer".
  *
  * vtable (fss/transport_abi.h):
- *   open(name)               — registers a local delivery target; returns a
- *                              non-null sentinel node (no dlopen — see above).
- *   close(node)              — no-op for the sentinel.
- *   get_endpoint(node, name) — not used (returns NULL); the receive SINK is
- *                              installed via fss_zenoh_set_sink() below.
+ *   open(name)               — "<node>=<path>[@<ep>]": dlopen + fss_create the
+ *                              artefact on this host and (if @<ep>) wire that
+ *                              inbound endpoint as the receive sink (declaring
+ *                              the queryable/subscriber); returns the real node.
+ *                              A name with no '=' is the legacy sentinel form
+ *                              (host wires the sink via fss_zenoh_set_sink).
+ *   close(node)              — destroy a hosted artefact (else no-op).
+ *   get_endpoint(node, name) — resolve a hosted artefact's endpoint; NULL with
+ *                              no artefact.
  *   bind(local, "<key>")     — install local->send: the z_get request/reply fn
  *                              (default) or the z_put publish fn (pubsub).
  *   send_to("<key>", c)      — one-shot request/reply or publish, per mode.

@@ -149,27 +149,36 @@ Semaphores:     /fss_sem_<channel>_A2B   (A → B direction)
 allocates its private state and stores the channel name.  No SHM is touched
 yet — deferred to `open`.
 
+> **Note (as implemented):** role + mode + channel are selected in `config`
+> (`"create[-rr]:<channel>"` / `"attach[-rr]:<channel>"`), and the SHM segment
+> + semaphores are set up *there*, in `create`, not in `open` — so the segment
+> exists before any `open`/`bind`.  The `open` semantics below describe the
+> current universal-open behaviour.
+
 ### `open(name)`
 
-`name` is `"<node>=<role>"` where role is `"creator"` or `"attacher"`.
+`open` is the universal "instantiate + connect a node here" verb (transport_abi.h):
+`name` is `"<node>=<path>[@<inbound-endpoint>]"`.
 
-- **Creator** (`O_CREAT | O_EXCL`): creates the SHM segment + both semaphores,
-  writes the `shm_header_t`, sets `sem_empty = ring_size`, `sem_full = 0`.
-  Spawns the reader thread (see below).
-- **Attacher** (`O_RDWR`, no `O_CREAT`): opens an existing segment and both
-  semaphores.  Spawns the reader thread.
-- **First-creator-wins**: a caller that tries creator and gets `EEXIST` can
-  fall back to attacher.  A helper `open` variant `"<node>=auto"` tries creator
-  then attacher.
+- The transport `dlopen`s `<path>`, resolves the artefact ABI, and
+  `fss_create`s it as `<node>` **in this (the receiver's) process** — the
+  cross-process analogue of in-proc's `open` (SHM still moves only flat bytes
+  across the boundary; the model runs locally).
+- If `@<inbound-endpoint>` is given, that endpoint is wired as the receive sink
+  — which marks this instance the receive side and **spawns the reader thread**.
+- Returns the real `fss_node_t`, so `get_endpoint` can resolve the node's other
+  endpoints (e.g. a bridge's outbound socket to wire downstream).
 
-Returns a synthetic `fss_node_t` holding the per-node SHM state.
+A `name` with no `=` is the legacy form: register a delivery target, return a
+non-null sentinel, and let the host wire the receive side via `fss_shm_set_sink`
+(back-compat for a bare C sink or a Python receiver that can't be `dlopen`'d).
 
 ### `get_endpoint(node, endpoint_name)`
 
-Returns a synthetic `fss_endpoint_t` with `receive` wired to a local delivery
-function.  The endpoint name is stored for routing (inbound ring slots carry a
-destination string or hash in the slot header — see future work; for v0.1 the
-channel is point-to-point so the endpoint name is informational only).
+Resolves a hosted artefact's named endpoint (delegates to the artefact's
+`fss_get_endpoint`); returns `NULL` when no artefact is hosted.  For v0.1 the
+channel is point-to-point, so the ring itself needs no routing — the endpoint
+name selects *which* of a hosted node's endpoints to bind.
 
 ### `bind(local, "<channel>/<node>/<endpoint>")`
 

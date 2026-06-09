@@ -53,9 +53,11 @@
  * resolves the well-known factory symbols `fss_transport_create` /
  * `fss_transport_destroy` (declared below).  The host then uses only this
  * vtable, so it is fully transport-agnostic — swapping in-proc for zenoh is a
- * config change, not a recompile.  Artefacts are in turn loaded *by* the
- * transport via `open(name)` (the name format is transport-defined; the in-
- * proc transport reads it as "<node>=<dll-path>").  So both transports and
+ * config change, not a recompile.  Artefacts are in turn instantiated *by* the
+ * transport via `open(name)` — the universal create path: every transport
+ * dlopens + fss_create's the artefact, differing only in WHERE (same process /
+ * receiver process / remote host) and whether a process is forked first.  The
+ * locator is "<node>=<path>[@<inbound-endpoint>]".  So both transports and
  * artefacts are dlopen plugins against this header-only ABI; the host links
  * neither — only these headers and libdl.
  */
@@ -90,9 +92,19 @@ enum {
 typedef struct fss_transport fss_transport_t;
 struct fss_transport {
     void *self;
-    /* `name` is a string identifying what to open.  The format is
-     * transport-defined for now; the FSS spec will eventually fix it
-     * (likely a hierarchical path or URI-shaped). */
+    /* open(name): the universal "instantiate + connect a node here" verb.  A
+     * transport brings an artefact to life by dlopen + fss_create (artefact_abi.h)
+     * and returns its node handle; the deployment mode only changes WHERE that
+     * happens (in the host's process for in-proc, in the receiver's process for
+     * shm, on the remote host for zenoh — but the artefact is always dlopened
+     * and created through these symbols).  `name` is a locator
+     * "<node>=<path>[@<inbound-endpoint>]": the optional @<ep> names the inbound
+     * endpoint to wire as the transport's receive sink (the "connect" half).
+     * The leading grammar is transport-common; the FSS spec will fix the full
+     * form (likely a hierarchical path or URI-shape).  A cross-process transport
+     * may also accept a bare name (no '=') and let the host wire the receive
+     * side via a transport-specific set_sink — a back-compat convenience, not
+     * the normative path. */
     fss_node_t     *(*open)        (void *self, const char *name);
     void            (*close)       (void *self, fss_node_t *node);
     fss_endpoint_t *(*get_endpoint)(void *self, fss_node_t *node,

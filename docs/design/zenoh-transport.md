@@ -38,6 +38,14 @@ field.
     two same-host peers rendezvous deterministically over that endpoint rather
     than relying on multicast discovery (which is often blocked/slow on a dev
     box — see "Discovery" below).
+- **`open(name)`** — the universal "instantiate + connect a node here" verb:
+  `name` is `"<node>=<path>[@<inbound-endpoint>]"`.  The transport `dlopen`s +
+  `fss_create`s the artefact **on this (the remote) host** and, if `@<ep>` is
+  given, wires that endpoint as the receive sink (declaring the
+  queryable/subscriber — see `set_sink`); returns the real node so
+  `get_endpoint` can resolve its other endpoints.  Only flat bytes cross the
+  session; the model runs in this process.  A bare name (no `=`) is the legacy
+  sentinel form (host wires the sink via `fss_zenoh_set_sink`).
 - **`bind(local, peer_key)`** — install `local->send`: the `z_get` request/reply
   fn (default) or the `z_put` publish fn (pubsub).  `peer_key` is the peer's
   key expression.
@@ -46,7 +54,8 @@ field.
   `fss_shm_set_sink`): declares the receive side on this node's `key` prefix —
   a `z_queryable` (request/reply) whose handler delivers to the sink then
   replies with the mutated bytes + status, or a `z_subscriber` (pubsub) whose
-  handler just delivers.
+  handler just delivers.  `open(...@<ep>)` calls this internally; a host only
+  calls it directly for a bare sink or a peer that can't be `dlopen`'d.
 
 ## Wire framing
 
