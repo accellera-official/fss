@@ -40,24 +40,30 @@
 /* ── segment layout (design §3) ───────────────────────────────────────────── */
 
 #define FSS_SHM_MAGIC      0x46535348u   /* "FSSH" */
-#define FSS_SHM_VERSION    1u
+#define FSS_SHM_VERSION    2u             /* v2: optional synchronous reply ring */
 #define FSS_SHM_RING_SIZE  256u          /* default slot count (power of two)   */
 #define SLOT_DATA_CAP      64u           /* per-slot inline data capacity       */
 
 typedef struct {
-    uint32_t magic;      /* 0x46535348 */
-    uint32_t version;    /* 1 */
-    uint32_t ring_size;  /* slot count */
+    uint32_t magic;       /* 0x46535348 */
+    uint32_t version;     /* 2 */
+    uint32_t ring_size;   /* slot count (each ring) */
     uint32_t _pad;
-    uint64_t head;       /* writer increments; reader reads */
-    uint64_t tail;       /* reader increments; writer reads */
-    uint8_t  _pad2[32];  /* round the header to 64 bytes */
+    uint64_t head;        /* request ring: writer increments; reader reads */
+    uint64_t tail;        /* request ring: reader increments; writer reads */
+    uint64_t reply_head;  /* reply ring: reader (receiver) increments       */
+    uint64_t reply_tail;  /* reply ring: writer (sender) increments         */
+    uint8_t  _pad2[16];   /* round the header to 64 bytes */
 } shm_header_t;
 
+/* A request slot carries the carrier id + flat data bytes.  On the REPLY ring
+ * the same struct also carries the receiver's status: a round-trip send writes
+ * the request, the receiver mutates the flat bytes in place (e.g. a write-back
+ * Status field) and echoes them back here along with the int it returned. */
 typedef struct {
     uint64_t carrier_id;
     uint32_t data_size;
-    uint32_t _pad;
+    int32_t  status;     /* reply ring: the receiver's return code (request ring: unused) */
     uint8_t  data[SLOT_DATA_CAP];
 } slot_t;
 
@@ -68,18 +74,24 @@ typedef struct {
 
     char             channel[256];
     int              is_creator;
+    int              round_trip;   /* 1 = synchronous request/reply ring enabled */
 
     void            *map;          /* base of the mmap'd segment */
     size_t           map_size;
     shm_header_t    *hdr;
-    slot_t          *slots;
+    slot_t          *slots;        /* request ring */
+    slot_t          *reply_slots;  /* reply ring (round_trip only) */
 
-    sem_t           *sem_empty;    /* free slots the writer may fill */
-    sem_t           *sem_full;     /* ready slots the reader may consume */
+    sem_t           *sem_empty;    /* free request slots the writer may fill */
+    sem_t           *sem_full;     /* ready request slots the reader may consume */
+    sem_t           *sem_reply_empty;  /* free reply slots (round_trip)     */
+    sem_t           *sem_reply_full;   /* ready replies the sender may take (round_trip) */
 
     char             shm_name[256];
     char             sem_empty_name[256];
     char             sem_full_name[256];
+    char             sem_reply_empty_name[256];
+    char             sem_reply_full_name[256];
 
     fss_endpoint_t  *sink;         /* receive delivery target (fss_shm_set_sink) */
 
@@ -102,6 +114,8 @@ static void make_names(shm_state *s, const char *channel)
     snprintf(s->shm_name,       sizeof(s->shm_name),       "/fss_shm_%s",    channel);
     snprintf(s->sem_empty_name, sizeof(s->sem_empty_name), "/fss_sem_%s_e",  channel);
     snprintf(s->sem_full_name,  sizeof(s->sem_full_name),  "/fss_sem_%s_f",  channel);
+    snprintf(s->sem_reply_empty_name, sizeof(s->sem_reply_empty_name), "/fss_sem_%s_re", channel);
+    snprintf(s->sem_reply_full_name,  sizeof(s->sem_reply_full_name),  "/fss_sem_%s_rf", channel);
 }
 
 /* ── ring write (design §4: shm_send_fn / send_to share this) ─────────────── */
@@ -125,6 +139,7 @@ static int shm_write_slot(shm_state *s, fss_carrier_t *carrier)
 
     slot->carrier_id = carrier->id;
     slot->data_size  = (uint32_t)carrier->data_size;
+    slot->status     = 0;
     if (carrier->data_size && carrier->data_ptr)
         memcpy(slot->data, carrier->data_ptr, carrier->data_size);
 
@@ -139,10 +154,46 @@ static int shm_write_slot(shm_state *s, fss_carrier_t *carrier)
     return FSS_SEND_OK;
 }
 
-/* Installed as local->send by bind(); send_ctx is the shm_state. */
+/* Installed as local->send by bind() for a ONE-WAY channel; send_ctx is the
+ * shm_state.  Fire-and-forget: no status from the peer, no write-back. */
 static int shm_send_fn(void *send_ctx, fss_carrier_t *carrier)
 {
     return shm_write_slot((shm_state *)send_ctx, carrier);
+}
+
+/* Installed as local->send by bind() for a ROUND-TRIP channel.  Writes the
+ * request, then blocks on the reply ring until the receiver has handled it,
+ * copies the receiver's (possibly mutated) bytes back over the caller's carrier
+ * and returns the receiver's status.  This is the cross-process analogue of the
+ * in-proc identity send = peer->receive: synchronous, two-way, with in-place
+ * write-back (transport_abi.h "Return-path contract").  SPSC: one outstanding
+ * request at a time. */
+static int shm_request_reply(void *send_ctx, fss_carrier_t *carrier)
+{
+    shm_state *s = (shm_state *)send_ctx;
+    int rc = shm_write_slot(s, carrier);
+    if (rc != FSS_SEND_OK) return rc;
+
+    if (sem_wait(s->sem_reply_full) < 0)       /* await the receiver's reply */
+        return FSS_SEND_UNBOUND;
+
+    uint64_t rt = atomic_load_explicit((_Atomic uint64_t *)&s->hdr->reply_tail,
+                                       memory_order_relaxed);
+    slot_t *rslot = &s->reply_slots[rt % s->hdr->ring_size];
+
+    /* Copy the mutated data region back over the caller's carrier (bounded by
+     * what the caller provided), then read the receiver's status. */
+    if (carrier->data_ptr && carrier->data_size) {
+        uint32_t n = rslot->data_size;
+        if (n > carrier->data_size) n = (uint32_t)carrier->data_size;
+        memcpy(carrier->data_ptr, rslot->data, n);
+    }
+    int status = rslot->status;
+
+    atomic_store_explicit((_Atomic uint64_t *)&s->hdr->reply_tail, rt + 1,
+                          memory_order_release);
+    sem_post(s->sem_reply_empty);              /* free the reply slot */
+    return status;
 }
 
 /* ── reader thread (design §4) ────────────────────────────────────────────── */
@@ -163,7 +214,9 @@ static void *shm_reader(void *arg)
         slot_t *slot = &s->slots[tail % s->hdr->ring_size];
 
         /* Reconstruct a local carrier whose data_ptr points INTO the SHM slot
-         * — valid only for the duration of the receive call (design §4). */
+         * — valid only for the duration of the receive call (design §4).  The
+         * receive may MUTATE these bytes in place (e.g. write back a Status
+         * field); on a round-trip channel we echo the mutated bytes back. */
         fss_carrier_t c;
         c.id        = slot->carrier_id;
         c.data_ptr  = slot->data;
@@ -171,8 +224,27 @@ static void *shm_reader(void *arg)
         c.meta_ptr  = NULL;
         c.meta_size = 0;
 
+        int status = FSS_SEND_NO_RECEIVER;
         if (s->sink && s->sink->receive)
-            s->sink->receive(s->sink->self, &c);
+            status = s->sink->receive(s->sink->self, &c);
+
+        if (s->round_trip) {
+            /* Echo the (possibly mutated) bytes + status onto the reply ring,
+             * unblocking the sender waiting in shm_request_reply. */
+            if (sem_wait(s->sem_reply_empty) == 0) {
+                uint64_t rh = atomic_load_explicit((_Atomic uint64_t *)&s->hdr->reply_head,
+                                                   memory_order_relaxed);
+                slot_t *rslot = &s->reply_slots[rh % s->hdr->ring_size];
+                rslot->carrier_id = slot->carrier_id;
+                rslot->data_size  = slot->data_size;
+                rslot->status     = status;
+                if (slot->data_size)
+                    memcpy(rslot->data, slot->data, slot->data_size);
+                atomic_store_explicit((_Atomic uint64_t *)&s->hdr->reply_head, rh + 1,
+                                      memory_order_release);
+                sem_post(s->sem_reply_full);
+            }
+        }
 
         atomic_store_explicit((_Atomic uint64_t *)&s->hdr->tail, tail + 1,
                               memory_order_release);
@@ -183,11 +255,14 @@ static void *shm_reader(void *arg)
 
 /* ── segment + semaphore setup ────────────────────────────────────────────── */
 
-static int shm_setup(shm_state *s, const char *channel, int is_creator)
+static int shm_setup(shm_state *s, const char *channel, int is_creator, int round_trip)
 {
     make_names(s, channel);
     s->is_creator = is_creator;
-    s->map_size   = sizeof(shm_header_t) + (size_t)FSS_SHM_RING_SIZE * sizeof(slot_t);
+    s->round_trip = round_trip;
+    /* One ring for one-way; a second (reply) ring of equal size for round-trip. */
+    size_t n_rings = round_trip ? 2u : 1u;
+    s->map_size   = sizeof(shm_header_t) + n_rings * (size_t)FSS_SHM_RING_SIZE * sizeof(slot_t);
 
     int fd;
     if (is_creator) {
@@ -195,6 +270,8 @@ static int shm_setup(shm_state *s, const char *channel, int is_creator)
         shm_unlink(s->shm_name);
         sem_unlink(s->sem_empty_name);
         sem_unlink(s->sem_full_name);
+        sem_unlink(s->sem_reply_empty_name);
+        sem_unlink(s->sem_reply_full_name);
 
         fd = shm_open(s->shm_name, O_CREAT | O_EXCL | O_RDWR, 0600);
         if (fd < 0) { perror("fss_shm: shm_open(create)"); return -1; }
@@ -225,19 +302,27 @@ static int shm_setup(shm_state *s, const char *channel, int is_creator)
 
     s->hdr   = (shm_header_t *)s->map;
     s->slots = (slot_t *)((uint8_t *)s->map + sizeof(shm_header_t));
+    /* Reply ring (round_trip): immediately after the request ring. */
+    s->reply_slots = round_trip ? &s->slots[FSS_SHM_RING_SIZE] : NULL;
 
     if (is_creator) {
-        /* Initialise the header (magic published LAST, below) and create both
+        /* Initialise the header (magic published LAST, below) and create the
          * sems BEFORE publishing magic, so any attacher that observes magic is
          * guaranteed the sems already exist. */
         memset(s->hdr, 0, sizeof(*s->hdr));
         s->hdr->version   = FSS_SHM_VERSION;
         s->hdr->ring_size = FSS_SHM_RING_SIZE;
-        /* head/tail already zeroed */
+        /* head/tail/reply_head/reply_tail already zeroed */
 
         s->sem_empty = sem_open(s->sem_empty_name, O_CREAT | O_EXCL, 0600, FSS_SHM_RING_SIZE);
         s->sem_full  = sem_open(s->sem_full_name,  O_CREAT | O_EXCL, 0600, 0);
-        if (s->sem_empty != SEM_FAILED && s->sem_full != SEM_FAILED) {
+        if (round_trip) {
+            s->sem_reply_empty = sem_open(s->sem_reply_empty_name, O_CREAT | O_EXCL, 0600, FSS_SHM_RING_SIZE);
+            s->sem_reply_full  = sem_open(s->sem_reply_full_name,  O_CREAT | O_EXCL, 0600, 0);
+        }
+        if (s->sem_empty != SEM_FAILED && s->sem_full != SEM_FAILED
+            && (!round_trip || (s->sem_reply_empty != SEM_FAILED
+                                && s->sem_reply_full != SEM_FAILED))) {
             /* Publish: release-store magic after sems + header are in place. */
             atomic_store_explicit((_Atomic uint32_t *)&s->hdr->magic,
                                   FSS_SHM_MAGIC, memory_order_release);
@@ -261,15 +346,25 @@ static int shm_setup(shm_state *s, const char *channel, int is_creator)
         /* magic implies the sems exist (creator created them first). */
         s->sem_empty = sem_open(s->sem_empty_name, 0);
         s->sem_full  = sem_open(s->sem_full_name,  0);
+        if (round_trip) {
+            s->sem_reply_empty = sem_open(s->sem_reply_empty_name, 0);
+            s->sem_reply_full  = sem_open(s->sem_reply_full_name,  0);
+        }
     }
-    if (s->sem_empty == SEM_FAILED || s->sem_full == SEM_FAILED) {
+    if (s->sem_empty == SEM_FAILED || s->sem_full == SEM_FAILED
+        || (round_trip && (s->sem_reply_empty == SEM_FAILED
+                           || s->sem_reply_full == SEM_FAILED))) {
         perror("fss_shm: sem_open");
         if (s->sem_empty != SEM_FAILED) sem_close(s->sem_empty);
         if (s->sem_full  != SEM_FAILED) sem_close(s->sem_full);
+        if (s->sem_reply_empty && s->sem_reply_empty != SEM_FAILED) sem_close(s->sem_reply_empty);
+        if (s->sem_reply_full  && s->sem_reply_full  != SEM_FAILED) sem_close(s->sem_reply_full);
         s->sem_empty = s->sem_full = NULL;
+        s->sem_reply_empty = s->sem_reply_full = NULL;
         munmap(s->map, s->map_size); s->map = NULL;
         if (is_creator) { shm_unlink(s->shm_name);
-                          sem_unlink(s->sem_empty_name); sem_unlink(s->sem_full_name); }
+                          sem_unlink(s->sem_empty_name); sem_unlink(s->sem_full_name);
+                          sem_unlink(s->sem_reply_empty_name); sem_unlink(s->sem_reply_full_name); }
         return -1;
     }
 
@@ -306,16 +401,18 @@ static fss_endpoint_t *shm_get_endpoint_vt(void *self, fss_node_t *node,
     return NULL;   /* SHM has no artefact endpoints; sink is set via fss_shm_set_sink */
 }
 
-/* bind(local, "<channel>/<endpoint>"): install the slot-writing send fn.  The
- * peer_locator names the channel/endpoint; for v0.1 SPSC (one channel per
- * instance) it is validated/recorded but routing is point-to-point. */
+/* bind(local, "<channel>/<endpoint>"): install the send fn.  Round-trip
+ * channels get the synchronous request/reply fn (status + write-back); one-way
+ * channels get the fire-and-forget slot writer.  The peer_locator names the
+ * channel/endpoint; for v0.1 SPSC (one channel per instance) it is
+ * validated/recorded but routing is point-to-point. */
 static int shm_bind_vt(void *self, fss_endpoint_t *local, const char *peer_locator)
 {
     shm_state *s = (shm_state *)self;
     if (!local) return FSS_SEND_UNBOUND;
     (void)peer_locator;   /* v0.1: single channel; locator is informational */
     if (!s->map) return FSS_SEND_UNBOUND;
-    local->send     = shm_send_fn;
+    local->send     = s->round_trip ? shm_request_reply : shm_send_fn;
     local->send_ctx = s;
     return FSS_SEND_OK;
 }
@@ -325,7 +422,7 @@ static int shm_send_to_vt(void *self, const char *peer_locator, fss_carrier_t *c
     shm_state *s = (shm_state *)self;
     (void)peer_locator;
     if (!s->map) return FSS_SEND_UNBOUND;
-    return shm_write_slot(s, carrier);
+    return s->round_trip ? shm_request_reply(s, carrier) : shm_write_slot(s, carrier);
 }
 
 /* ── public extra symbol ──────────────────────────────────────────────────── */
@@ -348,21 +445,28 @@ FSS_EXPORT void fss_shm_set_sink(fss_transport_t *transport, fss_endpoint_t *sin
 
 /* ── factory ──────────────────────────────────────────────────────────────── */
 
-/* config = "create:<channel>" or "attach:<channel>". */
+/* config selects role and mode:
+ *   "create:<channel>"    / "attach:<channel>"     — one-way (fire-and-forget)
+ *   "create-rr:<channel>" / "attach-rr:<channel>"  — synchronous request/reply
+ * The "-rr" variants add a reply ring so a bound send() returns the receiver's
+ * status with the (possibly mutated) carrier bytes copied back — the cross-
+ * process return-path contract (transport_abi.h). */
 FSS_EXPORT fss_transport_t *fss_transport_create(const char *config)
 {
     if (!config) {
-        fprintf(stderr, "fss_shm: config must be \"create:<channel>\" or "
-                        "\"attach:<channel>\"\n");
+        fprintf(stderr, "fss_shm: config must be \"create[-rr]:<channel>\" or "
+                        "\"attach[-rr]:<channel>\"\n");
         return NULL;
     }
 
-    int is_creator;
+    int is_creator, round_trip;
     const char *channel;
-    if (strncmp(config, "create:", 7) == 0) { is_creator = 1; channel = config + 7; }
-    else if (strncmp(config, "attach:", 7) == 0) { is_creator = 0; channel = config + 7; }
+    if      (strncmp(config, "create-rr:", 10) == 0) { is_creator = 1; round_trip = 1; channel = config + 10; }
+    else if (strncmp(config, "attach-rr:", 10) == 0) { is_creator = 0; round_trip = 1; channel = config + 10; }
+    else if (strncmp(config, "create:",     7) == 0) { is_creator = 1; round_trip = 0; channel = config + 7;  }
+    else if (strncmp(config, "attach:",     7) == 0) { is_creator = 0; round_trip = 0; channel = config + 7;  }
     else {
-        fprintf(stderr, "fss_shm: bad config '%s' (need create:/attach:)\n", config);
+        fprintf(stderr, "fss_shm: bad config '%s' (need create[-rr]:/attach[-rr]:)\n", config);
         return NULL;
     }
     if (!*channel) {
@@ -381,7 +485,7 @@ FSS_EXPORT fss_transport_t *fss_transport_create(const char *config)
     s->transport.bind         = shm_bind_vt;
     s->transport.send_to      = shm_send_to_vt;
 
-    if (shm_setup(s, channel, is_creator) != 0) {
+    if (shm_setup(s, channel, is_creator, round_trip) != 0) {
         free(s);
         return NULL;
     }
@@ -402,6 +506,8 @@ FSS_EXPORT void fss_transport_destroy(fss_transport_t *transport)
 
     if (s->sem_empty) sem_close(s->sem_empty);
     if (s->sem_full)  sem_close(s->sem_full);
+    if (s->sem_reply_empty) sem_close(s->sem_reply_empty);
+    if (s->sem_reply_full)  sem_close(s->sem_reply_full);
     if (s->map)       munmap(s->map, s->map_size);
 
     /* Creator owns the names (design §5: two-process SPSC). */
@@ -409,6 +515,8 @@ FSS_EXPORT void fss_transport_destroy(fss_transport_t *transport)
         shm_unlink(s->shm_name);
         sem_unlink(s->sem_empty_name);
         sem_unlink(s->sem_full_name);
+        sem_unlink(s->sem_reply_empty_name);
+        sem_unlink(s->sem_reply_full_name);
     }
     free(s);
 }

@@ -15,21 +15,27 @@ meta at runtime.  `CMakeLists.txt` generates only the id + CBOR meta
 
 ## Atom composition
 
-Faithful TLM-2.0 generic payload (all 10 attributes):
+This is the COMPLETE (live) carrier — the real in-memory layout of a
+`tlm_generic_payload`, so an in-process peer can take the zero-copy fast path
+(`core::TypeId` marks the vtable pointer at offset 0):
 
 | Offset | Size | Atom                    |
 |--------|------|-------------------------|
-| 0      | 8    | `txn::Locator`          |
-| 8      | 4    | `txn::Operation` (`Read=0, Write=1, Ignore=2`) |
-| 12     | 4    | `txn::Length`           |
-| 16     | 8    | `txn::Data` (local-ptr) |
-| 24     | 4    | `txn::Status` (signed `tlm_response_status`) |
-| 28     | 4    | `txn::StreamingWidth`   |
-| 32     | 8    | `txn::ByteEnable` (local-ptr) |
-| 40     | 4    | `txn::ByteEnableLength` |
-| 44     | 1    | `txn::DmiAllowed`       |
-| 48     | 4    | `tlm::GpOption` (inline; not a generic `txn::` atom) |
+| 0      | 8    | `core::TypeId` (vtable ptr; native-object marker, `non_serializable`) |
+| 8      | 8    | `txn::Locator`          |
+| 16     | 4    | `txn::Operation` (`Read=0, Write=1, Ignore=2`) |
+| 24     | 8    | `txn::Data` (local-ptr) |
+| 32     | 4    | `txn::Length`           |
+| 36     | 4    | `txn::Status` (signed `tlm_response_status`) |
+| 40     | 1    | `txn::DmiAllowed`       |
+| 48     | 8    | `txn::ByteEnable` (local-ptr) |
+| 56     | 4    | `txn::ByteEnableLength` |
+| 60     | 4    | `txn::StreamingWidth`   |
+| 64     | 4    | `tlm::GpOption` (inline; not a generic `txn::` atom) |
 | —      | —    | `core::Extensions` (sub-meta; no data bytes) |
+
+(Offsets are the pinned `tlm_generic_payload` layout — vtable at 0, `sizeof` 136;
+`m_extensions`/`m_mm`/`m_ref_count` are not described, not serialisable.)
 
 Per-field mutability, role, and phase are intrinsic to each atom; see [`atoms/`](../../atoms/) for the atom catalogue.
 
@@ -43,6 +49,17 @@ is `bstr`).
 the carrier id; it is a sub-meta (nested meta over the one data
 region; no data bytes of its own) (see
 [docs/spec/04-protocols.md](../../docs/spec/04-protocols.md) §Extensions).
+
+### Live form vs flat form
+
+This authored carrier is the **live** form: `data_ptr` references a real
+`tlm_generic_payload`, and `core::TypeId` marks the vtable so an in-process peer
+that recognises the carrier id may cast `data_ptr` directly (zero-copy) — the
+binding confirms with a runtime `typeid==` through the vptr.  The **flat**
+(portable) form is **not authored**: a wire transport derives it at runtime by
+dropping the `non_serializable` `core::TypeId` atom, inlining the `fss:local-ptr`
+payloads, and re-hashing — yielding a distinct flat carrier id.  See
+[docs/spec/02-encodings.md](../../docs/spec/02-encodings.md) §core::TypeId.
 
 The carrier id is the FNV-1a-64 of the canonical CBOR meta of this
 composition, with the sub-meta exclusion rule applied

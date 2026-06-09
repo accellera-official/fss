@@ -101,6 +101,20 @@ if(FSS_FETCH_FMI)
     endif()
 endif()
 
+# Zenoh-c — network / cross-host transport (transports/zenoh).  zenoh-c builds
+# via cargo through its own CMakeLists, so it drops straight into CPM like the
+# other fetched deps; it exports the target zenohc::lib.  Plain network
+# primitives only — the UNSTABLE_API / SHARED_MEMORY features stay OFF.
+if(FSS_FETCH_ZENOH)
+    CPMAddPackage(
+        NAME       zenoh-c
+        GITHUB_REPOSITORY eclipse-zenoh/zenoh-c
+        GIT_TAG    1.9.0
+        OPTIONS    "ZENOHC_BUILD_WITH_UNSTABLE_API OFF"
+                   "ZENOHC_BUILD_WITH_SHARED_MEMORY OFF"
+    )
+endif()
+
 # ----------------------------------------------------------------------------
 # Compiler / global settings
 # ----------------------------------------------------------------------------
@@ -132,6 +146,18 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/core_protocols/CMakeLists.txt)
     add_subdirectory(core_protocols)
 endif()
 
+# Known carriers (e.g. the TLM carrier id/meta) — before core-c, whose tests use
+# the generated TLM meta, and before transports.
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/known_carriers/CMakeLists.txt)
+    add_subdirectory(known_carriers)
+endif()
+
+# Binding-independent C helpers (fss-lang-c-meta: meta resolver + wire
+# serializer).  Before transports + languages, which all link it.
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/languages/core-c/CMakeLists.txt)
+    add_subdirectory(languages/core-c)
+endif()
+
 # Transports — one per wire (in-proc today; zenoh, shm later).
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/transports/inproc/CMakeLists.txt)
     add_subdirectory(transports/inproc)
@@ -141,8 +167,11 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/transports/shm/CMakeLists.txt)
     add_subdirectory(transports/shm)
 endif()
 
-if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/known_carriers/CMakeLists.txt)
-    add_subdirectory(known_carriers)
+# Zenoh transport: only when its dir exists AND zenoh-c was fetched (target
+# present).  A default -DFSS_FETCH_ZENOH=OFF build skips it entirely.
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/transports/zenoh/CMakeLists.txt
+   AND TARGET zenohc::lib)
+    add_subdirectory(transports/zenoh)
 endif()
 
 # Language bindings — per-language FSS runtime (carrier/endpoint + send/receive).

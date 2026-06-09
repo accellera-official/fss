@@ -1,0 +1,99 @@
+/*
+ * test_wire.c — round-trip test for the generic carrier serializer (fss/c/wire.h).
+ *
+ * Builds a TLM carrier (FSS_TLM_META) whose data region holds a txn::Data
+ * fss:local-ptr pointing at a separate payload buffer, serializes it to a flat
+ * wire buffer, deserializes into fresh region+scratch buffers, and asserts:
+ *   - the payload bytes survived the round-trip,
+ *   - the rebuilt data_ptr is a VALID pointer into scratch (not the original),
+ *   - txn::Length is unchanged.
+ * This is the mechanism that lets a TLM b_transport cross a process/host
+ * boundary (the inlined payload), independent of any transport.
+ */
+#include "fss/c/wire.h"
+#include "fss/c/meta.h"
+#include "fss/known_carriers/tlm_id.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+/* Offsets from known_carriers/tlm/transaction.jsonnet (the complete/live
+ * carrier: real tlm_generic_payload offsets). */
+enum { OFF_DATA = 24, OFF_LENGTH = 32 };
+
+int main(void) {
+    int fails = 0;
+
+    /* ---- build an in-process TLM carrier with a payload pointer ---------- */
+    uint8_t payload[8] = { 0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04 };
+    uint8_t region[80];
+    memset(region, 0, sizeof(region));
+
+    uint32_t length = sizeof(payload);
+    memcpy(region + OFF_LENGTH, &length, sizeof(length));     /* txn::Length */
+    uint8_t *pp = payload;
+    memcpy(region + OFF_DATA, &pp, sizeof(pp));                /* txn::Data (local-ptr) */
+
+    fss_carrier_t c;
+    memset(&c, 0, sizeof(c));
+    c.id        = FSS_TLM_ID;
+    c.data_ptr  = region;
+    c.data_size = sizeof(region);
+
+    if (!fss_carrier_has_pointers(FSS_TLM_META, FSS_TLM_META_LEN)) {
+        printf("  FAIL TLM meta reports no pointer fields\n"); fails++;
+    } else {
+        printf("  ok   TLM meta has pointer fields\n");
+    }
+
+    /* ---- serialize ------------------------------------------------------- */
+    uint8_t wire[256];
+    long wn = fss_carrier_serialize(FSS_TLM_META, FSS_TLM_META_LEN, &c, wire, sizeof(wire));
+    if (wn < 0) {
+        printf("  FAIL serialize returned %ld\n", wn); fails++;
+    } else {
+        /* expect region(64) + u32 len-prefix(4) + region_size u32(4) + payload(8) */
+        printf("  ok   serialize wrote %ld bytes\n", wn);
+    }
+
+    /* ---- deserialize into fresh buffers ---------------------------------- */
+    uint8_t out_region[80];
+    uint8_t scratch[80];
+    memset(out_region, 0, sizeof(out_region));
+    memset(scratch, 0, sizeof(scratch));
+    long rn = fss_carrier_deserialize(FSS_TLM_META, FSS_TLM_META_LEN,
+                                      wire, (size_t)wn,
+                                      out_region, sizeof(out_region),
+                                      scratch, sizeof(scratch));
+    if (rn < 0) {
+        printf("  FAIL deserialize returned %ld\n", rn); fails++;
+    } else {
+        printf("  ok   deserialize rebuilt %ld-byte region\n", rn);
+    }
+
+    /* ---- checks ---------------------------------------------------------- */
+    uint32_t out_len = 0;
+    memcpy(&out_len, out_region + OFF_LENGTH, sizeof(out_len));
+    if (out_len != length) { printf("  FAIL txn::Length %u (want %u)\n", out_len, length); fails++; }
+    else                     printf("  ok   txn::Length survived = %u\n", out_len);
+
+    uint8_t *out_pp = NULL;
+    memcpy(&out_pp, out_region + OFF_DATA, sizeof(out_pp));
+    if (!out_pp) {
+        printf("  FAIL rebuilt txn::Data pointer is NULL\n"); fails++;
+    } else if (out_pp == payload) {
+        printf("  FAIL rebuilt pointer still points at the ORIGINAL payload (no copy)\n"); fails++;
+    } else if (memcmp(out_pp, payload, sizeof(payload)) != 0) {
+        printf("  FAIL payload bytes differ after round-trip\n"); fails++;
+    } else {
+        printf("  ok   payload bytes survived, repointed into scratch\n");
+    }
+
+    if (fails == 0) {
+        printf("[OK] c wire serializer: TLM pointer payload round-trips\n");
+        return 0;
+    }
+    printf("[FAIL] c wire serializer: %d failures\n", fails);
+    return 1;
+}

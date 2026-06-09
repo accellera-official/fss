@@ -48,11 +48,16 @@ Anticipated future namespaces (added when concrete consumers appear):
 3. Create `atoms/<namespace>/<LeafName>.libsonnet` with the
    atom object literal (fields: `qname`, `version`, `wire`,
    `description`, optional `default_encoding` (the meaning→wire-value map for
-   an enum; a composition MAY override it per carrier), `mutable_by`,
-   `read_by`, `phase`).
+   an enum; a composition MAY override it per carrier), optional `layout`,
+   optional `serializable` (default `true`; set `false` for an atom a wire
+   transport must drop, e.g. a native-object handle like `core::TypeId`),
+   optional `in_hash` (default `true`; set `false` for an atom excluded from the
+   carrier id, e.g. an extension hook), `mutable_by`, `read_by`, `phase`).  See
+   `docs/spec/02-encodings.md` §Atom attributes for `serializable` / `in_hash`.
 4. Add an entry to the namespace barrel `atoms/<namespace>.libsonnet`:
    `LeafName: import '<namespace>/<LeafName>.libsonnet',`.
 5. Add the human-readable entry to the namespace's `README.md`.
 
-The barrel and the README MUST agree on every atom's qname, version,
-and the `wire` CDDL type (which fixes the byte width for fixed-size types).
+The barrel and the README MUST agree on every atom's qname, version, the `wire`
+CDDL type (which fixes the byte width for fixed-size types), and any non-default
+`serializable` / `in_hash` attributes.

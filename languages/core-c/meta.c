@@ -9,6 +9,7 @@
  * "byte_size" uints — but we must skip every value type to walk maps reliably.
  */
 #include "fss/c/meta.h"
+#include "fss/c/meta_hash.h"   /* fss_fnv1a64 + fss__cbor_head (for flattening) */
 
 #include <stdlib.h>
 #include <string.h>
@@ -96,6 +97,19 @@ static void read_uint(cur_t *c, uint64_t *out) {
     read_head(c, &major, &arg);
     if (!c->ok || major != 0) { c->ok = 0; return; }
     *out = arg;
+}
+
+/* Copy a tstr value into dst[cap] (NUL-terminated, truncated if longer).  The
+ * cursor must be at a tstr; advances past it. */
+static void read_tstr(cur_t *c, char *dst, size_t cap) {
+    int major; uint64_t arg;
+    read_head(c, &major, &arg);
+    if (!c->ok || major != 3) { c->ok = 0; return; }
+    if ((uint64_t)(c->end - c->p) < arg) { c->ok = 0; return; }
+    size_t n = (arg < cap - 1) ? (size_t)arg : cap - 1;
+    memcpy(dst, c->p, n);
+    dst[n] = '\0';
+    c->p += arg;
 }
 
 /* ---- fss_meta_find ------------------------------------------------------ */
@@ -208,4 +222,148 @@ int fss_meta_resolve(fss_meta_cache_t *cache, uint64_t id,
     if (byte_offset) *byte_offset = off;
     if (byte_size)   *byte_size   = size;
     return 1;
+}
+
+/* ---- field iteration ---------------------------------------------------- */
+
+/* Parse one meta entry (a CBOR map) at the cursor into `out`, advancing past
+ * it.  Reads qname / byte_offset / byte_size / layout and attrs.length_at;
+ * skips everything else.  Sets c->ok = 0 on malformed input. */
+static void parse_entry(cur_t *c, fss_meta_field_t *out) {
+    int emajor; uint64_t n_pairs;
+    read_head(c, &emajor, &n_pairs);
+    if (!c->ok || emajor != 5) { c->ok = 0; return; }
+
+    memset(out, 0, sizeof(*out));
+    int have_off = 0, have_size = 0;
+
+    for (uint64_t k = 0; k < n_pairs && c->ok; ++k) {
+        int kmajor; uint64_t klen;
+        read_head(c, &kmajor, &klen);
+        if (!c->ok || kmajor != 3) { c->ok = 0; return; }
+        if ((uint64_t)(c->end - c->p) < klen) { c->ok = 0; return; }
+        const char *key = (const char *)c->p;
+        c->p += klen;
+
+        if (klen == 5 && memcmp(key, "qname", 5) == 0) {
+            read_tstr(c, out->qname, sizeof(out->qname));
+        } else if (klen == 11 && memcmp(key, "byte_offset", 11) == 0) {
+            uint64_t v = 0; read_uint(c, &v); out->byte_offset = (uint32_t)v; have_off = c->ok;
+        } else if (klen == 9 && memcmp(key, "byte_size", 9) == 0) {
+            uint64_t v = 0; read_uint(c, &v); out->byte_size = (uint32_t)v; have_size = c->ok;
+        } else if (klen == 6 && memcmp(key, "layout", 6) == 0) {
+            read_tstr(c, out->layout, sizeof(out->layout));
+        } else if (klen == 5 && memcmp(key, "attrs", 5) == 0) {
+            /* attrs is a map; pull out length_at, skip the rest. */
+            int amajor; uint64_t a_pairs;
+            read_head(c, &amajor, &a_pairs);
+            if (!c->ok || amajor != 5) { c->ok = 0; return; }
+            for (uint64_t a = 0; a < a_pairs && c->ok; ++a) {
+                int akm; uint64_t aklen;
+                read_head(c, &akm, &aklen);
+                if (!c->ok || akm != 3) { c->ok = 0; return; }
+                if ((uint64_t)(c->end - c->p) < aklen) { c->ok = 0; return; }
+                const char *akey = (const char *)c->p;
+                c->p += aklen;
+                if (aklen == 9 && memcmp(akey, "length_at", 9) == 0)
+                    read_tstr(c, out->length_at, sizeof(out->length_at));
+                else
+                    skip_item(c);
+            }
+        } else {
+            skip_item(c);   /* wire / version / encoding / submeta */
+        }
+    }
+
+    /* A sub-meta slot (layout "sub-meta") or any entry lacking offset/size is
+     * not a data field. */
+    if (strcmp(out->layout, "sub-meta") == 0 || !have_off || !have_size)
+        out->is_submeta = 1;
+}
+
+int fss_meta_field_count(const void *meta, uint64_t meta_size) {
+    if (!meta) return 0;
+    cur_t c = { (const uint8_t *)meta, (const uint8_t *)meta + meta_size, 1 };
+    int major; uint64_t n;
+    read_head(&c, &major, &n);
+    if (!c.ok || major != 4) return 0;
+    return (int)n;
+}
+
+int fss_meta_field_at(const void *meta, uint64_t meta_size, int idx,
+                      fss_meta_field_t *out) {
+    if (!meta || !out || idx < 0) return 0;
+    cur_t c = { (const uint8_t *)meta, (const uint8_t *)meta + meta_size, 1 };
+    int major; uint64_t n;
+    read_head(&c, &major, &n);
+    if (!c.ok || major != 4 || (uint64_t)idx >= n) return 0;
+
+    fss_meta_field_t scratch;
+    for (int e = 0; e <= idx && c.ok; ++e)
+        parse_entry(&c, (e == idx) ? out : &scratch);
+    return c.ok ? 1 : 0;
+}
+
+/* ---- flattening -------------------------------------------------------- */
+
+/* Advance the cursor past one entry (a map), reporting whether it carries
+ * serializable:false.  The entry's raw byte span is [start, c->p) afterwards. */
+static int entry_is_non_serializable(cur_t *c) {
+    int emajor; uint64_t n_pairs;
+    read_head(c, &emajor, &n_pairs);
+    if (!c->ok || emajor != 5) { c->ok = 0; return 0; }
+
+    int non_ser = 0;
+    for (uint64_t k = 0; k < n_pairs && c->ok; ++k) {
+        int kmajor; uint64_t klen;
+        read_head(c, &kmajor, &klen);
+        if (!c->ok || kmajor != 3) { c->ok = 0; return 0; }
+        if ((uint64_t)(c->end - c->p) < klen) { c->ok = 0; return 0; }
+        const char *key = (const char *)c->p;
+        c->p += klen;
+        if (klen == 12 && memcmp(key, "serializable", 12) == 0) {
+            /* value is a bool: 0xf4 false / 0xf5 true */
+            if (c->p >= c->end) { c->ok = 0; return 0; }
+            if (*c->p == 0xf4) non_ser = 1;
+            c->p += 1;
+        } else {
+            skip_item(c);   /* skip the value (any profile type) */
+        }
+    }
+    return non_ser;
+}
+
+long fss_meta_flatten(const void *meta, uint64_t meta_size,
+                      uint8_t *out, size_t out_cap, uint64_t *flat_id) {
+    if (!meta || !out) return -1;
+    cur_t c = { (const uint8_t *)meta, (const uint8_t *)meta + meta_size, 1 };
+    int major; uint64_t n;
+    read_head(&c, &major, &n);
+    if (!c.ok || major != 4) return -1;
+
+    /* Collect the byte span of every entry that is NOT serializable:false. */
+    const uint8_t *kept_start[256];
+    size_t         kept_len[256];
+    int            kept = 0;
+    for (uint64_t e = 0; e < n && c.ok; ++e) {
+        const uint8_t *estart = c.p;
+        int drop = entry_is_non_serializable(&c);
+        if (!c.ok) return -1;
+        if (!drop) {
+            if (kept >= 256) return -1;
+            kept_start[kept] = estart;
+            kept_len[kept]   = (size_t)(c.p - estart);
+            kept++;
+        }
+    }
+
+    /* Emit: new array header for `kept`, then the kept entries verbatim. */
+    size_t off = fss__cbor_head(out, 4, (uint64_t)kept);
+    for (int i = 0; i < kept; ++i) {
+        if (off + kept_len[i] > out_cap) return -1;
+        memcpy(out + off, kept_start[i], kept_len[i]);
+        off += kept_len[i];
+    }
+    if (flat_id) *flat_id = fss_fnv1a64(out, off);
+    return (long)off;
 }

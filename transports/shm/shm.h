@@ -14,12 +14,22 @@
  * named POSIX semaphores (the only process-shared doorbell that works on both
  * macOS and Linux — sem_init(pshared) is ENOSYS on macOS).
  *
- * `config` selects role + channel:
- *   "create:<channel>"  — creator: shm_open(O_CREAT|O_EXCL) (after a
- *                         defensive shm_unlink), ftruncate, mmap, init sems,
- *                         spawn the reader thread.
- *   "attach:<channel>"  — attacher: shm_open an existing segment + sems,
- *                         spawn the reader thread.
+ * `config` selects role + channel + mode:
+ *   "create:<channel>"     — creator, ONE-WAY (fire-and-forget SPSC ring):
+ *                            shm_open(O_CREAT|O_EXCL) after a defensive
+ *                            shm_unlink, ftruncate, mmap, init sems.
+ *   "attach:<channel>"     — attacher, one-way.
+ *   "create-rr:<channel>"  — creator, ROUND-TRIP: adds a second (reply) ring +
+ *                            its sems, so a bound send() is synchronous and
+ *                            two-way — it returns the receiver's status and
+ *                            copies the (possibly mutated) carrier bytes back
+ *                            over the caller's data region (the return-path
+ *                            contract in transport_abi.h).  For mutable carriers
+ *                            (a request whose Status/read-data is written back);
+ *                            one-way is valid only for carriers with no write-
+ *                            back (can::frame, sim::event broadcast).
+ *   "attach-rr:<channel>"  — attacher, round-trip.
+ * The reader thread starts lazily when a sink is installed (fss_shm_set_sink).
  *
  * vtable (fss/transport_abi.h):
  *   open(name)               — registers a local delivery target; returns a
@@ -27,8 +37,10 @@
  *   close(node)              — no-op for the v0.1 sentinel.
  *   get_endpoint(node, name) — not used by SHM (returns NULL); the receive
  *                              SINK is installed via fss_shm_set_sink() below.
- *   bind(local, "<ch>/<ep>") — install local->send = the slot-writing send fn.
- *   send_to("<ch>/<ep>", c)  — one-shot slot write.
+ *   bind(local, "<ch>/<ep>") — install local->send: the round-trip request/
+ *                              reply fn on an -rr channel, else the one-way
+ *                              slot writer.
+ *   send_to("<ch>/<ep>", c)  — one-shot (round-trip or one-way, per mode).
  *
  * Because SHM does not own the receiving artefact's endpoint, the host wires
  * the receive side explicitly via the extra exported function below.

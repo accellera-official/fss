@@ -123,8 +123,8 @@ are local to the artefact's namespace; the transport prepends any
 hierarchical prefixes); `fss_destroy` tears it down.
 
 This convention only applies to binary-loader transports.  An out-of-
-process transport (e.g. a planned zenoh transport) instead runs the
-artefact as a separate process that talks the transport's wire
+process transport (e.g. the zenoh transport, `transports/zenoh/`) instead
+runs the artefact as a separate process that talks the transport's wire
 protocol; no entry-point ABI is involved.
 
 ## Multi-artefact libraries (forward compatibility)

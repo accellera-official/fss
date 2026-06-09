@@ -61,6 +61,8 @@ A data-field entry MAY also contain these optional keys:
 | `encoding`     | map       | Enum atoms only: the **effective** symbolic-name → wire-value map for this field (see [02-encodings.md](02-encodings.md) §Deferred enum encoding).  Present whenever the atom is an enum; it is the *physical* encoding this carrier uses, not the atom's default. |
 | `layout`       | tstr      | FSS layout construct — `"fss:local-ptr"` / `"fss:local-ptr-nul"` (see [02-encodings.md](02-encodings.md)).  Absent ⇒ the `wire` type's natural byte mapping applies.  (`"sub-meta"` marks the sub-meta entry above, not a data field.) |
 | `attrs`        | map       | Layout-specific parameters (e.g. `length_at` for `fss:local-ptr`).            |
+| `serializable` | bool      | Present only when `false`: a wire transport drops this atom and re-hashes (see [02-encodings.md](02-encodings.md) §Atom attributes).  Absent ⇒ `true`. |
+| `in_hash`      | bool      | Present only when `false`: transmitted but excluded from the carrier id (see [02-encodings.md](02-encodings.md) §Atom attributes, and §Identity below).  Absent ⇒ `true`. |
 
 The sub-meta entry additionally MAY carry `submeta` (the nested meta, a
 CBOR array of entries).
@@ -134,6 +136,23 @@ protocol (which carries the bare `core::Extensions` marker) still hashes
 differently from a sealed one (which omits it).  Without the exclusion,
 attaching extensions would change the id and break content-addressed
 dispatch.
+
+### `in_hash` exclusion (NORMATIVE)
+
+An entry with the attribute `in_hash: false` (see
+[02-encodings.md](02-encodings.md) §Atom attributes) is **excluded from
+the hash entirely** — treated as absent — even though it is still
+transmitted in the meta.  This is the per-atom generalisation of the
+sub-meta rule: it lets an atom be carried without making it
+identity-defining (e.g. an extension field whose presence must not change
+the carrier id).  So the id is the hash of the meta with every
+`in_hash: false` entry dropped *and* every sub-meta `submeta` value
+dropped.
+
+(Conversely, a `serializable: false` atom — e.g. `core::TypeId` — is *not*
+excluded: it is identity-defining, so the live form and the flat form a
+transport derives from it have distinct ids.  See
+[02-encodings.md](02-encodings.md) §core::TypeId.)
 
 ## Bind / send
 

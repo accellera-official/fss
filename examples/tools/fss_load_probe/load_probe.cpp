@@ -22,7 +22,7 @@
  * payloads and drives the transport).
  */
 #include "fss/transport_abi.h"
-#include "fss/known_carriers/tlm_id.h"   /* generated: FSS_TLM_ID / FSS_TLM_META */
+#include "fss/known_carriers/tlm_id.h"   /* generated: FSS_TLM_ID / FSS_TLM_META (live carrier) */
 #include "fss/core_protocols/sim.h"      /* generated: FSS_SIM_ID */
 
 #include <dlfcn.h>
@@ -51,21 +51,24 @@ static constexpr uint64_t FOREIGN_ID = 0xF0F0F0F0F0F0F0F0ULL;  /* != FSS_TLM_ID 
 static constexpr uint32_t SIM_EVENTCODE_STARTED = 2;
 static constexpr uint32_t SIM_EVENTCODE_STOPPED = 5;
 
-/* Local layout constants matching known_carriers/tlm/transaction.jsonnet.
- * Used only by the path34/bench test driver to build a fake "foreign" flat buffer. */
+/* Flat-buffer offsets matching known_carriers/tlm/transaction.jsonnet — the
+ * COMPLETE (live) carrier layout: real tlm_generic_payload offsets (vtable/
+ * core::TypeId at 0).  Used by the path34/bench driver to build a "foreign"
+ * flat buffer the receiver resolves by qname from FSS_TLM_META. */
 namespace {
   enum : uint32_t {
-    OFF_ADDRESS  =  0,
-    OFF_COMMAND  =  8,
-    OFF_LENGTH   = 12,
-    OFF_DATA     = 16,
-    OFF_STATUS   = 24,
-    OFF_STREAMING = 28,
-    OFF_BE       = 32,
-    OFF_BE_LEN   = 40,
-    OFF_DMI      = 44,
-    OFF_GPOPT    = 48,
-    TLM_DATA_SIZE = 52,
+    OFF_TYPEID   =  0,
+    OFF_ADDRESS  =  8,
+    OFF_COMMAND  = 16,
+    OFF_DATA     = 24,
+    OFF_LENGTH   = 32,
+    OFF_STATUS   = 36,
+    OFF_DMI      = 40,
+    OFF_BE       = 48,
+    OFF_BE_LEN   = 56,
+    OFF_STREAMING = 60,
+    OFF_GPOPT    = 64,
+    TLM_DATA_SIZE = 72,
   };
   constexpr uint32_t CMD_WRITE  = 1;
   constexpr int32_t  STATUS_OK  = 1;   /* TLM_OK_RESPONSE */

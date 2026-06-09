@@ -14,27 +14,9 @@ endif()
 enable_language(ASM)
 find_package(Threads REQUIRED)
 
-# ---------------------------------------------------------------------------
-# Path-B meta resolver (carrier-agnostic plain C: resolve qname→offset from a
-# carrier meta, cache by (id,qname); docs/spec/05 §"Consuming a carrier's
-# fields").  It is NOT SystemC-specific, but today the SystemC receiver is its
-# only consumer, so it lives here.  If a second language/consumer ever needs
-# the same algorithm, lift it to its own home (e.g. languages/core-c/).
-# ---------------------------------------------------------------------------
-add_library(fss-lang-c-meta STATIC meta.c)
-target_include_directories(fss-lang-c-meta PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(fss-lang-c-meta PUBLIC fss-abi)
-
-# Unit test: resolve the TLM carrier's txn:: fields from the generated
-# FSS_TLM_META by qname and check the offsets match the composition.
-if(FSS_TLM_ID_HEADER_AVAILABLE)
-    add_executable(fss_c_meta_test test_meta.c)
-    target_link_libraries(fss_c_meta_test PRIVATE fss-lang-c-meta fss-known-carrier-tlm)
-    add_dependencies(fss_c_meta_test fss-tlm-id-gen)
-    add_test(NAME c_meta_resolver COMMAND fss_c_meta_test)
-else()
-    message(STATUS "languages/systemc-tlm: c_meta_resolver test skipped — FSS_TLM_ID header not generated")
-endif()
+# The carrier-agnostic meta resolver + wire serializer the SystemC receiver
+# consumes now live in languages/core-c (target fss-lang-c-meta) —
+# binding-independent so transports can link them too.  Referenced by name.
 
 # ---------------------------------------------------------------------------
 # Locate the SystemC source tree via the CPM-fetched target's SOURCE_DIR.
@@ -228,3 +210,18 @@ function(fss_systemc_tlm_add_module target)
             "LINKER:-undefined,dynamic_lookup")
     endif()
 endfunction()
+
+# ---------------------------------------------------------------------------
+# Test: a LIVE tlm_generic_payload serialises over the wire — the complete TLM
+# meta (FSS_TLM_META, real GP offsets) lets the generic serialiser walk a live
+# GP, inline txn::Data, and round-trip it into a receiver's buffers.  Links the
+# full SystemC to build a real GP.  (Proves the SC-initiator-over-wire mechanism;
+# the 2-process zenoh federation is the integration on top.)
+# ---------------------------------------------------------------------------
+if(FSS_TLM_ID_HEADER_AVAILABLE AND TARGET SystemC::systemc)
+    add_executable(fss_live_gp_serialize_test test_live_gp_serialize.cpp)
+    target_link_libraries(fss_live_gp_serialize_test PRIVATE
+        fss-lang-c-meta fss-known-carrier-tlm SystemC::systemc)
+    add_dependencies(fss_live_gp_serialize_test fss-tlm-id-gen)
+    add_test(NAME tlm_live_gp_serialize COMMAND fss_live_gp_serialize_test)
+endif()

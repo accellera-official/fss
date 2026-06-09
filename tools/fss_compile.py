@@ -263,6 +263,24 @@ def build_meta_entry(entry: dict, source_path: str) -> dict:
     if 'attrs' in entry:
         meta['attrs'] = entry['attrs']
 
+    # Per-atom attributes.  Defaults: serializable=True, in_hash=True — emitted
+    # ONLY when opted OUT, so every existing (default) atom keeps its meta and
+    # id byte-for-byte.  A composition entry overrides the atom's own default.
+    #   serializable=False → a wire transport DROPS this atom when it serialises
+    #                        (then re-hashes the reduced meta → the flat id);
+    #                        e.g. core::TypeId, a vtable / native-handle slot.
+    #                        It still counts toward the id (it is the live form's
+    #                        identity) unless also in_hash=False.
+    #   in_hash=False      → excluded from the carrier-id hash: transmitted but
+    #                        not identity-defining; e.g. a TLM extension whose
+    #                        presence must not change the carrier id.
+    serializable = entry.get('serializable', atom.get('serializable', True))
+    in_hash      = entry.get('in_hash',      atom.get('in_hash',      True))
+    if not serializable:
+        meta['serializable'] = False
+    if not in_hash:
+        meta['in_hash'] = False
+
     # Effective enum encoding: composition `encoding` override, else the atom's
     # canonical `default_encoding`.  Recorded in the meta (and thus the id) so
     # the carrier self-describes its value semantics; a bridge translates
@@ -290,12 +308,38 @@ def build_cbor_meta_for_id(meta_entries: list) -> bytes:
     sub-meta marker still contributes (an extensible protocol differs from a
     sealed one).  See docs/spec/01-carrier.md §Identity.
     """
-    id_entries = []
+    return cbor_encode(meta_id_entries(meta_entries))
+
+def meta_id_entries(meta_entries: list) -> list:
+    """The entry list that defines the carrier id: drop in_hash=False entries
+    (transmitted but not identity-defining), and drop sub-meta `submeta` content
+    (the extension chain doesn't define identity).  The surviving entries are
+    what gets hashed — and what a runtime that re-derives a related id (e.g. the
+    live form = these entries + a core::TypeId atom) starts from."""
+    out = []
     for entry in meta_entries:
+        if entry.get('in_hash') is False:
+            continue
         if entry.get('layout') == 'sub-meta' and 'submeta' in entry:
             entry = {k: v for k, v in entry.items() if k != 'submeta'}
-        id_entries.append(entry)
-    return cbor_encode(id_entries)
+        out.append(entry)
+    return out
+
+# ---------------------------------------------------------------------------
+# The flat (wire) form of a carrier (docs/spec/02-encodings.md §core::TypeId).
+#
+# A live carrier's meta bears a core::TypeId atom (non_serializable, in_hash).
+# A wire transport DROPS it and re-hashes; the result is a DISTINCT flat
+# carrier with its own id.  This is performed at RUNTIME by the transport
+# (fss_meta_flatten in fss/c/meta.h); the helper here is the reference
+# definition the c_meta_hash equality test checks the runtime against.
+# ---------------------------------------------------------------------------
+
+def flat_id(meta_entries: list) -> int:
+    """The flat carrier id: the id-meta with every serializable:false atom
+    (e.g. core::TypeId) dropped, hashed.  Equals fss_meta_flatten()'s id."""
+    flat = [e for e in meta_id_entries(meta_entries) if e.get('serializable') is not False]
+    return fnv1a_64(cbor_encode(flat))
 
 # ---------------------------------------------------------------------------
 # Compile a shape → (name, meta_entries, cbor_bytes, carrier_id)
@@ -320,15 +364,23 @@ def compile_shape(shape_path: str):
 # step with the composition (the single source of truth) without hand-copying.
 # ---------------------------------------------------------------------------
 
-def emit_c_header(carrier_name: str, cbor_bytes: bytes, carrier_id: int,
-                  prefix: str) -> str:
-    """Return C source defining <PREFIX>_ID, <PREFIX>_META[], <PREFIX>_META_LEN."""
+def emit_c_header(carrier_name: str, cbor_bytes: bytes, id_cbor_bytes: bytes,
+                  carrier_id: int, prefix: str) -> str:
+    """Return C source defining:
+       <PREFIX>_ID            the carrier id,
+       <PREFIX>_META[]/_LEN   the full canonical meta (for transmission),
+       <PREFIX>_ID_META[]/_LEN  the exact canonical bytes hashed to get _ID.
+    _ID_META is what a runtime starts from to derive a related id without re-
+    encoding the whole meta — e.g. the live id = hash(_ID_META entries ++ a
+    core::TypeId atom).  It equals _META when no entry is excluded from the id."""
     guard = f"FSS_GEN_{prefix}_H"
-    rows = []
-    for i in range(0, len(cbor_bytes), 12):
-        chunk = cbor_bytes[i:i+12]
-        rows.append('    ' + ' '.join(f'0x{b:02x},' for b in chunk))
-    body = '\n'.join(rows)
+    def dump(bs):
+        rows = []
+        for i in range(0, len(bs), 12):
+            chunk = bs[i:i+12]
+            rows.append('    ' + ' '.join(f'0x{b:02x},' for b in chunk))
+        return '\n'.join(rows)
+
     return (
         f"/* Generated by tools/fss_compile.py from the {carrier_name!r} composition.\n"
         f" * DO NOT EDIT — regenerate via the build.  Carrier id + canonical CBOR\n"
@@ -340,9 +392,16 @@ def emit_c_header(carrier_name: str, cbor_bytes: bytes, carrier_id: int,
         f"#include <stddef.h>\n\n"
         f"#define {prefix}_ID UINT64_C(0x{carrier_id:016x})\n\n"
         f"static const uint8_t {prefix}_META[] = {{\n"
-        f"{body}\n"
+        f"{dump(cbor_bytes)}\n"
         f"}};\n"
         f"static const size_t {prefix}_META_LEN = sizeof({prefix}_META);\n\n"
+        f"/* The exact canonical CBOR hashed to produce {prefix}_ID.  Runtimes that\n"
+        f" * derive a related id (e.g. the live form: these entries + a core::TypeId\n"
+        f" * atom) start from these bytes.  See fss/c/meta_hash.h. */\n"
+        f"static const uint8_t {prefix}_ID_META[] = {{\n"
+        f"{dump(id_cbor_bytes)}\n"
+        f"}};\n"
+        f"static const size_t {prefix}_ID_META_LEN = sizeof({prefix}_ID_META);\n\n"
         f"#endif /* {guard} */\n"
     )
 
@@ -377,7 +436,8 @@ def main(argv=None):
             sys.stderr.write(f"fss_compile.py: file not found: {shape_path}\n")
             sys.exit(1)
         name, _entries, cbor_bytes, carrier_id = compile_shape(shape_path)
-        text = emit_c_header(name, cbor_bytes, carrier_id, prefix)
+        id_cbor = build_cbor_meta_for_id(_entries)
+        text = emit_c_header(name, cbor_bytes, id_cbor, carrier_id, prefix)
         if out_path:
             with open(out_path, 'w') as f:
                 f.write(text)

@@ -20,6 +20,7 @@ vocabulary and be bridged.
 
 | File                                           | Subject                                                              |
 |------------------------------------------------|----------------------------------------------------------------------|
+| [00-object-model.md](00-object-model.md)       | Object kinds: carrier, endpoint, transport, artefact, model, binding. |
 | [01-carrier.md](01-carrier.md)                 | Carrier struct, meta format, id computation.                         |
 | [02-encodings.md](02-encodings.md)             | Field types: the CDDL flat-layout profile.                           |
 | [03-atoms.md](03-atoms.md)                     | Formal atom structure and naming convention.                         |
@@ -29,9 +30,10 @@ vocabulary and be bridged.
 
 ## Reading order
 
-01 → 02 → 03 → 04 establishes the data layer end-to-end.  05 and 06
-are about implementation conventions and conformance.  Each section
-is self-contained; there are no forward dependencies on later docs.
+00 introduces the object kinds.  01 → 02 → 03 → 04 establishes the
+data layer end-to-end.  05 and 06 are about implementation conventions
+and conformance.  Each section is self-contained; there are no forward
+dependencies on later docs.
 
 ## Status
 

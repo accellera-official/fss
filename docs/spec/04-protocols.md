@@ -35,26 +35,32 @@ A composition entry MAY contain:
 The wire-format meta (defined in [01-carrier.md](01-carrier.md) §Entry shape) is the EXPANSION of the composition.  Each wire-format entry carries only the **physical** subset of the atom record — `qname`, `version`, `wire`, `byte_offset`, `byte_size`, and (where applicable) `encoding` / `layout` / `attrs` — layered with the per-protocol fields above.  The atom's documentation (`description`, `mutable_by`, `read_by`, `phase`) is dropped: it stays in the registry, resolved by `qname` (see [01-carrier.md](01-carrier.md) §What the meta carries).  A meta-builder (the reference one is `tools/fss_compile.py`) performs this expansion; both ends of a binding expand identically and therefore compute the same id.
 
 ```jsonnet
-// known_carriers/tlm/transaction.jsonnet
+// known_carriers/tlm/transaction.jsonnet — the COMPLETE (live) carrier: the
+// real in-memory layout of a tlm_generic_payload, so an in-process peer can take
+// the zero-copy fast path (core::TypeId marks the vtable pointer).  The FLAT /
+// portable wire form is NOT authored: a transport derives it at runtime by
+// dropping the non_serializable core::TypeId atom, inlining the fss:local-ptr
+// payloads, and re-hashing (see 02-encodings.md §core::TypeId, §Flat form).
 local txn  = import '../../atoms/txn.libsonnet';
 local core = import '../../atoms/core.libsonnet';
 
 {
   name: 'tlm::transaction',
   atoms: [
-    { atom: txn.Locator,          byte_offset:  0, byte_size: 8 },   // uint, 8 bytes
-    { atom: txn.Operation,        byte_offset:  8, byte_size: 4 },   // uint, 4 bytes; default enc Read=0/Write=1/Ignore=2
-    { atom: txn.Length,           byte_offset: 12, byte_size: 4 },   // uint, 4 bytes
-    { atom: txn.Data,             byte_offset: 16,
+    { atom: core.TypeId,          byte_offset:  0, byte_size: 8 },   // vtable ptr; non_serializable
+    { atom: txn.Locator,          byte_offset:  8, byte_size: 8 },   // uint, 8 bytes
+    { atom: txn.Operation,        byte_offset: 16, byte_size: 4 },   // uint, 4 bytes; default enc Read=0/Write=1/Ignore=2
+    { atom: txn.Data,             byte_offset: 24,
       layout: 'fss:local-ptr',
       attrs:  { length_at: 'txn::Length' } },
-    { atom: txn.Status,           byte_offset: 24, byte_size: 4 },   // int, 4 bytes; enc Ok=1/Incomplete=0/…
-    { atom: txn.StreamingWidth,   byte_offset: 28 },
-    { atom: txn.ByteEnable,       byte_offset: 32,
+    { atom: txn.Length,           byte_offset: 32, byte_size: 4 },   // uint, 4 bytes
+    { atom: txn.Status,           byte_offset: 36, byte_size: 4 },   // int, 4 bytes; enc Ok=1/Incomplete=0/…
+    { atom: txn.DmiAllowed,       byte_offset: 40 },
+    { atom: txn.ByteEnable,       byte_offset: 48,
       layout: 'fss:local-ptr',
       attrs:  { length_at: 'txn::ByteEnableLength' } },
-    { atom: txn.ByteEnableLength, byte_offset: 40 },
-    { atom: txn.DmiAllowed,       byte_offset: 44 },
+    { atom: txn.ByteEnableLength, byte_offset: 56 },
+    { atom: txn.StreamingWidth,   byte_offset: 60 },
     // tlm::GpOption — TLM memory-management artifact; not a reusable txn:: atom;
     // no meaning on b_transport.  Defined inline (cf. 03-atoms.md §Sharing principle).
     { atom: {
@@ -67,7 +73,7 @@ local core = import '../../atoms/core.libsonnet';
         phase:            'request',
         description:      'TLM-2.0 generic-payload option; DMI/debug-transport only.',
       },
-      byte_offset: 48, byte_size: 4 },
+      byte_offset: 64, byte_size: 4 },
     { atom: core.Extensions },             // sub-meta: no data bytes
   ],
 }
@@ -87,8 +93,7 @@ mechanism (see *Extensions* below).
 
 A protocol's behaviour is specified at two scales:
 
-- **Per-field**, via `mutable_by` / `read_by` / `phase` attributes
-  (defined in [01-carrier.md](01-carrier.md) §Entry shape).
+- **Per-field**, via `mutable_by` / `read_by` / `phase` attributes.
   Per-field annotations (`mutable_by`, `read_by`, `phase`) are intrinsic
   to atoms (defined in [03-atoms.md](03-atoms.md)) — they describe
   single-carrier semantics: who writes what, when in a request/response

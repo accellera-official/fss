@@ -16,18 +16,20 @@
 #include <stdio.h>
 #include <string.h>
 
-/* Expected offsets from known_carriers/tlm/transaction.jsonnet. */
+/* Expected offsets from known_carriers/tlm/transaction.jsonnet — the COMPLETE
+ * (live) carrier: real tlm_generic_payload offsets, core::TypeId (vptr) at 0. */
 enum {
-    EXP_LOCATOR   =  0,
-    EXP_OPERATION =  8,
-    EXP_LENGTH    = 12,
-    EXP_DATA      = 16,
-    EXP_STATUS    = 24,
-    EXP_STREAMING = 28,
-    EXP_BE        = 32,
-    EXP_BE_LEN    = 40,
-    EXP_DMI       = 44,
-    EXP_GPOPT     = 48,
+    EXP_TYPEID    =  0,
+    EXP_LOCATOR   =  8,
+    EXP_OPERATION = 16,
+    EXP_DATA      = 24,
+    EXP_LENGTH    = 32,
+    EXP_STATUS    = 36,
+    EXP_DMI       = 40,
+    EXP_BE        = 48,
+    EXP_BE_LEN    = 56,
+    EXP_STREAMING = 60,
+    EXP_GPOPT     = 64,
 };
 
 static int check(const char *qname, uint32_t want_off, int *fails) {
@@ -84,6 +86,38 @@ int main(void) {
         printf("  ok   cache resolve txn::Status off=%u (both lookups)\n", c1);
     }
     fss_meta_cache_destroy(cache);
+
+    /* Field iteration surfaces layout + length_at (what a wire serializer needs).
+     * txn::Data must report layout fss:local-ptr with length_at txn::Length. */
+    int nf = fss_meta_field_count(FSS_TLM_META, FSS_TLM_META_LEN);
+    if (nf <= 0) {
+        printf("  FAIL fss_meta_field_count returned %d\n", nf);
+        fails++;
+    } else {
+        int saw_data_ptr = 0, saw_be_ptr = 0, saw_submeta = 0;
+        for (int i = 0; i < nf; ++i) {
+            fss_meta_field_t f;
+            if (!fss_meta_field_at(FSS_TLM_META, FSS_TLM_META_LEN, i, &f)) {
+                printf("  FAIL fss_meta_field_at(%d)\n", i); fails++; continue;
+            }
+            if (strcmp(f.qname, "txn::Data") == 0) {
+                saw_data_ptr = (strcmp(f.layout, "fss:local-ptr") == 0 &&
+                                strcmp(f.length_at, "txn::Length") == 0 &&
+                                f.byte_offset == EXP_DATA);
+            } else if (strcmp(f.qname, "txn::ByteEnable") == 0) {
+                saw_be_ptr = (strcmp(f.layout, "fss:local-ptr") == 0 &&
+                              strcmp(f.length_at, "txn::ByteEnableLength") == 0);
+            } else if (strcmp(f.qname, "core::Extensions") == 0) {
+                saw_submeta = f.is_submeta;
+            }
+        }
+        if (!saw_data_ptr)  { printf("  FAIL txn::Data not reported as local-ptr@%d len@txn::Length\n", EXP_DATA); fails++; }
+        else                  printf("  ok   txn::Data local-ptr, length_at=txn::Length\n");
+        if (!saw_be_ptr)    { printf("  FAIL txn::ByteEnable not reported as local-ptr len@txn::ByteEnableLength\n"); fails++; }
+        else                  printf("  ok   txn::ByteEnable local-ptr, length_at=txn::ByteEnableLength\n");
+        if (!saw_submeta)   { printf("  FAIL core::Extensions not reported as sub-meta\n"); fails++; }
+        else                  printf("  ok   core::Extensions reported as sub-meta\n");
+    }
 
     if (fails == 0) {
         printf("[OK] c meta resolver: all txn:: fields resolved at expected offsets\n");

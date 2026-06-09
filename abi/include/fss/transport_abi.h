@@ -32,6 +32,22 @@
  *   - start → a sim::event{Started} carrier delivered (via a bound channel
  *     or send_to) to the fss/sim port.
  *
+ * Return-path contract (the round-trip semantics).  A bound `send()` is
+ * SYNCHRONOUS and two-way: it returns the peer receive's status, AND on return
+ * the carrier's data region reflects any in-place mutation the peer made while
+ * handling it (e.g. a TLM b_transport writing a response status / read data, a
+ * config request writing its Status field back).  The in-proc transport meets
+ * this for free — bind installs `local->send = peer->receive`, so the call is
+ * literally the peer's receive on the same buffer (§above).  A CROSS-PROCESS
+ * round-trip transport (shm reply-ring, zenoh query/reply) MUST reproduce it:
+ * ferry the peer's status back, and copy the mutated data region back over the
+ * caller's carrier before returning.  A ONE-WAY transport (pub/sub: zenoh
+ * z_put → subscriber, the shm one-way ring) cannot honour the write-back half,
+ * so it is valid ONLY for carriers with no written-back fields — immutable or
+ * fan-out messages (can::frame, a sim::event broadcast).  Choosing a one-way
+ * transport for a carrier whose fields are written back is a deployment error,
+ * not something the ABI can catch.
+ *
  * A transport is itself a loadable PLUGIN.  The host does not link any
  * transport: it dlopens a transport `.so`/`.dylib` chosen at deploy time and
  * resolves the well-known factory symbols `fss_transport_create` /

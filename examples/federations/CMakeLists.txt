@@ -15,6 +15,23 @@ else()
     message(STATUS "examples/federations/fss_shm_can skipped — needs fss_shm + fss-known-carrier-can (jsonnet/python3)")
 endif()
 
+# Transport-agnostic request/reply test: proves the cross-process return-path
+# (status + in-place write-back).  Runs over the SHM reply-ring always, and over
+# zenoh query/reply when fss_zenoh was built.  Needs fss_shm at minimum.
+if(TARGET fss_shm)
+    add_subdirectory(fss_roundtrip)
+else()
+    message(STATUS "examples/federations/fss_roundtrip skipped — needs fss_shm")
+endif()
+
+# Zenoh pub/sub one-way CAN test (the immutable / fan-out shape).  Only when the
+# zenoh transport was built and the CAN carrier id is available.
+if(TARGET fss_zenoh AND TARGET fss-known-carrier-can)
+    add_subdirectory(fss_zenoh_can)
+else()
+    message(STATUS "examples/federations/fss_zenoh_can skipped — needs fss_zenoh + fss-known-carrier-can")
+endif()
+
 # SystemC<->SystemC federation: wires fss-artefacts/fss_simple_initiator_systemc
 # (initiator socket) to fss-artefacts/fss_spi_memory_systemc (target socket)
 # over in-proc.  Gated on both artefact targets existing.
@@ -22,6 +39,16 @@ if(TARGET fss_simple_initiator_systemc AND TARGET fss_spi_memory_systemc)
     add_subdirectory(fss_sc_sc_federation)
 else()
     message(STATUS "examples/federations/fss_sc_sc_federation skipped — needs fss_simple_initiator_systemc + fss_spi_memory_systemc")
+endif()
+
+# TLM b_transport over zenoh: the pointer-payload (txn::Data) is inlined by the
+# generic serializer so a real b_transport crosses the wire.  Needs the zenoh
+# transport, in-proc (to load the target artefact), and the SystemC memory
+# artefact.
+if(TARGET fss_zenoh AND TARGET fss_inproc AND TARGET fss_spi_memory_systemc)
+    add_subdirectory(fss_tlm_over_wire)
+else()
+    message(STATUS "examples/federations/fss_tlm_over_wire skipped — needs fss_zenoh + fss_inproc + fss_spi_memory_systemc")
 endif()
 
 # Rust artefact federation: C host -> inproc -> Rust CAN target.

@@ -17,24 +17,24 @@ language is to C.** The ABI *is* C, so:
 | Language | Directory | Binding | Status |
 |---|---|---|---|
 | C | — | none — the ABI is C; a model includes `abi/` headers directly | n/a |
-| C++ / SystemC | `systemc-tlm/` | artefact wrapper (`fss/systemc_tlm/artefact.h`) + carrier↔`tlm_generic_payload` translation; also hosts the carrier-agnostic Path-B meta resolver (`fss/c/meta.h`) it consumes | working (drives `fss_sc_spi_memory_load` + `c_meta_resolver`) |
-| Rust | — | demand-driven | **not built** — lands with the first SystemC→Rust federation |
-| Python | — | demand-driven | **not built** |
-| FMI / FMU | — | demand-driven | **not built** |
+| C (carrier helpers) | `core-c/` | carrier-agnostic meta resolver (`fss/c/meta.h`), wire serialiser (`fss/c/wire.h`), runtime hash (`fss/c/meta_hash.h`) — compiled per consumer, not a shared lib | working (`c_meta_resolver`, `c_wire_serializer`, `c_meta_hash`) |
+| C++ / SystemC | `systemc-tlm/` | artefact wrapper (`fss/systemc_tlm/artefact.h`) + carrier↔`tlm_generic_payload` translation | working (drives `fss_sc_*` federations, `fss_spi_memory_systemc_load`) |
+| Rust | `rust/` | `#[repr(C)]` ABI mirror + `fss_export_artefact!` macro | working (`rust_binding`, `can_rust`, `fss_can_inproc_to_rust`) |
+| Python | `python/` | ctypes ABI mirror (`fss.py`) | working (`python_binding`, `can_python`, `fss_can_shm_to_python`) |
+| FMI / FMU | `fmi/` | FMI-3.0 Co-Simulation importer (`fmi.h`) turning an FMI-LS-BUS FMU into an FSS artefact | working (`can_fmi_roundtrip`, `fss_fmi_can_rx`) |
 
 `bind` and `send` are **transport** operations (docs/spec/05 §Transport), not
 part of a language binding — a model calls them through a transport's vtable
 (`transports/<name>/`).
 
 Each binding is **hand-written** (no generator — see `docs/design/open-issues.md`
-§10) and **demand-driven**: a real binding is written when a federation actually
-crosses into that language, against the ABI as it then is — building one earlier
-is guessing at the shape.  (Rust/Python directories once held `#[repr(C)]` /
-`ctypes` mirror *demos*; they were removed — self-contained loopbacks that
-exercised no FSS interop and tracked a since-superseded ABI.)
+§10) and was written when a federation actually crossed into that language,
+against the ABI as it then was — building one earlier is guessing at the shape.
 
-The **meta resolver** (`languages/systemc-tlm/include/fss/c/meta.h` + `meta.c`) is
-the carrier-agnostic Path-B utility (resolve a field's offset by qname from the
-carrier meta, cache by `(id, qname)`) — plain C, not SystemC-specific, but the
-SystemC receiver is its only consumer today, so it lives there.  A second
-consumer would justify lifting it to its own home (e.g. `languages/core-c/`).
+The **carrier helpers** in `core-c/` are carrier-agnostic plain C used by the
+SystemC binding and the transports: the Path-B meta resolver (`fss/c/meta.h` —
+resolve a field's offset by qname from the carrier meta, cache by `(id, qname)`,
+and iterate fields), the pointer-inlining wire serialiser (`fss/c/wire.h`), and
+the runtime carrier-id hash (`fss/c/meta_hash.h`).  They are **not a shared
+library** — each consumer compiles its own copy (the `fss-lang-c-meta` INTERFACE
+target), free to diverge.

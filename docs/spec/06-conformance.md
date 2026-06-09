@@ -21,8 +21,9 @@ A conforming implementation MUST:
    constructs.
 
 4. **Identity computation** — compute the carrier id as the
-   canonical-meta hash, applying the sub-meta exclusion rule.  Treat
-   ids as opaque except for equality.
+   canonical-meta hash, applying the sub-meta exclusion rule and the
+   `in_hash` exclusion rule (see [02-encodings.md](02-encodings.md)
+   §Atom attributes).  Treat ids as opaque except for equality.
 
 5. **Atom registry** — when constructing meta entries, use qnames
    exactly as registered in `atoms/`; do not redefine

@@ -41,15 +41,16 @@ in the meta).
 | carrier kind | data region | v0.1? |
 |---|---|---|
 | INLINE (e.g. `can::frame`, 16 bytes, no local-ptr) | self-contained atom bytes | YES — shallow-copy the bytes into the slot |
-| POINTER (e.g. TLM GP: data_ptr / byte_enable separate heap allocs) | atom bytes + out-of-region pointers | future — copy the pointed-to bytes into SHM too and repoint (see §6) |
+| POINTER (e.g. TLM GP: data_ptr / byte_enable separate heap allocs) | atom bytes + out-of-region pointers | mechanism ready (see §6) — inline the pointed-to bytes via `fss_carrier_serialize`; not yet wired into SHM |
 
 `can::frame` is the motivating first payload: its entire data region is 16
 self-contained bytes (fields at fixed offsets, no indirection).  Crossing it
 is a flat `memcpy` of `{id, data[16]}` into a shared slot — no pointer chasing,
-no object.  Pointer-carriers (TLM GP) are **out of scope for v0.1**: they need
-their pointed-to bytes copied into the segment and repointed (a `MAP_FIXED`
-same-address mapping makes the repointed `data_ptr` valid in both processes —
-true zero-copy, iceoryx-style — deferred with the carrier "flat form").
+no object.  Pointer-carriers (TLM GP) are **not yet wired into SHM**: they need
+their pointed-to bytes serialised (inlined) into the slot via the generic
+`fss_carrier_serialize` — the same mechanism proven over zenoh (see §6).  (A
+zero-copy `MAP_FIXED` same-address arena was prototyped and **rejected** — the
+copy is negligible against the doorbell; see the Decision note below.)
 
 > **Decision (2026-06-04): copy, do not pursue zero-copy.**  A prototype
 > zero-copy arena path (shared-arena loan + offset addressing + same-address
@@ -253,17 +254,39 @@ unlinks on destroy.  For multi-peer (future): a refcount field in
 - Fixed-size slots (`SLOT_DATA_CAP = 64`); ring size configurable at
   segment-creation time (power of two, default 256 slots).
 - macOS + Linux.
+- **Synchronous request/reply** (the `create-rr:`/`attach-rr:` config modes).
+  A second (reply) ring + reply doorbell turns a bound `send()` into the
+  cross-process realisation of the return-path contract (`transport_abi.h`):
+  the sender writes the request, blocks, and on wake copies the receiver's
+  (possibly mutated) bytes + status back over the carrier.  This closes the
+  one-way gap for **self-contained** carriers — a request whose `Status` /
+  read-data field is written back now federates over SHM.  The one-way mode
+  (`create:`/`attach:`) remains for immutable / fan-out carriers (`can::frame`).
 
 ### Out of scope (future)
 
+- **TLM `b_transport` over SHM** — *mechanism ready, not yet wired here.*  A TLM
+  carrier is a POINTER-carrier (`data_ptr` / `byte_enable_ptr` → separate
+  buffers).  The generic serializer that inlines those pointers
+  (`languages/core-c`, `fss/c/wire.h`) is built and proven over zenoh
+  (`fss_tlm_over_wire`); SHM gets it by the same recipe — link `fss-lang-c-meta`
+  and, when `fss_carrier_has_pointers(meta)`, `fss_carrier_serialize` into the
+  request slot / `fss_carrier_deserialize` on the reader side (today
+  `shm_write_slot` does a flat `memcpy` of `data_size`, so it carries only
+  self-contained carriers).  A small follow-up, no longer a design gap.  See
+  `docs/design/zenoh-transport.md` §"TLM over the wire".
 - Large pointer-carriers (TLM GP `data_ptr`/`byte_enable` exceeding the slot):
   copy the pointed-to bytes into a larger per-slot region.  Still a copy — NOT
   the zero-copy arena / `MAP_FIXED` approach, which was prototyped and rejected
   (see the Decision note in §1: the copy is negligible against the doorbell).
-- MPMC / multi-peer: multiple writers or readers on one segment.
+- MPMC / multi-peer: multiple writers or readers on one segment.  The
+  request/reply mode is one outstanding request at a time (SPSC synchronous).
 - Windows: `CreateFileMapping` / `CreateSemaphore` shim.
 - Slot routing / endpoint demux: in v0.1 the channel is point-to-point; a
   future slot header field carries a destination endpoint hash.
+- Per-carrier auto mode-select: today the round-trip vs one-way choice is the
+  config mode; a future receiver could pick per-carrier from the meta's
+  `mutable_by` (a carrier with no written-back field needs no reply).
 - A busy-poll transport variant for latency-critical channels (~40 ns one-way
   vs ~2.4 µs for the blocking doorbell, at the cost of a pinned core).  This is
   a *separate* transport, not a mode of this one — see the Decision note (§1).

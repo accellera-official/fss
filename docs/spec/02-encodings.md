@@ -107,6 +107,141 @@ MUST inline the pointed-to bytes, drop the `layout` field, and set
 (`bstr` / `tstr`).  Inlining changes the carrier id — the wire form and
 the in-process form are distinct carriers.
 
+## Atom attributes
+
+Each meta entry has two boolean attributes that govern serialisation and
+identity.  Both **default to true** and are emitted into the meta only when
+opted out, so a plain field carries neither and existing carrier ids are
+unaffected.
+
+| attribute | default | meaning when **false** |
+|-----------|---------|------------------------|
+| `serializable` | `true` | A wire transport **drops this atom** when it serialises the carrier, then **re-hashes the reduced meta** to obtain the carrier's flat id.  Used for atoms that cannot cross an address-space boundary — `core::TypeId`, and (when a live object is carried) its vtable / native-handle slots.  A non-serialisable atom is still identity-defining (it is in the hash) unless also `in_hash: false`. |
+| `in_hash`      | `true` | The atom is **excluded from the carrier-id hash** — transmitted, but its presence/value does not change the id.  Used for atoms whose runtime presence must not alter identity, e.g. a TLM extension.  This is the attribute-based generalisation of the `sub-meta` identity-stability rule. |
+
+The two are orthogonal:
+
+| atom kind | `in_hash` | `serializable` |
+|-----------|-----------|----------------|
+| ordinary field (`txn::Locator`) | true | true |
+| pointer field (`txn::Data`, `fss:local-ptr`) | true | true (inlined — see above) |
+| TLM extension | **false** | true |
+| `core::TypeId` (native-handle marker) | true | **false** |
+
+### `core::TypeId` and the live-vs-flat distinction
+
+#### Atom definition
+
+`core::TypeId` is a `core::` atom with:
+
+| field | value |
+|---|---|
+| `wire` | `uint .size 8` |
+| `serializable` | `false` |
+| `in_hash` | `true` (default) |
+
+(`byte_offset` is not an atom field — it is set per composition.  A composition
+that uses `core::TypeId` MUST place it at `byte_offset: 0`: the vtable pointer
+occupies the first 8 bytes of every polymorphic C++ object.)  Its
+`wire: 'uint .size 8'` is the physical
+description — the field covers those 8 bytes — but the **value is process-local
+and uninterpretable outside the originating process**.  It is not a datum to copy,
+compare numerically, or transmit; its purpose is purely structural (see below).
+
+#### Semantics
+
+The **mere presence** of `core::TypeId` in a carrier meta means:
+
+> `data_ptr` references a live in-memory C++ polymorphic object; a vtable sits
+> at offset 0, so the real dynamic type is reachable via RTTI (`dynamic_cast` /
+> `typeid`) through that vptr.
+
+No value is being asserted.  The atom carries no portable datum; its role is to
+mark the live form as distinct from the flat form.
+
+A protocol does **not** need `core::TypeId`.  Without it, a carrier is purely
+flat bytes — self-contained, portable, processable by any receiver that can
+parse the meta.  Adding `core::TypeId` opts into the in-process live-object
+fast path at the cost of restricting the carrier to in-process delivery.
+
+#### Live id vs flat id
+
+Because `core::TypeId` is `in_hash: true`, its presence changes the carrier id:
+
+```
+live_id  = hash(meta_with_TypeId)
+flat_id  = hash(meta_without_TypeId)   ≠ live_id
+```
+
+These are two distinct, stable identifiers for the two forms of the same
+protocol.  A receiver checking `carrier->id == known_live_id` is therefore
+asking "is this the live form of the protocol I know?" — without touching
+`data_ptr`.  The id check alone is the discrimination gate; it requires no
+dereference and no meta parse.
+
+#### Zero-copy fast path
+
+When a receiver confirms `carrier->id == known_live_id`, it MAY take the
+**zero-copy fast path**: cast `data_ptr` directly to the known live type and
+read/write its fields natively, bypassing the meta-resolver entirely.
+
+Example: the SystemC-TLM binding casts `data_ptr` to `tlm_generic_payload*`
+when `carrier->id == FSS_TLM_ID` (the live id).  The cast is valid because the
+id equality proves both ends compiled against the same carrier composition
+(same atom layout) and the same C++ ABI (same vtable layout).
+
+#### Safe discrimination (NORMATIVE)
+
+Id equality is a necessary condition but not sufficient on its own in a
+multi-library deployment.  Two shared libraries compiled against different
+versions of the same type can coincidentally agree on the carrier shape (same
+atom layout ⇒ same hash) while disagreeing on the C++ ABI (different vtable
+offsets, different RTTI pointers).  A receiver MUST therefore apply **both**
+gates before casting:
+
+1. **Id check** — `carrier->id == known_live_id`.  A cheap, non-dereferencing
+   equality test.  This is the primary dispatch gate.
+
+2. **Runtime type check** — `typeid(*static_cast<T*>(data_ptr)) == typeid(T)`.
+   Confirms that the vptr at offset 0 leads to the expected RTTI record — the
+   definitive same-type / same-ABI test.  This gate catches the dangerous case
+   where two separately compiled libraries share the same carrier shape but
+   different `T` layouts.
+
+Both gates MUST pass before the receiver treats `data_ptr` as a live `T*`.
+A receiver that passes only gate 1 and skips gate 2 is not conforming with
+respect to the zero-copy path.
+
+If either gate fails, the receiver MUST fall back to the meta-resolver path
+(Path B, [05-abi-conventions.md](05-abi-conventions.md) §Consuming a
+carrier's fields) or reject the carrier.
+
+#### Flat form: the wire transport's product (NORMATIVE)
+
+A wire transport that encounters a carrier bearing `core::TypeId` (or any
+`fss:local-ptr` field — see §FSS layout constructs) MUST produce the **flat
+form** before transmitting:
+
+1. Drop the `core::TypeId` entry from the meta (and any other
+   `serializable: false` entries).
+2. For each `fss:local-ptr` / `fss:local-ptr-nul` field, inline the
+   pointed-to bytes into the data region and update the entry to its plain
+   `bstr` / `tstr` `wire` type with the inlined `byte_size`.  See
+   §In-process pointer inlining.
+3. Re-hash the reduced meta to obtain `flat_id`.
+4. Transmit `{flat_id, flat_data_region, flat_meta}`.
+
+A receiver of a serialised carrier sees `flat_id` — not `live_id` — so
+`carrier->id == known_live_id` is **false**, and the receiver never attempts a
+live-object cast of wire bytes.  The id split is the mechanism that makes the
+zero-copy path safe by construction: there is no code path by which a receiver
+casts flat bytes as a live object while following the normative id-check
+protocol.
+
+See `docs/design/shm-transport.md` (§1, §4 `shm_send_fn`) and
+`docs/design/zenoh-transport.md` (§Wire framing, §TLM over the wire) for the
+reference implementations of the serialisation step.
+
 ## Endianness
 
 Multi-byte numeric fields are little-endian in the data region.

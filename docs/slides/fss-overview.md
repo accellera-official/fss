@@ -221,23 +221,24 @@ CDDL describes values, not byte layout (RFC 8610 §2.2.3).  The flat-layout prof
 <div class="cols wide-left" style="margin-top:0.3em">
 <div>
 
-**The data region** — 10-field faithful TLM-2.0 generic payload (see `known_carriers/tlm/transaction.jsonnet`):
+**The data region** — the live `tlm_generic_payload` layout (see `known_carriers/tlm/transaction.jsonnet`): `core::TypeId` (the vtable marker) + shared `txn::` role atoms + inline fields:
 
 ```jsonnet
-// TLM in-process layout — shared txn:: role atoms + inline fields
-{ atom: txn.Locator,        byte_offset:  0, byte_size: 8 }  // address
-{ atom: txn.Operation,      byte_offset:  8, byte_size: 4 }  // Read=0, Write=1
-{ atom: txn.Length,         byte_offset: 12, byte_size: 4 }
-{ atom: txn.Data,           byte_offset: 16,
+// TLM live layout — real tlm_generic_payload offsets (vtable at 0)
+{ atom: core.TypeId,        byte_offset:  0, byte_size: 8 }  // vtable ptr; non_serializable
+{ atom: txn.Locator,        byte_offset:  8, byte_size: 8 }  // address
+{ atom: txn.Operation,      byte_offset: 16, byte_size: 4 }  // Read=0, Write=1
+{ atom: txn.Data,           byte_offset: 24,
   layout: 'fss:local-ptr',
   attrs:  { length_at: 'txn::Length' } }      // in-process pointer
-{ atom: txn.Status,         byte_offset: 24, byte_size: 4 }  // target writes
-{ atom: txn.StreamingWidth, byte_offset: 28 }
-{ atom: txn.ByteEnable,     byte_offset: 32, layout: 'fss:local-ptr',
+{ atom: txn.Length,         byte_offset: 32, byte_size: 4 }
+{ atom: txn.Status,         byte_offset: 36, byte_size: 4 }  // target writes
+{ atom: txn.DmiAllowed,     byte_offset: 40 }
+{ atom: txn.ByteEnable,     byte_offset: 48, layout: 'fss:local-ptr',
   attrs:  { length_at: 'txn::ByteEnableLength' } }
-{ atom: txn.ByteEnableLength, byte_offset: 40 }
-{ atom: txn.DmiAllowed,     byte_offset: 44 }
-{ atom: { qname: 'tlm::GpOption', ... }, byte_offset: 48, byte_size: 4 } // inline
+{ atom: txn.ByteEnableLength, byte_offset: 56 }
+{ atom: txn.StreamingWidth, byte_offset: 60 }
+{ atom: { qname: 'tlm::GpOption', ... }, byte_offset: 64, byte_size: 4 } // inline
 { atom: core.Extensions }                    // sub-meta: no data bytes
 ```
 
@@ -399,7 +400,7 @@ FSS_EXPORT fss_endpoint_t *fss_get_endpoint(fss_node_t *node,
 <div>
 
 <div class="callout green" style="font-size:0.88em">
-Any source language can emit these three symbols.  The host loads the .dylib and drives it through this ABI — no shared headers beyond <code>fss/artefact_abi.h</code>.  Lifecycle is a <strong>protocol</strong>: send a <code>sim::event{Started}</code> carrier to the <code>fss/sim</code> standard endpoint; the binding drives <code>sc_start</code>.  Out-of-process transports (e.g. zenoh, planned) don't use this ABI.
+Any source language can emit these three symbols.  The host loads the .dylib and drives it through this ABI — no shared headers beyond <code>fss/artefact_abi.h</code>.  Lifecycle is a <strong>protocol</strong>: send a <code>sim::event{Started}</code> carrier to the <code>fss/sim</code> standard endpoint; the binding drives <code>sc_start</code>.  Out-of-process transports (e.g. zenoh, built in <code>transports/zenoh/</code>) don't use this ABI.
 </div>
 
 </div>
@@ -451,15 +452,17 @@ Enum atoms carry `default_encoding`; compositions MAY override with `encoding` (
 
 A **protocol** is an ordered atom composition with a **magic id** (the canonical-meta hash) and a behavioural specification.
 
-**Excerpt from `known_carriers/tlm/transaction.jsonnet`** (10-field faithful TLM-2.0 GP):
+**Excerpt from `known_carriers/tlm/transaction.jsonnet`** (the live TLM-2.0 GP layout):
 
 ```jsonnet
-// TLM carrier — shared txn:: role atoms + inline protocol-specific fields
-{ atom: txn.Locator,    byte_offset:  0, byte_size: 8 },  // mutable_by/read_by from atom
-{ atom: txn.Operation,  byte_offset:  8, byte_size: 4 },  // default_encoding: Read=0,Write=1
-{ atom: txn.Length,     byte_offset: 12, byte_size: 4 },
-{ atom: txn.Status,     byte_offset: 24, byte_size: 4 },  // target writes; initiator reads
-// ... StreamingWidth, ByteEnable, ByteEnableLength, DmiAllowed, tlm::GpOption (inline)
+// TLM carrier — core::TypeId marker + shared txn:: role atoms + inline fields
+{ atom: core.TypeId,    byte_offset:  0, byte_size: 8 },  // vtable ptr → zero-copy fast path
+{ atom: txn.Locator,    byte_offset:  8, byte_size: 8 },  // mutable_by/read_by from atom
+{ atom: txn.Operation,  byte_offset: 16, byte_size: 4 },  // default_encoding: Read=0,Write=1
+{ atom: txn.Data,       byte_offset: 24, layout: 'fss:local-ptr', attrs: { length_at: 'txn::Length' } },
+{ atom: txn.Length,     byte_offset: 32, byte_size: 4 },
+{ atom: txn.Status,     byte_offset: 36, byte_size: 4 },  // target writes; initiator reads
+// ... DmiAllowed, ByteEnable, ByteEnableLength, StreamingWidth, tlm::GpOption (inline)
 { atom: core.Extensions },  // sub-meta extension hook (id-stable; no data bytes)
 ```
 
@@ -536,7 +539,7 @@ Adding a new transport: same.  Works with every existing language binding.
   </div>
   <div class="layer layer-transport">
     <strong>Transport implementations</strong><br/>
-    <small>transports/ — one per wire: inproc today, Zenoh / FMI binary next</small>
+    <small>transports/ — one per wire: inproc + shm + zenoh built, FMI binary next</small>
   </div>
 </div>
 
@@ -923,7 +926,7 @@ Phase 2 round-trip works
 - ✅ CMake + CPM build (fetches deps on demand)
 - ✅ In-proc transport (`dlopen` + dispatch; `bind` + `send_to`)
 - ✅ SHM transport (cross-process; shallow-copy ring + named-semaphore doorbell; `ctest fss_shm_can`)
-- ✅ SystemC language binding (`languages/systemc/`)
+- ✅ SystemC language binding (`languages/systemc-tlm/`)
 - ✅ Per-DLL kernel isolation (static SystemC + RTLD_LOCAL)
 
 </div>
@@ -940,8 +943,9 @@ Phase 2 round-trip works
 - ✅ SystemC TLM-2.0 wrapper
 - ✅ FMI 3.0 FMU shell
 - ✅ SystemC → FMI bridge
-- ⬜ SystemC ↔ Zenoh ↔ FMI (cross-process) — planned
-- ⬜ TLM pingpong over Zenoh — planned
+- ✅ Zenoh transport (query/reply + pub/sub) + cross-process request/reply round-trip
+- ✅ TLM b_transport over Zenoh (model-as-target) — pointer payload inlined by the generic carrier serializer
+- ⬜ SystemC-model-as-initiator over the wire — needs the initiator_stub to emit the flat form (planned)
 
 </div>
 </div>
@@ -962,12 +966,12 @@ Phase 2 round-trip works
 
 <div class="callout" style="margin-top:0.4em">
 <strong>More transports</strong><br/>
-<small>Zenoh (cross-host pub/sub, SHM variant for sub-µs cross-process), FMI Binary (formalise the existing examples into a transport implementation).  Each new transport gets the full matrix of language bindings for free.</small>
+<small>Zenoh (cross-host pub/sub + query/reply) and shared-memory are built; FMI Binary (formalise the existing examples into a transport implementation) is next.  Each new transport gets the full matrix of language bindings for free.</small>
 </div>
 
 <div class="callout purple" style="margin-top:0.4em">
 <strong>Multi-artefact-per-library; wire transports</strong><br/>
-<small>One artefact type per <code>.dylib</code> is the current reference convention.  A future optional <code>fss_artefact_manifest()</code> entry point would expose multiple types from one library.  Wire transports (zenoh, fmi-binary) follow once the protocols settle.</small>
+<small>One artefact type per <code>.dylib</code> is the current reference convention.  A future optional <code>fss_artefact_manifest()</code> entry point would expose multiple types from one library.  Wire transports: zenoh is built; fmi-binary follows.</small>
 </div>
 
 ---

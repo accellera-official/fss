@@ -39,7 +39,9 @@ Each atom is registered as an instance of the following shape:
   description:       '<prose>',
   default_encoding:  { Name: 0, Other: 1 },  // optional; enum atoms only (see 02-encodings.md §Deferred enum encoding)
   layout:            '<fss-layout>',          // optional; an FSS construct CDDL can't express
-  mutable_by:        'initiator' | 'target' | 'either',
+  serializable:      true,                    // optional, default true; false ⇒ a wire transport drops this atom and re-hashes (see 02-encodings.md §Atom attributes), e.g. core::TypeId
+  in_hash:           true,                    // optional, default true; false ⇒ excluded from the carrier id hash (transmitted but not identity-defining)
+  mutable_by:        'initiator' | 'target' | 'either' | 'neither',
   read_by:           'initiator' | 'target' | 'both',
   phase:             'request' | 'response' | 'both',
 }
@@ -125,7 +127,8 @@ atoms/
 ├── core.libsonnet           — namespace barrel (imports all atoms in core/)
 ├── core/
 │   ├── README.md            — human-readable catalogue (links to per-atom files)
-│   └── Extensions.libsonnet — one file per atom
+│   ├── Extensions.libsonnet — one file per atom
+│   └── TypeId.libsonnet     — native-object marker (see 02-encodings.md §core::TypeId)
 ├── txn.libsonnet
 ├── txn/
 │   ├── README.md

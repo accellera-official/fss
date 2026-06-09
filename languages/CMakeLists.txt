@@ -6,6 +6,9 @@
 # carrier (those typed accessors live with each carrier under bindings/<lang>/)
 # and of any specific transport.
 
+# core-c (binding-independent C helpers: fss-lang-c-meta) is added directly by
+# the root CMakeLists BEFORE transports, since transports link it too.
+
 add_subdirectory(systemc-tlm)   # C++ / SystemC-TLM binding (artefact wrapper + the
                                 # Path-B meta resolver it consumes; defines
                                 # fss_systemc_tlm_add_module).

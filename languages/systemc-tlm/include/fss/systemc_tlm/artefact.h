@@ -68,7 +68,7 @@
 
 #include "fss/endpoint.h"
 #include "fss/transport_abi.h"   /* FSS_SEND_* status codes */
-#include "fss/known_carriers/tlm_id.h"   /* generated: FSS_TLM_ID / FSS_TLM_META */
+#include "fss/known_carriers/tlm_id.h"   /* generated: FSS_TLM_ID / FSS_TLM_META (the live, TypeId-bearing carrier) */
 #include "fss/c/meta.h"                  /* Path-B: resolve fields by qname */
 #include "fss/core_protocols/sim.h"      /* generated: FSS_SIM_ID */
 #include "fss/core_protocols/config.h"   /* generated: FSS_CONFIG_ID */
@@ -87,8 +87,35 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <typeinfo>
 
 namespace fss::systemc_tlm {
+
+/* The TLM carrier id (FSS_TLM_ID) is the COMPLETE live carrier: the txn:: fields
+ * at their real tlm_generic_payload offsets PLUS a core::TypeId atom (the vtable
+ * marker at offset 0).  It is a static compile-time constant — the TypeId atom
+ * is in the meta structurally, so id == hash(meta) holds with no runtime
+ * stamping.
+ *
+ * Two safety layers let an in-proc peer cast data_ptr straight to the live GP:
+ *   1. id == FSS_TLM_ID — a cheap, NON-dereferencing gate.  Because core::TypeId
+ *      is in the hash, this id means "the live form."  A wire transport drops the
+ *      non_serializable TypeId atom and re-hashes to a DIFFERENT (flat) id, so a
+ *      serialised carrier never carries FSS_TLM_ID → the cast is only ever
+ *      attempted on a genuine live object, never on flat bytes.
+ *   2. typeid(*gp) == typeid(tlm_generic_payload) — a runtime RTTI confirm THROUGH
+ *      the vtable the TypeId atom points at.  Catches the one case the id can't:
+ *      two DLLs in one process compiled against different SystemC ABIs that share
+ *      the carrier shape (same id, different layout).  Proven to work across
+ *      RTLD_LOCAL .dylibs.  On mismatch we fall back to the meta-walk path. */
+inline bool tlm_is_live(const fss_carrier_t *c)
+{
+    if (c->id != FSS_TLM_ID || !c->data_ptr) return false;
+    /* Safe: the id gate guarantees data_ptr is a live polymorphic object, so the
+     * vptr read by typeid is valid.  Confirm it is OUR tlm_generic_payload. */
+    return typeid(*static_cast<tlm::tlm_generic_payload *>(c->data_ptr))
+           == typeid(tlm::tlm_generic_payload);
+}
 
 template <class Module>
 class artefact {
@@ -278,9 +305,14 @@ private:
         void b_transport(tlm::tlm_generic_payload &gp, sc_core::sc_time &) override
         {
             fss_carrier_t c;
-            c.id        = FSS_TLM_ID;
+            c.id        = FSS_TLM_ID;          /* the live, TypeId-bearing carrier */
             c.data_ptr  = &gp;                 /* Path 1: data_ptr IS the live gp */
-            c.data_size = sizeof(&gp);
+            /* FSS_TLM_META describes the GP's REAL offsets + the core::TypeId
+             * marker, so an in-proc peer casts (id match + typeid confirm) while a
+             * wire transport can walk the live object — read each field at its real
+             * offset, inline txn::Data, drop the non_serializable TypeId, re-hash to
+             * the flat id.  data_size spans the whole object for the serialiser. */
+            c.data_size = sizeof(tlm::tlm_generic_payload);
             c.meta_ptr  = (void *)FSS_TLM_META;
             c.meta_size = FSS_TLM_META_LEN;
             if (ep && ep->send)
@@ -344,11 +376,14 @@ private:
         bool     write_back_stat = false;
         bool     have_dmi        = false;
 
-        if (carrier->id == FSS_TLM_ID) {
+        if (tlm_is_live(carrier)) {
             /* PATH 1 (fast): in-proc TLM — data_ptr IS a live generic payload.
-             * static_cast and dispatch it directly: no copy, no field walk, no
-             * write-back (the response is set on the real gp, which the sender
-             * shares).  FSS reduces to this one compare + cast. */
+             * tlm_is_live() gated on id == FSS_TLM_ID (the live, TypeId-bearing
+             * carrier — a flat/wire carrier has a different id) AND confirmed via
+             * typeid== through the vtable that core::TypeId points at, so this
+             * static_cast only ever sees a genuine, ABI-matching live object.  No
+             * copy, no field walk, no write-back (the response is set on the real
+             * gp, which the sender shares). */
             gp = static_cast<tlm::tlm_generic_payload *>(carrier->data_ptr);
         } else {
             /* Foreign carrier: resolve the txn:: fields from the meta by qname,

@@ -104,11 +104,12 @@ bind is marshalled onto the kernel thread).
 is bound, the two endpoints MAY exchange a capability carrier *over it* —
 each announcing its carrier-id(s) — so that matched same-process peers agree
 to a direct route (in-proc SystemC↔SystemC: pass the live
-`tlm_generic_payload*` and cast on receipt, **Path 1**; FSS marshalling
-drops out).  Mismatched ids / cross-process stay on the resolve-by-meta
-path (**Path 3/4**).  This is a carrier *over* the channel — the layer where
-the earlier "bind as protocol" intuition correctly lives — and it moves the
-Path-1-vs-3/4 choice from per-send to per-bind.  Deferred until a federation
+`tlm_generic_payload*` and cast on receipt — the zero-copy fast path, **Path A**
+in `docs/spec/05-abi-conventions.md` terms; FSS marshalling drops out).
+Mismatched ids / cross-process stay on the resolve-by-meta path (**Path B**).
+This is a carrier *over* the channel — the layer where the earlier "bind as
+protocol" intuition correctly lives — and it moves the Path-A-vs-B choice from
+per-send to per-bind.  Deferred until a federation
 needs it.
 
 ## Reference ABI surface
@@ -219,7 +220,7 @@ deferred — this note settles the bind-time + lifecycle-trigger model.
     resolves open issue #2.**
   - *(b) Direct-path short-circuit (performance) = MAY.*  The bind-time
     negotiation where matched same-process peers bypass FSS marshalling
-    (in-proc SystemC↔SystemC → Path 1) is a permitted optimisation.  The
+    (in-proc SystemC↔SystemC → Path A) is a permitted optimisation.  The
     carrier (meta-resolve) path is the mandatory interoperability floor.
   Rationale: mandate the interop floor + the safety rule; leave
   performance permitted.  Mandating an optimisation raises the conformance

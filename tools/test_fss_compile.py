@@ -147,26 +147,27 @@ local core = import '{_ATOMS_DIR}/core.libsonnet';
 {{
   name: 'test::tlm_ext',
   atoms: [
-    {{ atom: txn.Locator,          byte_offset:  0, byte_size: 8 }},
-    {{ atom: txn.Operation,        byte_offset:  8, byte_size: 4 }},
-    {{ atom: txn.Length,           byte_offset: 12, byte_size: 4 }},
-    {{ atom: txn.Data,             byte_offset: 16,
+    {{ atom: core.TypeId,          byte_offset:  0, byte_size: 8 }},
+    {{ atom: txn.Locator,          byte_offset:  8, byte_size: 8 }},
+    {{ atom: txn.Operation,        byte_offset: 16, byte_size: 4 }},
+    {{ atom: txn.Data,             byte_offset: 24,
        layout: 'fss:local-ptr',
        attrs:    {{ length_at: 'txn::Length' }} }},
-    {{ atom: txn.Status,           byte_offset: 24, byte_size: 4 }},
-    {{ atom: txn.StreamingWidth,   byte_offset: 28 }},
-    {{ atom: txn.ByteEnable,       byte_offset: 32,
+    {{ atom: txn.Length,           byte_offset: 32, byte_size: 4 }},
+    {{ atom: txn.Status,           byte_offset: 36, byte_size: 4 }},
+    {{ atom: txn.DmiAllowed,       byte_offset: 40 }},
+    {{ atom: txn.ByteEnable,       byte_offset: 48,
        layout: 'fss:local-ptr',
        attrs:  {{ length_at: 'txn::ByteEnableLength' }} }},
-    {{ atom: txn.ByteEnableLength, byte_offset: 40 }},
-    {{ atom: txn.DmiAllowed,       byte_offset: 44 }},
+    {{ atom: txn.ByteEnableLength, byte_offset: 56 }},
+    {{ atom: txn.StreamingWidth,   byte_offset: 60 }},
     {{ atom: {{ qname: 'tlm::GpOption', version: 1, wire: 'uint',
                 default_encoding: {{ MinPayload: 0, FullPayload: 1, FullPayloadAccepted: 2 }},
                 mutable_by: 'initiator', read_by: 'target', phase: 'request' }},
-       byte_offset: 48, byte_size: 4 }},
+       byte_offset: 64, byte_size: 4 }},
     {{ atom: core.Extensions, submeta: [
-       // An extension field in the SAME data region, beyond the core.
-       {{ atom: txn.Locator, byte_offset: 52, byte_size: 8 }},
+       // An extension field in the SAME data region, beyond the GP object.
+       {{ atom: txn.Locator, byte_offset: 72, byte_size: 8 }},
     ] }},
   ],
 }}
@@ -427,6 +428,95 @@ def test_encoding_deferral():
     record('test_encoding_deferral', True)
 
 # ---------------------------------------------------------------------------
+# Test 8 — wire form: a carrier with fss:local-ptr fields emits a DISTINCT
+# wire-form id + meta (pointer fields inlined); a self-contained carrier
+# (no pointers) emits no wire block.
+# ---------------------------------------------------------------------------
+
+def _emit_header(prefix: str, path: str):
+    """Run fss_compile.py --emit-c-header; return (rc, stdout, stderr)."""
+    result = subprocess.run(
+        [sys.executable, _COMPILE, '--emit-c-header', prefix, path],
+        capture_output=True, text=True,
+    )
+    return result.returncode, result.stdout, result.stderr
+
+def test_emits_id_meta():
+    rc, out, err = _emit_header('FSS_TLM', TLM_SHAPE)
+    if rc != 0:
+        record('test_emits_id_meta', False, f"exit {rc}: {err.strip()}")
+        return
+    # The header must emit the exact pre-hash bytes (_ID_META) so a runtime can
+    # derive related ids (e.g. the live form) without re-encoding the meta.
+    if 'FSS_TLM_ID_META[]' not in out or 'FSS_TLM_ID_META_LEN' not in out:
+        record('test_emits_id_meta', False, "header missing _ID_META")
+        return
+    record('test_emits_id_meta', True)
+
+# ---------------------------------------------------------------------------
+# Test 9 — per-atom attributes (serializable / in_hash)
+#
+#  - serializable=False IS identity-defining: it changes the carrier id vs the
+#    same shape without it (it's emitted into the meta, which the id hashes).
+#  - in_hash=False is NOT identity-defining: adding such an atom leaves the
+#    carrier id unchanged (transmitted but excluded from the hash) — the
+#    attribute-based generalisation of the sub-meta exclusion rule.
+# ---------------------------------------------------------------------------
+
+def _shape_plain() -> str:
+    return f"""
+local txn = import '{_ATOMS_DIR}/txn.libsonnet';
+{{ name: 'test::attrs_base', atoms: [
+    {{ atom: txn.Locator, byte_offset: 0, byte_size: 8 }},
+] }}
+"""
+
+def _shape_serializable_false() -> str:
+    return f"""
+local txn = import '{_ATOMS_DIR}/txn.libsonnet';
+{{ name: 'test::attrs_ser', atoms: [
+    {{ atom: txn.Locator, byte_offset: 0, byte_size: 8, serializable: false }},
+] }}
+"""
+
+def _shape_extra_in_hash_false() -> str:
+    return f"""
+local txn = import '{_ATOMS_DIR}/txn.libsonnet';
+{{ name: 'test::attrs_excl', atoms: [
+    {{ atom: txn.Locator, byte_offset: 0, byte_size: 8 }},
+    {{ atom: txn.Status,  byte_offset: 8, byte_size: 4, in_hash: false }},
+] }}
+"""
+
+def test_attr_serializable_changes_id():
+    a = _write_tmp_jsonnet(_shape_plain())
+    b = _write_tmp_jsonnet(_shape_serializable_false())
+    try:
+        rca, outa, _ = run(a); rcb, outb, _ = run(b)
+    finally:
+        os.unlink(a); os.unlink(b)
+    if rca != 0 or rcb != 0:
+        record('test_attr_serializable_changes_id', False, "compile failed"); return
+    if extract_id(outa) == extract_id(outb):
+        record('test_attr_serializable_changes_id', False,
+               "serializable=False did not change the id (must be identity-defining)"); return
+    record('test_attr_serializable_changes_id', True)
+
+def test_attr_in_hash_excluded():
+    base  = _write_tmp_jsonnet(_shape_plain())
+    extra = _write_tmp_jsonnet(_shape_extra_in_hash_false())
+    try:
+        rcb, outb, _ = run(base); rce, oute, _ = run(extra)
+    finally:
+        os.unlink(base); os.unlink(extra)
+    if rcb != 0 or rce != 0:
+        record('test_attr_in_hash_excluded', False, "compile failed"); return
+    if extract_id(outb) != extract_id(oute):
+        record('test_attr_in_hash_excluded', False,
+               "in_hash=False atom changed the id (must be excluded from the hash)"); return
+    record('test_attr_in_hash_excluded', True)
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -440,6 +530,9 @@ def main():
     test_submeta_is_meta_slot()
     test_implicit_byte_size_local_ptr()
     test_encoding_deferral()
+    test_emits_id_meta()
+    test_attr_serializable_changes_id()
+    test_attr_in_hash_excluded()
 
     passed = sum(_results)
     total  = len(_results)

@@ -18,6 +18,7 @@ if(JSONNET_EXE AND PYTHON3_EXE)
         DEPENDS ${_tlm_shape} ${CMAKE_SOURCE_DIR}/tools/fss_compile.py
         COMMENT "Generating FSS_TLM_ID + FSS_TLM_META from transaction.jsonnet"
         VERBATIM)
+
     add_custom_target(fss-tlm-id-gen DEPENDS ${_gen_hdr})
 
     add_library(fss-known-carrier-tlm INTERFACE)
