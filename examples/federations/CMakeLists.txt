@@ -75,6 +75,10 @@ add_subdirectory(fss_can_inproc_to_rust)
 # the SC CAN device + the binding's inline-txn::Data mapping).
 add_subdirectory(fss_can_inproc_to_systemc)
 
+# Faithful all-SystemC CAN chain: initiator -(TLM)-> controller -(can::frame)->
+# device, proving the controller's derive + the live-gp fast path.
+add_subdirectory(fss_can_chain_sc)
+
 # Python receiver federation: forked sender -> SHM -> Python CAN target.
 add_subdirectory(fss_can_shm_to_python)
 
