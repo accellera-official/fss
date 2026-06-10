@@ -288,6 +288,11 @@ static int run_controller_child(int hop1_kind, const char *hop1_plugin,
         }
     }
 
+    /* The controller is kernel-bearing now — start it (the downstream device was
+     * started above / by its own child) so its kernel processes the round-trip. */
+    fss_endpoint_t *ctrl_sim = t1->get_endpoint(t1->self, ctrl, "fss/sim");
+    local_sim(ctrl_sim, SIM_STARTED);
+
     volatile int count = 0;
     counting_ctx cs = { tx, &count };
     fss_endpoint_t sink; memset(&sink, 0, sizeof(sink));
@@ -296,6 +301,7 @@ static int run_controller_child(int hop1_kind, const char *hop1_plugin,
     l1.set_sink(t1, &sink);
 
     int ok = wait_for_count(&count, frames, 10000);
+    local_sim(ctrl_sim, SIM_STOPPED);
     t1->close(t1->self, ctrl);
     l1.destroy(t1);
     if (t2) l2.destroy(t2);
@@ -378,7 +384,7 @@ int main(int argc, char *argv[])
     transport_lib up;   fss_transport_t *tu = NULL;   /* hop1 (hosts initiator) */
     transport_lib down; fss_transport_t *td = NULL; int have_down = 0; /* hop2 */
     fss_node_t *init_node = NULL, *ctrl_node = NULL, *dev_node = NULL;
-    fss_endpoint_t *init_sim = NULL, *dev_sim = NULL;
+    fss_endpoint_t *init_sim = NULL, *ctrl_sim = NULL, *dev_sim = NULL;
     volatile int dev_count = 0;          /* set only when the device is co-hosted */
     counting_ctx dev_cs = { NULL, NULL };
 
@@ -413,6 +419,8 @@ int main(int argc, char *argv[])
             if (!ctrl_node) { fprintf(stderr, "[FAIL] principle: open controller\n"); goto pdone; }
             fss_endpoint_t *can_tx = tu->get_endpoint(tu->self, ctrl_node, "can_tx");
             if (!can_tx) { fprintf(stderr, "[FAIL] principle: controller can_tx\n"); goto pdone; }
+            /* The controller is kernel-bearing now — it needs a Started to run. */
+            ctrl_sim = tu->get_endpoint(tu->self, ctrl_node, "fss/sim");
 
             if (!cross2) {
                 /* device co-hosted on a second inproc transport; interpose a
@@ -469,9 +477,12 @@ int main(int argc, char *argv[])
     if (hop1_kind == K_ZENOH && hop2_kind == K_ZENOH)      msleep(2000);
     else if (hop1_kind == K_ZENOH || hop2_kind == K_ZENOH) msleep(1100);
 
-    /* Start the initiator — its kernel thread now autonomously emits N TX
-     * writes.  Downstream nodes were started already (children start their own;
-     * a co-hosted device above). */
+    /* Start downstream-first: the co-hosted controller (kernel-bearing now), then
+     * the initiator — whose kernel thread then autonomously emits N TX writes.
+     * (Other downstream nodes were started already: children start their own; a
+     * co-hosted device above.  ctrl_sim is null unless we co-host the controller,
+     * i.e. hop1 inproc.) */
+    local_sim(ctrl_sim, SIM_STARTED);
     local_sim(init_sim, SIM_STARTED);
 
     {
@@ -493,6 +504,7 @@ int main(int argc, char *argv[])
     }
 
     local_sim(init_sim, SIM_STOPPED);
+    if (ctrl_sim) local_sim(ctrl_sim, SIM_STOPPED);
     if (dev_sim) local_sim(dev_sim, SIM_STOPPED);
 
 pdone:

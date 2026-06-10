@@ -86,8 +86,12 @@ int main(int argc, char *argv[])
         fprintf(stderr, "[FAIL] bind init/socket -> ctrl/tx\n"); return 1;
     }
 
-    /* Start downstream-first: device, then initiator (which sends on Started). */
+    /* Start downstream-first: device, controller, then initiator (which sends on
+     * Started).  Every node is kernel-bearing now — the controller too — so each
+     * needs a Started to run its kernel.  (A non-SC node ignores fss/sim it does
+     * not provide; send_to to a missing port is a harmless no-op.) */
     send_sim(t2, "dev/fss/sim",  SIM_STARTED);
+    send_sim(t1, "ctrl/fss/sim", SIM_STARTED);
     send_sim(t1, "init/fss/sim", SIM_STARTED);
 
     /* The initiator's SC_THREAD drives the frames on its kernel thread; give the
@@ -95,6 +99,7 @@ int main(int argc, char *argv[])
     msleep(300);
 
     send_sim(t1, "init/fss/sim", SIM_STOPPED);
+    send_sim(t1, "ctrl/fss/sim", SIM_STOPPED);
     send_sim(t2, "dev/fss/sim",  SIM_STOPPED);
 
     t1->close(t1->self, init);

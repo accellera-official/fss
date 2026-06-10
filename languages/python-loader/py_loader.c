@@ -99,7 +99,15 @@ static int send_spec(py_node *n, PyObject *spec)
         c.data_size = (uint64_t)data.len;
         c.meta_ptr  = have_meta ? meta.buf : NULL;
         c.meta_size = have_meta ? (uint64_t)meta.len : 0;
+        /* RELEASE the GIL across the outbound send: it is a foreign, possibly
+         * blocking call that may RE-ENTER Python on another thread (e.g. a
+         * downstream Python node reached through a kernel-bearing controller's
+         * cross-thread dispatch).  Holding the GIL here would deadlock that node's
+         * PyGILState_Ensure against ours.  The buffers stay pinned (we hold the
+         * Py_buffer refs), so data_ptr/meta_ptr remain valid without the GIL. */
+        Py_BEGIN_ALLOW_THREADS
         rc = ep->send(ep->send_ctx, &c);
+        Py_END_ALLOW_THREADS
     }
     PyBuffer_Release(&data);
     if (have_meta) PyBuffer_Release(&meta);
