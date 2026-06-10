@@ -13,6 +13,7 @@
  *     event did not drag time out to 1000 ns.
  */
 #include "fss/systemc_tlm/sc_ob_event.h"
+#include "fss/systemc_tlm/sc_sync_window.h"  /* compile-check: instantiate below */
 
 #include <systemc>
 #include <cstdio>
@@ -47,6 +48,11 @@ SC_MODULE(tb) {
 
 int sc_main(int, char *[])
 {
+    /* Compile-check the vendored sc_sync_window against the fetched upstream
+     * SystemC (it must instantiate; its threaded run is exercised by the binding
+     * federation, not here — a suspended window OS-blocks sc_start). */
+    static_assert(sizeof(sc_core::sc_sync_windowed<>) > 0, "sc_sync_window instantiates");
+
     tb t("tb");
     sc_start();
     double end = now_ns();
