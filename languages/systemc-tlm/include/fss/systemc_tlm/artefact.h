@@ -664,6 +664,11 @@ private:
     {
         std::lock_guard<std::mutex> lk(mu_);
         window_.set = true; window_.unit = unit; window_.lower = lower; window_.upper = upper;
+        /* The peer's window.from (Lower) is the peer's own simulated time when it
+         * sent — its clock position, as last known to us.  Record it (skew check
+         * below). */
+        last_peer_time_ = time_from(unit, lower);
+        peer_seen_      = true;
         if (sync_win_)
             sync_win_->async_set_window({ time_from(unit, lower), time_from(unit, upper) });
     }
@@ -673,6 +678,23 @@ private:
      * default sc_time resolution (SC_PS, exponent 1); the peer reads any unit. */
     void send_time_window(const win_t &w)
     {
+        /* Skew sample (kernel thread): w.from is OUR current simulated time; the
+         * gap to the peer's last-known clock (last_peer_time_) is the federation
+         * clock skew across this hop at this sync point.  The windowed protocol
+         * holds it ≤ quantum (we never run past the peer's authorised
+         * to = peer_time + quantum) — the value here is that it stays BOUNDED by
+         * the quantum instead of growing with the run length.  Track the max. */
+        /* Skip the open_window (unbounded to == max) — it is a teardown RELEASE,
+         * not a real sync point (its from is 0 and would pollute the skew max). */
+        if (w.to != sc_core::sc_max_time()) {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (peer_seen_) {
+                sc_core::sc_time gap = w.from > last_peer_time_
+                                     ? w.from - last_peer_time_
+                                     : last_peer_time_ - w.from;
+                if (gap > max_skew_) max_skew_ = gap;
+            }
+        }
         if (!time_port_.endpoint.send) return;   /* peer's fss/time not bound */
         time_window_view v;
         v.unit  = 1;                  /* SC_PS — the default sc_time resolution */
@@ -967,9 +989,29 @@ private:
                  * open_window if dispatch_thread already detached is harmless
                  * (async_set_window ignores an unchanged window).  Then drop the
                  * alias under mu_ before win destructs. */
-                std::lock_guard<std::mutex> lk(mu_);
+                /* Release the peer (open_window) WITHOUT holding mu_ —
+                 * send_time_window takes mu_ itself for skew accounting, so
+                 * holding it here would self-deadlock.  The skew block skips the
+                 * open_window, so this send does not perturb max_skew_. */
                 if (win) send_time_window(sync_window_t::open_window);
+
+                std::lock_guard<std::mutex> lk(mu_);
                 sync_win_ = nullptr;
+
+                /* Report the time-sync skew result for this node: the max clock
+                 * gap to its peer must stay within ONE quantum (the per-hop bound;
+                 * the federation-wide bound is quantum × max-path).  A machine-
+                 * checkable line for the federation test. */
+                if (peer_seen_) {
+                    const sc_core::sc_time ns(1, sc_core::SC_NS);
+                    const sc_core::sc_time quantum =
+                        tlm_utils::tlm_quantumkeeper::get_global_quantum();
+                    std::cout << "FSS TIMESYNC " << name_
+                              << ": max_clock_gap=" << (max_skew_ / ns)
+                              << " ns bound=" << (quantum / ns) << " ns "
+                              << (max_skew_ <= quantum ? "PASS" : "FAIL")
+                              << std::endl;
+                }
             }
 
         } catch (const sc_core::sc_report &e) {
@@ -1016,6 +1058,12 @@ private:
      * exists. */
     struct time_window_state { bool set = false; int32_t unit = 0; uint64_t lower = 0, upper = 0; };
     time_window_state           window_{};
+
+    /* Time-sync skew tracking (under mu_): the peer's last-reported clock and the
+     * max gap we ever observed between our clock and it (see send_time_window). */
+    sc_core::sc_time            last_peer_time_{};
+    bool                        peer_seen_ = false;
+    sc_core::sc_time            max_skew_{};
 
     /* Raw alias to the run()-local sc_sync_windowed (lifetime mirrors doorbell_:
      * set under mu_ in run() once constructed, cleared under mu_ before the

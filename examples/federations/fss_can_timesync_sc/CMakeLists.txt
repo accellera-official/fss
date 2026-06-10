@@ -27,6 +27,12 @@ add_test(NAME fss_can_timesync_sc
                  $<TARGET_FILE:fss_can_initiator_paced_systemc>
                  $<TARGET_FILE:fss_can_controller_queued_systemc>
                  $<TARGET_FILE:fss_can_target_systemc>)
+# PASS: all 16 frames delivered under time-sync (the device oracle).  FAIL: any
+# node reports its clock skew exceeding the per-hop bound (quantum).  Each node
+# prints "FSS TIMESYNC <name>: max_clock_gap=N ns bound=Q ns PASS|FAIL"; the gap
+# stays ≤ quantum regardless of run length (without sync it would grow to the
+# whole ~160 µs span).
 set_tests_properties(fss_can_timesync_sc PROPERTIES
     PASS_REGULAR_EXPRESSION "SC CAN TARGET PASS: rx=16 last_id=0x100 last_b0=15"
+    FAIL_REGULAR_EXPRESSION "FSS TIMESYNC.*FAIL"
     TIMEOUT 60)
