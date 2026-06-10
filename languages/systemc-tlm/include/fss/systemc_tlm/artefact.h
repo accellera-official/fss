@@ -122,8 +122,27 @@ inline bool tlm_is_live(const fss_carrier_t *c)
            == typeid(tlm::tlm_generic_payload);
 }
 
+/* Optional model hooks.  A wrapped SystemC module that needs to EMIT a typed FSS
+ * carrier (one the binding can't auto-bridge from a TLM socket — e.g. a CAN
+ * controller deriving a can::frame) inherits fss_model_hooks and, in fss_attach,
+ * declares its outbound endpoint(s) via the fss_emitter the binding passes.  It
+ * keeps the returned endpoint pointer and sends on it from its own process
+ * (b_transport).  Models that don't emit a custom carrier ignore this entirely
+ * (the binding dynamic_casts and no-ops), so existing models are unaffected. */
+struct fss_emitter {
+    /* Create a bare OUTBOUND endpoint named `name` (receive=null; send installed
+     * by the transport at bind, advertised via get_endpoint).  Stable pointer. */
+    virtual fss_endpoint_t *declare_outbound(const char *name) = 0;
+    virtual ~fss_emitter() = default;
+};
+struct fss_model_hooks {
+    /* Called once, after construction, before elaboration: declare outbounds. */
+    virtual void fss_attach(fss_emitter & /*binding*/) {}
+    virtual ~fss_model_hooks() = default;
+};
+
 template <class Module>
-class artefact {
+class artefact : public fss_emitter {
     struct endpoint_entry;   /* defined below; referenced by new_endpoint() */
 public:
     explicit artefact(const char *name)
@@ -175,6 +194,16 @@ public:
      * Thread-safe w.r.t. the parked kernel thread: discovery uses
      * sc_find_object over the constructed hierarchy, valid pre-elaboration.
      */
+    /* fss_emitter: create a bare outbound endpoint the model emits on.  It joins
+     * endpoints_, so get_endpoint(name) returns it (its cache-lookup runs before
+     * socket discovery) and the host binds its send. */
+    fss_endpoint_t *declare_outbound(const char *name) override
+    {
+        auto &e = new_endpoint(name);
+        e.endpoint.receive = nullptr;   /* outbound: no inbound delivery */
+        return &e.endpoint;
+    }
+
     fss_endpoint_t *get_endpoint(const char *local_name)
     {
         if (!local_name) return nullptr;
@@ -871,6 +900,12 @@ private:
             cci::cci_register_broker(broker_if_);
 
             Module top(name_.c_str());   /* first sc_module → implicitly creates our simcontext */
+
+            /* Optional model hook: let a model that emits a custom carrier
+             * declare its outbound endpoint(s) now (before the bind window so
+             * get_endpoint can find them).  No-op for models that don't. */
+            if (auto *h = dynamic_cast<fss_model_hooks *>(&top))
+                h->fss_attach(*this);
 
             wrapper_hub hub("_fss_hub", this);
 
