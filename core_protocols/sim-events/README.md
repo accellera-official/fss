@@ -1,9 +1,10 @@
-# sim-events/ — simulation lifecycle and time-advance protocol
+# sim-events/ — simulation lifecycle protocol
 
-Coordinates phase transitions and time advancement between an FSS
-host and the artefacts it has loaded.  v0.1 specifies only individual
-single-carrier request/response events; cross-carrier choreography
-is design-pending.
+Coordinates phase transitions between an FSS host and the artefacts it has
+loaded.  v0.1 specifies only individual single-carrier request/response events;
+cross-carrier choreography is design-pending.  Time advance / quantum
+negotiation is a SEPARATE protocol (a dedicated time-window carrier), not part
+of the lifecycle.
 
 ## Canonical definition
 
@@ -15,10 +16,7 @@ There is no C binding yet.
 | Offset | Size | Atom              |
 |--------|------|-------------------|
 | 0      | 4    | `sim::EventCode`  |
-| 4      | 4    | (padding)         |
-| 8      | 8    | `sim::Time`       |
-| 16     | 4    | `sim::Status`     |
-| 20     | 4    | (padding)         |
+| 4      | 4    | `sim::Status`     |
 | —      | —    | `core::Extensions` (sub-meta; no data bytes) |
 
 Atom definitions: [`atoms/sim/`](../../atoms/sim/) and
@@ -34,16 +32,15 @@ sequenceDiagram
     participant Host as Initiator (host)
     participant Artefact as Target (artefact)
 
-    Note over Host: build carrier:<br/>EventCode, Time (if applicable);<br/>Status undefined
+    Note over Host: build carrier:<br/>EventCode;<br/>Status undefined
     Host->>Artefact: send phase-transition carrier
-    Note over Artefact: process event<br/>(advance phase / time);<br/>write Status
+    Note over Artefact: process event<br/>(advance phase);<br/>write Status
     Artefact->>Host: same carrier (mutated)
     Note over Host: read Status
 ```
 
 Single round-trip per event.  The host issues one carrier per phase
-transition or time-advance grant; the artefact processes synchronously
-and returns Status.
+transition; the artefact processes synchronously and returns Status.
 
 ## Status
 
@@ -59,13 +56,10 @@ and returns Status.
   failure handling.  v0.1 specifies only the per-event request/response;
   the orchestration of those events into a coherent state machine is
   separate work.
-- **Time-advance grant negotiation.**  HLA-style TAR/TAG (where
-  artefacts request advancement and a coordinator grants up to the
-  next event boundary) is the obvious design point.  v0.1 punts:
-  `AdvanceTime` is a host-driven grant; `EventBoundary` is an
-  artefact-driven notification.  Asynchronous response semantics
-  (the artefact may take wall-clock time before responding) are
-  not yet specified.
+- **Time-advance / quantum negotiation** is a SEPARATE protocol — a
+  dedicated time-window carrier `(t_lower, t_upper)` meaning "run to at
+  least `t_lower`, do not pass `t_upper`", sent one-way and answered by
+  the peer's own window — NOT a `sim::event`.  See the time-sync design.
 - **psystemc support for mid-elaboration pause.**  The current FSS
   SystemC artefact wrapper runs `sc_start(SC_ZERO_TIME)` straight
   through `before_end_of_elaboration → end_of_elaboration →

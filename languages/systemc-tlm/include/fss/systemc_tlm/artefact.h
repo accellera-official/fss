@@ -534,9 +534,8 @@ private:
     /* sim::EventCode values (atoms/sim/EventCode.libsonnet default_encoding;
      * not emitted as C constants by fss_compile.py, so mirrored here). */
     enum : uint32_t {
-        SIM_BOUND       = 0, SIM_ELABORATED = 1, SIM_STARTED  = 2,
-        SIM_PAUSED      = 3, SIM_RESUMED    = 4, SIM_STOPPED  = 5,
-        SIM_ADVANCETIME = 6, SIM_EVENTBOUNDARY = 7,
+        SIM_BOUND  = 0, SIM_ELABORATED = 1, SIM_STARTED = 2,
+        SIM_PAUSED = 3, SIM_RESUMED    = 4, SIM_STOPPED = 5,
     };
 
     /* Packed wire view of the sim::event carrier's leading field.  We recognise

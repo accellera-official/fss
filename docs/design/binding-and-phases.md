@@ -175,19 +175,19 @@ NOT use an `fss` segment.  Defined ports:
 
 | Port | Carrier | Required | Role |
 |------|---------|----------|------|
-| `<node>/fss/sim`    | `sim::event` (`sim::EventCode`)   | **MUST** | lifecycle + time: `Bound → Elaborated → Started → Paused/Resumed → Stopped`, `AdvanceTime`, `EventBoundary`.  Replaces `fss_start`: the `fss/sim` handler runs `sc_start`/`sc_stop`. |
+| `<node>/fss/sim`    | `sim::event` (`sim::EventCode`)   | **MUST** | lifecycle: `Bound → Elaborated → Started → Paused/Resumed → Stopped`.  Replaces `fss_start`: the `fss/sim` handler runs `sc_start`/`sc_stop`. |
 | `<node>/fss/config` | `config::param_request`           | MAY      | parameter get/set.  Advertised *by presence*: `get_endpoint(".../fss/config")` returning null ⇒ unsupported. |
 
-Time is **folded into `fss/sim`** (the `sim::EventCode` vocabulary already
-unifies phase and time events).  Split it out only if time-grant traffic
-demands its own channel.
+Time advance is a **SEPARATE** protocol on its own port (a dedicated
+time-window carrier `(t_lower, t_upper)`), NOT folded into `fss/sim` — lifecycle
+and time-sync are distinct concerns.
 
 ## Collaborative state protocol (federation level)
 
 The `fss/sim` port is where 2024.tex's collaborative phasing lives — it can
 Accept / Refuse / Demand a transition, not just obey:
-- `sim::EventCode`: `Bound, Elaborated, Started, Paused, Resumed, Stopped,
-  AdvanceTime, EventBoundary`; `sim::Status { Ok, Failed }`; `sim::Time`.
+- `sim::EventCode`: `Bound, Elaborated, Started, Paused, Resumed, Stopped`;
+  `sim::Status { Ok, Failed }`.  (Time advance is a separate protocol.)
 
 A simulator drives its own `Bound → Elaborated → Started` locally (the
 phase-split mechanism, triggered by an `fss/sim` carrier).  Across

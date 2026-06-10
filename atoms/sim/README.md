@@ -1,15 +1,15 @@
-# sim:: — Simulation lifecycle and time-advance atoms
+# sim:: — Simulation lifecycle atoms
 
-Primitives for simulation phase-transition and time-advance exchange.
-Used by the sim-events protocol; reusable for any simulator lifecycle
-handshake.
+Primitives for the simulation phase-transition handshake.  Used by the
+sim-events protocol; reusable for any simulator lifecycle handshake.  Time
+advance is a SEPARATE protocol (a dedicated time-window carrier), not a
+lifecycle event.
 
 ## Catalogue
 
 | Atom             | Version | wire           | byte_size | mutable_by | read_by   | phase    | Description                                                                                                                                         |
 |------------------|---------|----------|-----------|------------|-----------|----------|-----------------------------------------------------------------------------------------------------------------------------------------------------|
-| [`sim::EventCode`](EventCode.libsonnet) | 1       | `uint .size 4` | 4         | initiator  | target    | request  | Phase or time-advance event.  Allowed values: `Bound = 0`, `Elaborated = 1`, `Started = 2`, `Paused = 3`, `Resumed = 4`, `Stopped = 5`, `AdvanceTime = 6`, `EventBoundary = 7`. |
-| [`sim::Time`](Time.libsonnet)           | 1       | `uint .size 8` | 8         | initiator  | target    | request  | Absolute simulation time in femtoseconds.  Relevant for `AdvanceTime` and `EventBoundary` events.                                                   |
+| [`sim::EventCode`](EventCode.libsonnet) | 1       | `uint .size 4` | 4         | initiator  | target    | request  | Lifecycle phase event.  Allowed values: `Bound = 0`, `Elaborated = 1`, `Started = 2`, `Paused = 3`, `Resumed = 4`, `Stopped = 5`. |
 | [`sim::Status`](Status.libsonnet)       | 1       | `uint .size 4` | 4         | target     | initiator | response | Response code, written by target.  Allowed values: `Ok = 0`, `Failed = 1`.                                                                          |
 
 ## Status
@@ -23,6 +23,8 @@ under the simulation-lifecycle issue.
 
 ## Future atoms
 
-- `sim::TimeGrant` — time quantum offered by a time-management authority.
-- `sim::BarrierId` — identifies a synchronisation barrier for multi-participant time advance.
+- `sim::BarrierId` — identifies a synchronisation barrier for multi-participant lifecycle steps.
 - `sim::PhaseFlags` — modifier bits (e.g., non-blocking, advisory).
+
+Time-advance / quantum negotiation lives in its OWN protocol (a dedicated
+time-window carrier), not in `sim::` — see the time-sync design.
