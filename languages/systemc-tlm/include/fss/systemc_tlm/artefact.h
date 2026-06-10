@@ -957,8 +957,18 @@ private:
                 elaborated_cv_.notify_all();
                 sc_core::sc_start();                        /* run until sc_stop */
 
-                /* Kernel stopped: drop the alias under mu_ before win destructs. */
+                /* Kernel stopped.  If we were time-synced, RELEASE the peer: ship
+                 * an open_window so a peer still waiting at its bound — for US to
+                 * extend its window — runs free instead of hanging.  This covers
+                 * NATURAL completion (the model called sc_stop() itself, e.g. an
+                 * initiator that finished its workload), which does NOT pass
+                 * through dispatch_thread's stop-detach.  Safe post-stop: it is a
+                 * plain carrier send to the peer, no kernel operation.  Re-sending
+                 * open_window if dispatch_thread already detached is harmless
+                 * (async_set_window ignores an unchanged window).  Then drop the
+                 * alias under mu_ before win destructs. */
                 std::lock_guard<std::mutex> lk(mu_);
+                if (win) send_time_window(sync_window_t::open_window);
                 sync_win_ = nullptr;
             }
 

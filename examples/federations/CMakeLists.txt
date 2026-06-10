@@ -79,6 +79,10 @@ add_subdirectory(fss_can_inproc_to_systemc)
 # device, proving the controller's derive + the live-gp fast path.
 add_subdirectory(fss_can_chain_sc)
 
+# All-SystemC CAN time-sync bench: paced initiator + queued controller (both
+# free-running) with fss/time bound both ways — exchanges time windows.
+add_subdirectory(fss_can_timesync_sc)
+
 # Python receiver federation: forked sender -> SHM -> Python CAN target.
 add_subdirectory(fss_can_shm_to_python)
 
