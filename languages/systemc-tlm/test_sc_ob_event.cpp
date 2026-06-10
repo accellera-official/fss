@@ -1,0 +1,62 @@
+/*
+ * test_sc_ob_event.cpp — validate the observable event against the fetched
+ * (upstream Accellera) SystemC, i.e. that FSS needs no psystemc for it.
+ *
+ * The defining property: an sc_ob_event armed at time T fires iff the kernel
+ * REACHES T through its own activity, and NEVER forces time to T on its own
+ * (unlike sc_event::notify(delay), which schedules a timed node).
+ *
+ * Scenario: the only activity is a single wait(150 ns).  Arm ob_lo at 100 ns
+ * (inside the span 0..150) and ob_hi at 1000 ns (far beyond it).
+ *   - ob_lo MUST fire, at exactly 100 ns (the kernel passes through it).
+ *   - ob_hi MUST NOT fire, and the run MUST end at 150 ns — proving the armed
+ *     event did not drag time out to 1000 ns.
+ */
+#include "fss/systemc_tlm/sc_ob_event.h"
+
+#include <systemc>
+#include <cstdio>
+
+using namespace sc_core;
+
+namespace {
+bool   g_lo_fired = false;
+bool   g_hi_fired = false;
+double g_lo_ns    = -1.0;
+
+double now_ns() { return sc_time_stamp().to_seconds() * 1e9; }
+
+SC_MODULE(tb) {
+    sc_ob_event ob_lo, ob_hi;
+
+    SC_CTOR(tb) : ob_lo("ob_lo"), ob_hi("ob_hi") {
+        SC_THREAD(arm);
+        SC_THREAD(driver);
+        SC_THREAD(watch_lo);
+        SC_THREAD(watch_hi);
+    }
+    void arm() {
+        ob_lo.notify(sc_time(100, SC_NS));
+        ob_hi.notify(sc_time(1000, SC_NS));
+    }
+    void driver() { wait(150, SC_NS); }   /* the only timed activity */
+    void watch_lo() { while (true) { wait(ob_lo); g_lo_fired = true; g_lo_ns = now_ns(); } }
+    void watch_hi() { while (true) { wait(ob_hi); g_hi_fired = true; } }
+};
+} // namespace
+
+int sc_main(int, char *[])
+{
+    tb t("tb");
+    sc_start();
+    double end = now_ns();
+
+    bool ok = g_lo_fired && g_lo_ns > 99.0 && g_lo_ns < 101.0   /* fired at 100 ns */
+              && !g_hi_fired                                     /* never fired     */
+              && end > 149.0 && end < 151.0;                     /* no forced advance */
+
+    std::printf("%s: ob_lo=%d@%.0fns ob_hi=%d end=%.0fns\n",
+                ok ? "SC_OB_EVENT PASS" : "SC_OB_EVENT FAIL",
+                g_lo_fired, g_lo_ns, g_hi_fired, end);
+    return ok ? 0 : 1;
+}

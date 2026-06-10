@@ -230,3 +230,19 @@ if(FSS_TLM_ID_HEADER_AVAILABLE AND TARGET SystemC::systemc)
     add_dependencies(fss_live_gp_serialize_test fss-tlm-id-gen)
     add_test(NAME tlm_live_gp_serialize COMMAND fss_live_gp_serialize_test)
 endif()
+
+# ---------------------------------------------------------------------------
+# Test: the observable event (sc_ob_event) works on the FETCHED upstream SystemC
+# — it fires when the kernel reaches the armed time but never forces time there.
+# This is what the time-sync upper bound rests on; proving it here means FSS
+# needs no psystemc for it.
+# ---------------------------------------------------------------------------
+if(TARGET SystemC::systemc)
+    add_executable(fss_sc_ob_event_test test_sc_ob_event.cpp)
+    target_include_directories(fss_sc_ob_event_test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_link_libraries(fss_sc_ob_event_test PRIVATE SystemC::systemc)
+    set_target_properties(fss_sc_ob_event_test PROPERTIES
+        CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+    add_test(NAME sc_ob_event COMMAND fss_sc_ob_event_test)
+endif()
