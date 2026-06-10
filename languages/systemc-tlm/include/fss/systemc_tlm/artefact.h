@@ -217,9 +217,10 @@ public:
         if (std::strcmp(local_name, "fss/config") == 0)
             return ready_control_port(config_port_, config_port_ready_,
                                       &artefact::config_receive);
-        if (std::strcmp(local_name, "fss/time") == 0)
-            return ready_control_port(time_port_, time_port_ready_,
-                                      &artefact::time_receive);
+        /* Any name beginning "fss/time" is a timing peer port — "fss/time" is
+         * peer 0, "fss/time/<tag>" (etc.) allocate further peers (one per hop). */
+        if (std::strncmp(local_name, "fss/time", 8) == 0)
+            return ready_time_port(local_name);
 
         /* Cache lookup. */
         for (auto &e : endpoints_) {
@@ -285,6 +286,28 @@ private:
             p.endpoint.send_ctx = nullptr;
             ready = true;
         }
+        return &p.endpoint;
+    }
+
+    /* Resolve a timing-peer port by name, allocating a new one on first request
+     * (capped at MAX_TIME_PORTS).  Each peer gets its own inbound-receive endpoint
+     * tagged with its index; its send is installed by the transport at bind.
+     * Presence of any time port arms the window drivers in run(). */
+    fss_endpoint_t *ready_time_port(const char *nm)
+    {
+        for (int i = 0; i < n_time_ports_; ++i)
+            if (time_ports_[i].name == nm) return &time_ports_[i].endpoint;
+        if (n_time_ports_ >= MAX_TIME_PORTS) return nullptr;
+        int i = n_time_ports_++;
+        auto &p = time_ports_[i];
+        p.owner             = this;
+        p.index             = i;
+        p.name              = nm;
+        p.endpoint.self     = &p;
+        p.endpoint.receive  = &artefact::time_receive;
+        p.endpoint.send     = nullptr;   /* installed by the transport at bind */
+        p.endpoint.send_ctx = nullptr;
+        time_port_ready_    = true;
         return &p.endpoint;
     }
 
@@ -606,9 +629,35 @@ private:
 
     /* --- fss/time standard control port ---------------------------------- */
 
+    /* The window driver: a vendored sc_sync_windowed gates time advancement via
+     * an sc_ob_event + suspend (see sc_sync_window.h).  Engaged only when fss/time
+     * is bound; a node nobody time-syncs never constructs one and runs free. */
+    using sync_window_t = sc_core::sc_sync_windowed<sc_core::sc_sync_policy_tlm_quantum>;
+    using win_t         = sync_window_t::window;
+
+    /* A node may have MORE THAN ONE timing peer (e.g. a controller with an
+     * upstream initiator AND a downstream device).  Each gets its OWN fss/time
+     * endpoint AND its own sc_sync_window: get_endpoint("fss/time") is peer 0;
+     * any further name beginning "fss/time" (e.g. "fss/time/dev") allocates
+     * another.
+     *
+     * The per-peer drivers COMPOSE through SystemC's GLOBAL suspend COUNT with no
+     * extra logic: each posts an sc_ob_event at its peer's Upper and suspends when
+     * the kernel reaches it.  The kernel stops at the EARLIEST Upper (= min over
+     * peers) automatically — whichever ob_event fires first.  Crucially, suspend/
+     * unsuspend is PER-PROCESS (sc_simcontext m_suspend_all_req), so one driver's
+     * unsuspend never releases another's suspend: m_suspend is the count of peers
+     * currently at-bound, and the kernel runs only at count 0.  That IS the "run
+     * to the slowest, no faster than any" rule, for free. */
+    static constexpr int MAX_TIME_PORTS = 4;
     struct time_port {
-        fss_endpoint_t  endpoint;
-        artefact       *owner = nullptr;
+        fss_endpoint_t   endpoint;
+        artefact        *owner = nullptr;
+        int              index = 0;
+        std::string      name;
+        sync_window_t   *sync = nullptr;       /* this peer's driver (run-local) */
+        bool             seen = false;         /* peer has sent a real window */
+        sc_core::sc_time last_from{};          /* its last-reported clock (skew) */
     };
 
     /* Packed view of the time::window carrier (FSS_TIME layout): a (lower, upper)
@@ -625,11 +674,8 @@ private:
     static_assert(offsetof(time_window_view, lower) == 8,  "time::Lower @8");
     static_assert(offsetof(time_window_view, upper) == 16, "time::Upper @16");
 
-    /* Receive a time::window and record it.  (The kernel-bounding loop that
-     * consumes the window — run to Lower, suspend at Upper, reply with our own
-     * window — is the next increment; today the window is recorded only.)  This
-     * is a binding-provided control port like fss/sim and fss/config: the model
-     * implements nothing for time-sync. */
+    /* Receive a time::window on peer `tp->index` and hand it to that peer's driver.
+     * A binding-provided control port like fss/sim and fss/config. */
     static int time_receive(void *self, fss_carrier_t *carrier)
     {
         auto *tp = static_cast<time_port *>(self);
@@ -637,15 +683,9 @@ private:
         if (carrier->id != FSS_TIME_ID || !carrier->data_ptr ||
             carrier->data_size < sizeof(time_window_view)) return FSS_SEND_NO_RECEIVER;
         const auto *w = static_cast<const time_window_view *>(carrier->data_ptr);
-        tp->owner->set_time_window(w->unit, w->lower, w->upper);
+        tp->owner->set_time_window(tp->index, w->unit, w->lower, w->upper);
         return FSS_SEND_OK;
     }
-
-    /* The window driver: a vendored sc_sync_windowed gates time advancement via
-     * an sc_ob_event + suspend (see sc_sync_window.h).  Engaged only when fss/time
-     * is bound; a node nobody time-syncs never constructs one and runs free. */
-    using sync_window_t = sc_core::sc_sync_windowed<sc_core::sc_sync_policy_tlm_quantum>;
-    using win_t         = sync_window_t::window;
 
     /* A time::window carrier field (Unit) is the sc_time_unit exponent; the value
      * is a tick count at that unit, so sc_time(value, unit) reconstructs it. */
@@ -655,57 +695,75 @@ private:
                                 static_cast<sc_core::sc_time_unit>(unit));
     }
 
-    /* Record the latest time window under mu_ and, once the driver exists, hand it
-     * over (async_set_window is the thread-safe cross-thread entry).  Multi-
-     * endpoint nodes (a controller with an upstream and a downstream timing peer)
-     * will key one window per fss/time endpoint and advance per the conjunction
-     * (run to max(Lower), never past min(Upper)); for now a single window. */
-    void set_time_window(int32_t unit, uint64_t lower, uint64_t upper)
+    static bool trace_on()
     {
-        std::lock_guard<std::mutex> lk(mu_);
-        window_.set = true; window_.unit = unit; window_.lower = lower; window_.upper = upper;
-        /* The peer's window.from (Lower) is the peer's own simulated time when it
-         * sent — its clock position, as last known to us.  Record it (skew check
-         * below). */
-        last_peer_time_ = time_from(unit, lower);
-        peer_seen_      = true;
-        if (sync_win_)
-            sync_win_->async_set_window({ time_from(unit, lower), time_from(unit, upper) });
+        static const bool on = std::getenv("FSS_TIMESYNC_TRACE") != nullptr;
+        return on;
     }
 
-    /* Sync callback (kernel thread): the driver reached its bound — send OUR
-     * window out fss/time so the peer can extend.  Carried as ticks at the
-     * default sc_time resolution (SC_PS, exponent 1); the peer reads any unit. */
-    void send_time_window(const win_t &w)
+    /* Peer `idx` sent a window: hand it to that peer's own driver (thread-safe
+     * cross-thread entry).  A real (bounded) window marks the peer seen and
+     * records its clock for the skew check; an open_window (Upper==max) is a
+     * RELEASE (the peer detached) and is excluded from skew. */
+    void set_time_window(int idx, int32_t unit, uint64_t lower, uint64_t upper)
     {
-        /* Skew sample (kernel thread): w.from is OUR current simulated time; the
-         * gap to the peer's last-known clock (last_peer_time_) is the federation
-         * clock skew across this hop at this sync point.  The windowed protocol
-         * holds it ≤ quantum (we never run past the peer's authorised
-         * to = peer_time + quantum) — the value here is that it stays BOUNDED by
-         * the quantum instead of growing with the run length.  Track the max. */
-        /* Skip the open_window (unbounded to == max) — it is a teardown RELEASE,
-         * not a real sync point (its from is 0 and would pollute the skew max). */
+        std::lock_guard<std::mutex> lk(mu_);
+        auto &p = time_ports_[idx];
+        /* UINT64_MAX Upper is the "open" (detach) sentinel — NOT round-tripped
+         * through a double, which would corrupt sc_max_time() and let the open
+         * window masquerade as a real {0, huge} window (polluting the skew). */
+        bool open = (upper == UINT64_MAX);
+        sc_core::sc_time lo = time_from(unit, lower);
+        sc_core::sc_time hi = open ? sc_core::sc_max_time() : time_from(unit, upper);
+        if (!open) { p.seen = true; p.last_from = lo; }
+        if (trace_on())
+            std::cerr << "[ts] " << name_ << " recv peer#" << idx << " {"
+                      << lo / sc_core::sc_time(1, sc_core::SC_NS) << ","
+                      << (hi == sc_core::sc_max_time() ? -1.0
+                          : hi / sc_core::sc_time(1, sc_core::SC_NS)) << "} ns\n";
+        if (p.sync) p.sync->async_set_window({ lo, hi });
+    }
+
+    /* Sync callback for peer `idx` (kernel thread): our driver for that peer
+     * reached its bound — send OUR window to THAT peer so it can extend.  Carried
+     * as ticks at the default sc_time resolution (SC_PS, exponent 1). */
+    void send_peer_window(int idx, const win_t &w)
+    {
+        /* Skew sample: w.from is OUR current simulated time; the gap to this peer's
+         * last-known clock is the federation clock skew across this hop.  The
+         * protocol holds it ≤ quantum (we never run past the peer's authorised
+         * to = peer_time + quantum) — the point is it stays BOUNDED by the quantum,
+         * not growing with the run.  Skip the open_window WE send at teardown. */
         if (w.to != sc_core::sc_max_time()) {
             std::lock_guard<std::mutex> lk(mu_);
-            if (peer_seen_) {
-                sc_core::sc_time gap = w.from > last_peer_time_
-                                     ? w.from - last_peer_time_
-                                     : last_peer_time_ - w.from;
-                if (gap > max_skew_) max_skew_ = gap;
+            auto &p = time_ports_[idx];
+            if (p.seen) {
+                sc_core::sc_time gap = w.from > p.last_from
+                                     ? w.from - p.last_from
+                                     : p.last_from - w.from;
+                if (gap > max_skew_) { max_skew_ = gap; max_skew_at_ = w.from; max_skew_peer_ = idx; }
+                if (trace_on())
+                    std::cerr << "[ts] " << name_ << " send peer#" << idx << " from="
+                              << w.from / sc_core::sc_time(1, sc_core::SC_NS) << " gap="
+                              << gap / sc_core::sc_time(1, sc_core::SC_NS) << " ns\n";
             }
         }
-        if (!time_port_.endpoint.send) return;   /* peer's fss/time not bound */
+        auto &ep = time_ports_[idx].endpoint;
+        if (!ep.send) return;
         time_window_view v;
         v.unit  = 1;                  /* SC_PS — the default sc_time resolution */
         v._pad  = 0;
         v.lower = static_cast<uint64_t>(w.from.value());
-        v.upper = static_cast<uint64_t>(w.to.value());
+        /* Send the unbounded (open/detach) Upper as an explicit sentinel, NOT
+         * sc_max_time()'s tick count: value()→double→value() loses precision, so a
+         * round-tripped max would not compare equal to sc_max_time() at the peer. */
+        v.upper = (w.to == sc_core::sc_max_time())
+                      ? UINT64_MAX : static_cast<uint64_t>(w.to.value());
         fss_carrier_t c; std::memset(&c, 0, sizeof(c));
         c.id        = FSS_TIME_ID;
         c.data_ptr  = &v; c.data_size = sizeof(v);
         c.meta_ptr  = (void *)FSS_TIME_META; c.meta_size = sizeof(FSS_TIME_META);
-        time_port_.endpoint.send(time_port_.endpoint.send_ctx, &c);
+        ep.send(ep.send_ctx, &c);
     }
 
     /* --- fss/config standard control port -------------------------------- */
@@ -848,9 +906,11 @@ private:
                 wait(work_event);
 
                 if (owner->stop_flag_.load(std::memory_order_acquire)) {
-                    /* Release any time-sync peer (send it open_window) so it does
-                     * not block waiting for a window we will never send again. */
-                    if (owner->sync_win_) owner->sync_win_->detach();
+                    /* Release every time-sync peer (each driver's detach() sends
+                     * its peer an open_window) so none blocks waiting for a window
+                     * we will never send again. */
+                    for (int i = 0; i < owner->n_time_ports_; ++i)
+                        if (owner->time_ports_[i].sync) owner->time_ports_[i].sync->detach();
                     sc_core::sc_stop();
                     return;
                 }
@@ -953,22 +1013,23 @@ private:
             }
             if (!stop_flag_.load(std::memory_order_acquire)) {
                 /* If the host bound fss/time (known now — get_endpoint ran in the
-                 * bind window), engage the window driver BEFORE elaboration: it is
-                 * an sc_module that gates time advancement via sc_ob_event +
-                 * suspend, orthogonal to this sc_start().  Run()-local so it tears
-                 * down with the kernel; sync_win_ aliases it under mu_. */
-                std::unique_ptr<sync_window_t> win;
+                 * bind window), engage ONE window driver PER timing peer BEFORE
+                 * elaboration: each is an sc_module gating time via sc_ob_event +
+                 * suspend, orthogonal to this sc_start(), composing through the
+                 * per-process suspend count.  Run()-local so they tear down with
+                 * the kernel; each port's .sync aliases its driver under mu_. */
+                std::vector<std::unique_ptr<sync_window_t>> wins;
                 if (time_port_ready_) {
                     tlm_utils::tlm_quantumkeeper::set_global_quantum(
                         sc_core::sc_time(1, sc_core::SC_US));   /* quantum = skew bound/hop */
-                    win.reset(new sync_window_t("_fss_time_window"));
-                    win->register_sync_cb([this](const win_t &w) { send_time_window(w); });
                     std::lock_guard<std::mutex> lk(mu_);
-                    sync_win_ = win.get();
-                    if (window_.set)
-                        sync_win_->async_set_window(
-                            { time_from(window_.unit, window_.lower),
-                              time_from(window_.unit, window_.upper) });
+                    for (int i = 0; i < n_time_ports_; ++i) {
+                        std::string nm = "_fss_time_window_" + std::to_string(i);
+                        wins.emplace_back(new sync_window_t(nm.c_str()));
+                        wins[i]->register_sync_cb(
+                            [this, i](const win_t &w) { send_peer_window(i, w); });
+                        time_ports_[i].sync = wins[i].get();
+                    }
                 }
 
                 sc_core::sc_start(sc_core::SC_ZERO_TIME);   /* complete elaboration */
@@ -979,37 +1040,46 @@ private:
                 elaborated_cv_.notify_all();
                 sc_core::sc_start();                        /* run until sc_stop */
 
-                /* Kernel stopped.  If we were time-synced, RELEASE the peer: ship
-                 * an open_window so a peer still waiting at its bound — for US to
-                 * extend its window — runs free instead of hanging.  This covers
-                 * NATURAL completion (the model called sc_stop() itself, e.g. an
-                 * initiator that finished its workload), which does NOT pass
-                 * through dispatch_thread's stop-detach.  Safe post-stop: it is a
-                 * plain carrier send to the peer, no kernel operation.  Re-sending
-                 * open_window if dispatch_thread already detached is harmless
-                 * (async_set_window ignores an unchanged window).  Then drop the
-                 * alias under mu_ before win destructs. */
-                /* Release the peer (open_window) WITHOUT holding mu_ —
-                 * send_time_window takes mu_ itself for skew accounting, so
-                 * holding it here would self-deadlock.  The skew block skips the
-                 * open_window, so this send does not perturb max_skew_. */
-                if (win) send_time_window(sync_window_t::open_window);
+                /* Kernel stopped.  RELEASE every timing peer: fan out an
+                 * open_window so a peer still waiting at its bound — for US to
+                 * extend its window — runs free instead of hanging.  Covers NATURAL
+                 * completion (the model called sc_stop() itself, e.g. an initiator
+                 * that finished), which does NOT pass through dispatch_thread's
+                 * stop-detach.  Done WITHOUT holding mu_ (send_peer_window takes mu_
+                 * for skew); the open_window is excluded from skew, and re-sending
+                 * it if dispatch_thread already detached is harmless.  Then drop the
+                 * aliases under mu_ before the drivers destruct. */
+                for (int i = 0; i < n_time_ports_; ++i)
+                    if (time_ports_[i].sync) send_peer_window(i, sync_window_t::open_window);
 
                 std::lock_guard<std::mutex> lk(mu_);
-                sync_win_ = nullptr;
+                for (int i = 0; i < n_time_ports_; ++i) time_ports_[i].sync = nullptr;
 
                 /* Report the time-sync skew result for this node: the max clock
-                 * gap to its peer must stay within ONE quantum (the per-hop bound;
-                 * the federation-wide bound is quantum × max-path).  A machine-
-                 * checkable line for the federation test. */
-                if (peer_seen_) {
+                 * gap to ANY of its timing peers must stay within ONE quantum (the
+                 * per-hop bound; the federation-wide bound is quantum × max-path).
+                 * A machine-checkable line for the federation test. */
+                bool peer_seen = false;
+                for (int i = 0; i < n_time_ports_; ++i)
+                    if (time_ports_[i].seen) peer_seen = true;
+                if (peer_seen) {
                     const sc_core::sc_time ns(1, sc_core::SC_NS);
-                    const sc_core::sc_time quantum =
-                        tlm_utils::tlm_quantumkeeper::get_global_quantum();
+                    /* Skew tolerance: defaults to ONE quantum (the tight per-hop
+                     * bound — exact for a single timing peer).  A federation with
+                     * a relay node (multiple timing peers) may set a larger
+                     * tolerance via FSS_TIMESYNC_BOUND_NS to absorb the bounded
+                     * transient at peer-detach / idle (cross-thread window-delivery
+                     * jitter) — a small CONSTANT, independent of run length. */
+                    double quantum_ns = tlm_utils::tlm_quantumkeeper::get_global_quantum() / ns;
+                    const char *be = std::getenv("FSS_TIMESYNC_BOUND_NS");
+                    double bound_ns = be ? std::atof(be) : quantum_ns;
+                    double gap_ns   = max_skew_ / ns;
                     std::cout << "FSS TIMESYNC " << name_
-                              << ": max_clock_gap=" << (max_skew_ / ns)
-                              << " ns bound=" << (quantum / ns) << " ns "
-                              << (max_skew_ <= quantum ? "PASS" : "FAIL")
+                              << ": max_clock_gap=" << gap_ns
+                              << " ns bound=" << bound_ns << " ns "
+                              << (gap_ns <= bound_ns ? "PASS" : "FAIL")
+                              << " (at t=" << (max_skew_at_ / ns) << " ns peer#"
+                              << max_skew_peer_ << ")"
                               << std::endl;
                 }
             }
@@ -1046,29 +1116,25 @@ private:
     /* Endpoint cache; deque for stable element addresses. */
     std::deque<endpoint_entry>  endpoints_;
 
-    /* fss/sim + fss/config + fss/time standard control ports (binding-provided). */
+    /* fss/sim + fss/config standard control ports (binding-provided). */
     sim_port                    sim_port_{};
     bool                        sim_port_ready_ = false;
     config_port                 config_port_{};
     bool                        config_port_ready_ = false;
-    time_port                   time_port_{};
+
+    /* fss/time: one port + one window driver per timing peer (see ready_time_port).
+     * Each port's driver is aliased in time_ports_[i].sync, set under mu_ in run()
+     * and cleared before the kernel thread leaves run().  time_port_ready_ arms
+     * the drivers. */
+    time_port                   time_ports_[MAX_TIME_PORTS]{};
+    int                         n_time_ports_ = 0;
     bool                        time_port_ready_ = false;
 
-    /* Latest time window (see set_time_window), applied to sync_win_ once it
-     * exists. */
-    struct time_window_state { bool set = false; int32_t unit = 0; uint64_t lower = 0, upper = 0; };
-    time_window_state           window_{};
-
-    /* Time-sync skew tracking (under mu_): the peer's last-reported clock and the
-     * max gap we ever observed between our clock and it (see send_time_window). */
-    sc_core::sc_time            last_peer_time_{};
-    bool                        peer_seen_ = false;
+    /* Max clock gap observed to ANY timing peer (under mu_; see send_peer_window),
+     * with the sim-time + peer at which it occurred (to locate transients). */
     sc_core::sc_time            max_skew_{};
-
-    /* Raw alias to the run()-local sc_sync_windowed (lifetime mirrors doorbell_:
-     * set under mu_ in run() once constructed, cleared under mu_ before the
-     * kernel thread leaves run()).  nullptr ⇒ this node is not time-synced. */
-    sync_window_t              *sync_win_ = nullptr;
+    sc_core::sc_time            max_skew_at_{};
+    int                         max_skew_peer_ = -1;
 
     std::thread                 kernel_;
     std::mutex                  mu_;

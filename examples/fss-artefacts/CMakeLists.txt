@@ -32,6 +32,7 @@ if(FSS_FETCH_SYSTEMC OR TARGET systemc)
     add_subdirectory(fss_can_controller_systemc)  # CAN controller (TLM write -> derive -> can::frame)
     add_subdirectory(fss_can_initiator_paced_systemc)     # time-sync bench: paced/polling initiator
     add_subdirectory(fss_can_controller_queued_systemc)   # time-sync bench: bounded-FIFO draining controller
+    add_subdirectory(fss_can_target_paced_systemc)        # time-sync bench: free-running (heartbeat) device
 else()
     message(STATUS "examples/fss-artefacts/fss_*_systemc skipped — set FSS_FETCH_SYSTEMC=ON")
 endif()
