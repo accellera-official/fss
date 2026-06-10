@@ -31,6 +31,26 @@ set_tests_properties(fss_can_chain_sc PROPERTIES
     PASS_REGULAR_EXPRESSION "SC CAN TARGET PASS: rx=16 last_id=0x100 last_b0=15"
     TIMEOUT 60)
 
+# The time-sync bench's models over the same generic driver (functional check, no
+# fss/time yet): the paced/polling initiator fills the queued controller's bounded
+# TX FIFO, which drains to the SC device on its own clock.  Proves the queue +
+# free-space poll + free-running drain deliver all frames (oracle unchanged) and
+# that simulated time is now dominated by communication, not setup.
+if(TARGET fss_can_initiator_paced_systemc AND TARGET fss_can_controller_queued_systemc
+   AND TARGET fss_can_target_systemc)
+    add_test(NAME fss_can_timesync_sc_functional
+             COMMAND fss_can_chain_sc
+                     $<TARGET_FILE:fss_inproc>
+                     $<TARGET_FILE:fss_can_initiator_paced_systemc>
+                     $<TARGET_FILE:fss_can_controller_queued_systemc>
+                     $<TARGET_FILE:fss_can_target_systemc>)
+    set_tests_properties(fss_can_timesync_sc_functional PROPERTIES
+        PASS_REGULAR_EXPRESSION "SC CAN TARGET PASS: rx=16 last_id=0x100 last_b0=15"
+        TIMEOUT 60)
+    add_dependencies(fss_can_chain_sc
+        fss_can_initiator_paced_systemc fss_can_controller_queued_systemc)
+endif()
+
 # The faithful chain, all Rust, over in-proc — the same generic driver with the
 # Rust initiator/controller/target.  Proves the Rust binding's outbound + start
 # hook drive a real federation and the flat-TLM derive (FSS_TLM_FLAT) round-trips.
