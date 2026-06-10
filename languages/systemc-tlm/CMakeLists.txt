@@ -169,7 +169,8 @@ function(fss_systemc_tlm_add_module target)
         "${CMAKE_SOURCE_DIR}/languages/systemc-tlm/include"
         $<TARGET_PROPERTY:fss-known-carrier-tlm,INTERFACE_INCLUDE_DIRECTORIES>
         $<$<BOOL:${FSS_SIM_ID_HEADER_AVAILABLE}>:$<TARGET_PROPERTY:fss-sim-id,INTERFACE_INCLUDE_DIRECTORIES>>
-        $<$<BOOL:${FSS_CONFIG_ID_HEADER_AVAILABLE}>:$<TARGET_PROPERTY:fss-config-id,INTERFACE_INCLUDE_DIRECTORIES>>)
+        $<$<BOOL:${FSS_CONFIG_ID_HEADER_AVAILABLE}>:$<TARGET_PROPERTY:fss-config-id,INTERFACE_INCLUDE_DIRECTORIES>>
+        $<$<BOOL:${FSS_TIME_ID_HEADER_AVAILABLE}>:$<TARGET_PROPERTY:fss-time-id,INTERFACE_INCLUDE_DIRECTORIES>>)
 
     if(TARGET cci_no_main)
         target_include_directories(${target} PRIVATE
@@ -196,6 +197,10 @@ function(fss_systemc_tlm_add_module target)
     # ...and fss/core_protocols/config.h (FSS_CONFIG_ID) for the fss/config port.
     if(TARGET fss-config-id-gen)
         add_dependencies(${target} fss-config-id-gen)
+    endif()
+    # ...and fss/core_protocols/time_sync.h (FSS_TIME_ID) for the fss/time port.
+    if(TARGET fss-time-id-gen)
+        add_dependencies(${target} fss-time-id-gen)
     endif()
 
     set_target_properties(${target} PROPERTIES

@@ -72,6 +72,7 @@
 #include "fss/c/meta.h"                  /* Path-B: resolve fields by qname */
 #include "fss/core_protocols/sim.h"      /* generated: FSS_SIM_ID */
 #include "fss/core_protocols/config.h"   /* generated: FSS_CONFIG_ID */
+#include "fss/core_protocols/time_sync.h" /* generated: FSS_TIME_ID */
 #include <cstdint>
 #include <cstddef>
 #include <cstdlib>
@@ -183,6 +184,9 @@ public:
         if (std::strcmp(local_name, "fss/config") == 0)
             return ready_control_port(config_port_, config_port_ready_,
                                       &artefact::config_receive);
+        if (std::strcmp(local_name, "fss/time") == 0)
+            return ready_control_port(time_port_, time_port_ready_,
+                                      &artefact::time_receive);
 
         /* Cache lookup. */
         for (auto &e : endpoints_) {
@@ -567,6 +571,53 @@ private:
         return FSS_SEND_OK;
     }
 
+    /* --- fss/time standard control port ---------------------------------- */
+
+    struct time_port {
+        fss_endpoint_t  endpoint;
+        artefact       *owner = nullptr;
+    };
+
+    /* Packed view of the time::window carrier (FSS_TIME layout): a (lower, upper)
+     * simulation-time window at a resolution given by the sc_time_unit exponent
+     * Unit — "run at least to Lower, do not pass Upper"; (0,0)=stop, (0,MAX)=free.
+     * Time is carried as SystemC sc_time (a tick count at a resolution). */
+    struct __attribute__((packed)) time_window_view {
+        int32_t  unit;   /* time::Unit  @0  (sc_time_unit exponent) */
+        uint32_t _pad;   /*             @4                          */
+        uint64_t lower;  /* time::Lower @8                          */
+        uint64_t upper;  /* time::Upper @16                         */
+    };
+    static_assert(offsetof(time_window_view, unit)  == 0,  "time::Unit @0");
+    static_assert(offsetof(time_window_view, lower) == 8,  "time::Lower @8");
+    static_assert(offsetof(time_window_view, upper) == 16, "time::Upper @16");
+
+    /* Receive a time::window and record it.  (The kernel-bounding loop that
+     * consumes the window — run to Lower, suspend at Upper, reply with our own
+     * window — is the next increment; today the window is recorded only.)  This
+     * is a binding-provided control port like fss/sim and fss/config: the model
+     * implements nothing for time-sync. */
+    static int time_receive(void *self, fss_carrier_t *carrier)
+    {
+        auto *tp = static_cast<time_port *>(self);
+        if (!tp || !tp->owner || !carrier) return FSS_SEND_NO_RECEIVER;
+        if (carrier->id != FSS_TIME_ID || !carrier->data_ptr ||
+            carrier->data_size < sizeof(time_window_view)) return FSS_SEND_NO_RECEIVER;
+        const auto *w = static_cast<const time_window_view *>(carrier->data_ptr);
+        tp->owner->set_time_window(w->unit, w->lower, w->upper);
+        return FSS_SEND_OK;
+    }
+
+    /* Record the latest time window under mu_.  Multi-endpoint nodes (e.g. a
+     * controller with an upstream and a downstream timing peer) will key one of
+     * these per fss/time endpoint and advance per the conjunction (run to
+     * max(Lower), never past min(Upper)); for now a single window is stored. */
+    void set_time_window(int32_t unit, uint64_t lower, uint64_t upper)
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        window_.set = true; window_.unit = unit; window_.lower = lower; window_.upper = upper;
+    }
+
     /* --- fss/config standard control port -------------------------------- */
 
     struct config_port {
@@ -843,11 +894,18 @@ private:
     /* Endpoint cache; deque for stable element addresses. */
     std::deque<endpoint_entry>  endpoints_;
 
-    /* fss/sim + fss/config standard control ports (binding-provided). */
+    /* fss/sim + fss/config + fss/time standard control ports (binding-provided). */
     sim_port                    sim_port_{};
     bool                        sim_port_ready_ = false;
     config_port                 config_port_{};
     bool                        config_port_ready_ = false;
+    time_port                   time_port_{};
+    bool                        time_port_ready_ = false;
+
+    /* Latest time window (see set_time_window); consumed by the kernel-bounding
+     * loop in a following increment. */
+    struct time_window_state { bool set = false; int32_t unit = 0; uint64_t lower = 0, upper = 0; };
+    time_window_state           window_{};
 
     std::thread                 kernel_;
     std::mutex                  mu_;
