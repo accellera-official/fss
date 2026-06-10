@@ -466,8 +466,8 @@ int main(int argc, char *argv[])
      * publish issued before the device's subscriber has matched, and the
      * autonomous initiator has no per-frame resend, so the subscriber must be
      * live before Started.  Under heavy mixed load discovery is slower. */
-    if (hop1_kind == K_ZENOH && hop2_kind == K_ZENOH)      msleep(1500);
-    else if (hop1_kind == K_ZENOH || hop2_kind == K_ZENOH) msleep(900);
+    if (hop1_kind == K_ZENOH && hop2_kind == K_ZENOH)      msleep(2000);
+    else if (hop1_kind == K_ZENOH || hop2_kind == K_ZENOH) msleep(1100);
 
     /* Start the initiator — its kernel thread now autonomously emits N TX
      * writes.  Downstream nodes were started already (children start their own;

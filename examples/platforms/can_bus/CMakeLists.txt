@@ -7,13 +7,14 @@
 # roles exists in several languages, joined by a transport per hop.  This file
 # enumerates the whole product
 #       initiator × controller × device × hop1 × hop2
-# and emits one ctest per VIABLE combination (test name
-# platform_can_<h1>_<h2>_<init>_<ctrl>_<dev>, label "platform_matrix"), gating on
-# (a) which artefacts were actually built and (b) the one carrier infeasibility:
-# a live C++ generic payload (init=sc over an in-proc hop1) cannot be consumed by
-# a non-C++ controller, which only reads the flat form — see
-# typeid-crosslang-decision.  Everything else composes (the host drives any
-# artefact by path).
+# and emits one ctest per combination (test name
+# platform_can_<h1>_<h2>_<init>_<ctrl>_<dev>, label "platform_matrix"), gating
+# only on which artefacts were actually built.  NO combination is carrier-
+# infeasible: a non-C++ controller handed an in-proc LIVE C++ payload simply
+# declines the producer's native fast path (its core::TypeId won't match) and
+# reads the carrier at the meta-described offsets — interoperating through the
+# meta, not a shared C++ ABI, which is the whole point of the standard (see
+# typeid-crosslang-decision).  The host drives any artefact by path.
 
 if(NOT TARGET fss_inproc)
     message(STATUS "examples/platforms/can_bus skipped — fss_inproc not built")
@@ -72,12 +73,14 @@ _reg(INIT rust   fss_can_initiator_rust    "${FSS_CAN_INITIATOR_RUST_LIB}")
 _reg(INIT python fss_can_initiator_python  "$<TARGET_FILE:fss_can_initiator_python>")
 _reg(INIT fmi    fss_can_initiator_fmi     "$<TARGET_FILE:fss_can_initiator_fmi>")
 
-# Controllers (3): derive the can::frame.  sc takes the live-gp fast path or the
-# flat path; rust/python read the flat form only.  (No FMI controller — a CAN
-# controller is a pure translate with no natural FMU; see Phase E.)
+# Controllers (4): derive the can::frame.  sc takes the live-gp fast path or the
+# flat path; rust/python read live OR flat at the meta-described offsets (they
+# decline the C++ cast, walk the meta — the standard's whole point); fmi wraps a
+# store-and-forward FMU (time passes across a step).
 _reg(CTRL sc     fss_can_controller_systemc "$<TARGET_FILE:fss_can_controller_systemc>")
 _reg(CTRL rust   fss_can_controller_rust    "${FSS_CAN_CONTROLLER_RUST_LIB}")
 _reg(CTRL python fss_can_controller_python  "$<TARGET_FILE:fss_can_controller_python>")
+_reg(CTRL fmi    fss_can_controller_fmi     "$<TARGET_FILE:fss_can_controller_fmi>")
 
 # Devices (4): receive the can::frame (inline + meta — every hop carries it).
 _reg(DEV sc     fss_can_target_systemc "$<TARGET_FILE:fss_can_target_systemc>")
@@ -85,17 +88,16 @@ _reg(DEV rust   fss_can_target_rust    "${FSS_CAN_TARGET_RUST_LIB}")
 _reg(DEV python fss_can_target_python  "$<TARGET_FILE:fss_can_target_python>")
 _reg(DEV fmi    fss_can_target_fmi     "$<TARGET_FILE:fss_can_target_fmi>")
 
-# ── The product ─────────────────────────────────────────────────────────────
+# ── The product (the full 576: every role × language × hop combination) ─────
+# No combination is infeasible: a non-C++ controller reading an in-proc LIVE
+# carrier just declines the producer's native fast path and reads the carrier at
+# its meta-described offsets (the standard's whole point — see
+# typeid-crosslang-decision).  Every artefact is driven by path.
 foreach(init ${_INIT_LANGS})
   foreach(ctrl ${_CTRL_LANGS})
     foreach(dev ${_DEV_LANGS})
       foreach(h1 ${_HOP_KINDS})
         foreach(h2 ${_HOP_KINDS})
-          # The one infeasibility: a live C++ gp (init=sc, in-proc hop1) into a
-          # non-C++ controller.  Over a wire it is flattened first, so feasible.
-          if(init STREQUAL "sc" AND NOT ctrl STREQUAL "sc" AND h1 STREQUAL "inproc")
-            continue()
-          endif()
           set(_name platform_can_${h1}_${h2}_${init}_${ctrl}_${dev})
           add_test(NAME ${_name}
               COMMAND fss_can_platform_host

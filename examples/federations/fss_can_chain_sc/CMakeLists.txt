@@ -85,3 +85,21 @@ if(TARGET fss_can_initiator_fmi AND TARGET fss_can_controller_systemc
         TIMEOUT 60)
     add_dependencies(fss_can_chain_sc fss_can_initiator_fmi)
 endif()
+
+# The FMI controller (wraps the can_controller FMU: queues a transmit request and
+# emits the frame after a step — time passes) between an SC initiator and device.
+# Proves a LIVE C++ gp flows in-proc into a non-C++ controller (read via the meta,
+# no fast path) and the store-and-forward FMU derive.
+if(TARGET fss_can_initiator_systemc AND TARGET fss_can_controller_fmi
+   AND TARGET fss_can_target_systemc)
+    add_test(NAME fss_can_chain_fmi_ctrl
+             COMMAND fss_can_chain_sc
+                     $<TARGET_FILE:fss_inproc>
+                     $<TARGET_FILE:fss_can_initiator_systemc>
+                     $<TARGET_FILE:fss_can_controller_fmi>
+                     $<TARGET_FILE:fss_can_target_systemc>)
+    set_tests_properties(fss_can_chain_fmi_ctrl PROPERTIES
+        PASS_REGULAR_EXPRESSION "SC CAN TARGET PASS: rx=16 last_id=0x100 last_b0=15"
+        TIMEOUT 60)
+    add_dependencies(fss_can_chain_sc fss_can_controller_fmi)
+endif()

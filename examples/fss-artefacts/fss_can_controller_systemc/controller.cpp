@@ -37,13 +37,22 @@ struct can_controller_sc {
     fss_endpoint_t      can_tx;    /* outbound: can::frame; send installed by bind  */
     fss_meta_cache_t   *cache;     /* (id,qname)→offset cache for the flat path     */
     unsigned            fwd_count;
+    sc_core::sc_time    sim_time;  /* local clock, advanced per derived frame       */
 };
+
+/* Seconds of simulated time the controller advances per transmit request.  Every
+ * simulator has a notion of time; this controller runs no kernel (the derive is a
+ * pure translate), so it keeps an sc_time it advances by hand when it derives a
+ * frame.  Cross-node time sync is a separate, future concern. */
+static const sc_core::sc_time CTRL_TICK(1, sc_core::SC_NS);
 
 /* Build a can::frame {id u32@0, ide@4, op(Write)@5, dlc u16@6, data@8} from the
  * derived fields and broadcast it one-way on "can_tx".  Returns the downstream
  * send status. */
 static int emit_frame(can_controller_sc *n, uint32_t id, uint16_t dlc, const uint8_t *payload)
 {
+    n->sim_time += CTRL_TICK;   /* the controller's local clock advances per frame */
+
     uint8_t frame[16];
     std::memset(frame, 0, sizeof(frame));
     std::memcpy(frame + 0, &id, 4);     /* txn::Locator (CAN id) */

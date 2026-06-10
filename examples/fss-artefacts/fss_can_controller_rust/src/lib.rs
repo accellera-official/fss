@@ -5,15 +5,16 @@
 //! "can_tx".  Two carriers meet here: a TLM txn in, a can::frame out — a real
 //! translate, not a relay.
 //!
-//! A Rust controller cannot deref a live C++ generic payload, so it consumes the
-//! FLAT tlm::transaction form (FSS_TLM_FLAT_ID) — what a wire transport produces
-//! from a SystemC initiator's live GP, and what a Rust initiator emits directly.
-//! The flat layout's field offsets equal the live form's (the wire transport
-//! only drops core::TypeId), so a fixed-offset read works for both.  A live GP
-//! arriving in-proc (id = the live FSS_TLM_ID) is rejected — that combination is
-//! infeasible across a Rust node (gated out in the matrix).
+//! A Rust controller cannot take a C++ producer's native fast path (a static_cast
+//! of a live tlm_generic_payload), because the core::TypeId value carried in-proc
+//! won't match its own runtime.  But it does NOT need to: it ACCEPTS both the live
+//! carrier (FSS_TLM_LIVE_ID, in-proc — data_ptr is the live C++ object) and the
+//! flat one (FSS_TLM_FLAT_ID, off a wire) and reads fields at the meta-described
+//! offsets, which are identical for both (the flat form only drops core::TypeId).
+//! This is the core point of the standard — every language interoperates in-proc
+//! through the meta, not through a shared C++ ABI.
 //!
-//!   "tx"     inbound  — flat tlm::transaction register-write (round-trip ack).
+//!   "tx"     inbound  — tlm::transaction register-write (live or flat; round-trip).
 //!   "can_tx" outbound — can::frame (one-way); bound downstream by the host.
 
 use fss::{Artefact, Carrier, Endpoint, Node, FSS_SEND_NO_RECEIVER};
@@ -38,9 +39,26 @@ impl Artefact for CanControllerRust {
         node.add_outbound("can_tx");
         let can_tx = node.endpoint_ptr("can_tx"); // stable; send installed at bind
 
+        // A local notion of simulated time: every simulator (FMI, SystemC, Rust,
+        // Python) advances time as it processes.  For Rust there is no kernel, so
+        // it is invented — a per-frame tick.  (Real cross-node time sync is a
+        // separate, future concern; this just establishes that the controller
+        // HAS a clock it advances when it derives a frame.)
+        const TICK: f64 = 0.001; // seconds advanced per derived frame
+        let mut sim_time: f64 = 0.0;
+
         node.add_endpoint("tx", move |c: &mut Carrier| {
-            // Only the flat TLM carrier is consumable by a non-C++ controller.
-            if c.id != tlm::FSS_TLM_FLAT_ID {
+            // Accept BOTH the live and flat tlm::transaction carriers.  In-proc
+            // an upstream SystemC initiator hands over a LIVE generic payload
+            // (FSS_TLM_LIVE_ID, data_ptr IS the C++ object); a wire transport
+            // delivers the FLAT form.  A non-C++ controller cannot take the
+            // producer's native fast path (the core::TypeId value won't match
+            // its runtime) — so it DECLINES the cast and reads fields at the
+            // meta-described offsets, which are IDENTICAL for live and flat (the
+            // flat form only drops core::TypeId).  This is the whole point of the
+            // standard: every language interoperates in-proc via the meta, not a
+            // shared C++ ABI.  See typeid-crosslang-decision.
+            if c.id != tlm::FSS_TLM_FLAT_ID && c.id != tlm::FSS_TLM_LIVE_ID {
                 return FSS_SEND_NO_RECEIVER;
             }
             // SAFETY: the carrier is valid for the duration of this call.
@@ -70,6 +88,9 @@ impl Artefact for CanControllerRust {
             ) as *const u8;
 
             // Build the can::frame {id u32@0, ide@4, op@5, dlc u16@6, data@8}.
+            // Time advances as the controller processes this transmit request.
+            sim_time += TICK;
+            debug_assert!(sim_time > 0.0); // the controller's local clock has advanced
             let n = dlc.min(8) as usize;
             let mut frame = [0u8; 16];
             frame[can::FSS_CAN_OFF_txn_Locator..can::FSS_CAN_OFF_txn_Locator + 4]

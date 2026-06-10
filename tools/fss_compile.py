@@ -427,6 +427,7 @@ def emit_rust_flat(carrier_name: str, meta_entries: list, prefix: str) -> str:
     flat_entries = flat_meta_entries(meta_entries)
     flat_bytes   = cbor_encode(flat_entries)
     fid          = fnv1a_64(flat_bytes)   # exactly what fss_meta_flatten() hashes
+    live_id      = fnv1a_64(build_cbor_meta_for_id(meta_entries))  # live form (with TypeId)
 
     def dump(bs):
         rows = []
@@ -450,7 +451,14 @@ def emit_rust_flat(carrier_name: str, meta_entries: list, prefix: str) -> str:
         f"// (offsets unchanged); a wire transport derives this at runtime via\n"
         f"// fss_meta_flatten.  These constants let a non-C++ artefact author and\n"
         f"// consume it directly.  Include within a module, e.g.\n"
-        f"//   #[allow(dead_code)] mod {prefix.lower()}_flat {{ include!(concat!(env!(\"...\"))); }}\n\n"
+        f"//   #[allow(dead_code)] mod {prefix.lower()}_flat {{ include!(concat!(env!(\"...\"))); }}\n"
+        f"//\n"
+        f"// The LIVE id identifies the in-proc carrier (data_ptr is a live object,\n"
+        f"// e.g. a C++ tlm_generic_payload).  A non-C++ consumer ACCEPTS it too —\n"
+        f"// it just can't take the producer's native fast path (the core::TypeId\n"
+        f"// value won't match its runtime), so it reads fields at the SAME offsets\n"
+        f"// below (the flat form only drops core::TypeId; data offsets are identical).\n\n"
+        f"pub const {prefix}_LIVE_ID: u64 = 0x{live_id:016x};\n"
         f"pub const {prefix}_FLAT_ID: u64 = 0x{fid:016x};\n\n"
         f"pub const {prefix}_FLAT_META: &[u8] = &[\n"
         f"{dump(flat_bytes)}\n"
@@ -470,6 +478,7 @@ def emit_py_flat(carrier_name: str, meta_entries: list, prefix: str) -> str:
     flat_entries = flat_meta_entries(meta_entries)
     flat_bytes   = cbor_encode(flat_entries)
     fid          = fnv1a_64(flat_bytes)   # exactly what fss_meta_flatten() hashes
+    live_id      = fnv1a_64(build_cbor_meta_for_id(meta_entries))  # live form (with TypeId)
 
     offs = []
     for e in flat_entries:
@@ -485,7 +494,13 @@ def emit_py_flat(carrier_name: str, meta_entries: list, prefix: str) -> str:
         f"# serializable:false atoms (e.g. core::TypeId) and keeps the rest VERBATIM\n"
         f"# (offsets unchanged); a wire transport derives this at runtime via\n"
         f"# fss_meta_flatten.  These constants let a Python-loader artefact author\n"
-        f"# and consume it directly.\n\n"
+        f"# and consume it directly.\n"
+        f"#\n"
+        f"# The LIVE id identifies the in-proc carrier (data_ptr is a live object).\n"
+        f"# A non-C++ consumer ACCEPTS it too — it just can't take the producer's\n"
+        f"# native fast path, so it reads fields at the SAME offsets below (the flat\n"
+        f"# form only drops core::TypeId; data offsets are identical).\n\n"
+        f"{prefix}_LIVE_ID = 0x{live_id:016x}\n"
         f"{prefix}_FLAT_ID = 0x{fid:016x}\n\n"
         f"{prefix}_FLAT_META = bytes.fromhex(\n"
         f"    {flat_bytes.hex()!r}\n"

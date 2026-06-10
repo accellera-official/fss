@@ -23,6 +23,12 @@ add_library(can_target MODULE can_target/can_target.c)
 target_link_libraries(can_target PRIVATE fmi_ls_bus_headers)
 set_target_properties(can_target PROPERTIES PREFIX "" OUTPUT_NAME can_target)
 
+# CAN controller FMU: queues a transmit request and emits the frame after a step
+# (faithful "derive + time passes").  Wrapped as the FMI controller artefact.
+add_library(can_controller MODULE can_controller/can_controller.c)
+target_link_libraries(can_controller PRIVATE fmi_ls_bus_headers)
+set_target_properties(can_controller PROPERTIES PREFIX "" OUTPUT_NAME can_controller)
+
 # The standalone importer harness (no FSS).
 add_executable(harness_fmi_can harness_fmi_can/harness.c)
 target_link_libraries(harness_fmi_can PRIVATE fmi_ls_bus_headers ${CMAKE_DL_LIBS})

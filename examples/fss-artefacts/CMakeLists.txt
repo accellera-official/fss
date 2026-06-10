@@ -45,10 +45,12 @@ else()
 endif()
 
 # FSS artefacts wrapping the can_fmi FMUs (need the fmi binding): the can_target
-# device, and the faithful initiator (wraps can_initiator, maps to flat TLM).
+# device, the faithful initiator (wraps can_initiator), and the faithful
+# controller (wraps can_controller — queues + emits after a step, time passes).
 if(FMI_HEADERS_DIR AND FMI_LS_BUS_HEADERS_DIR)
     add_subdirectory(fss_can_target_fmi)
-    add_subdirectory(fss_can_initiator_fmi)   # CAN initiator (FMU CanTransmit -> flat-TLM TX-write)
+    add_subdirectory(fss_can_initiator_fmi)    # CAN initiator (FMU CanTransmit -> flat-TLM TX-write)
+    add_subdirectory(fss_can_controller_fmi)   # CAN controller (TLM tx -> FMU step -> can::frame)
 else()
-    message(STATUS "examples/fss-artefacts/fss_can_{target,initiator}_fmi skipped — set FSS_FETCH_FMI=ON (needs FMI 3.0 + LS-BUS headers)")
+    message(STATUS "examples/fss-artefacts/fss_can_{target,initiator,controller}_fmi skipped — set FSS_FETCH_FMI=ON (needs FMI 3.0 + LS-BUS headers)")
 endif()
