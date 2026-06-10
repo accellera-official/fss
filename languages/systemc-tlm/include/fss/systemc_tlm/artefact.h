@@ -73,6 +73,10 @@
 #include "fss/core_protocols/sim.h"      /* generated: FSS_SIM_ID */
 #include "fss/core_protocols/config.h"   /* generated: FSS_CONFIG_ID */
 #include "fss/core_protocols/time_sync.h" /* generated: FSS_TIME_ID */
+#include "fss/systemc_tlm/sc_sync_window.h" /* vendored: kernel time-window gate */
+
+#include <tlm_utils/tlm_quantumkeeper.h>
+#include <memory>
 #include <cstdint>
 #include <cstddef>
 #include <cstdlib>
@@ -608,14 +612,49 @@ private:
         return FSS_SEND_OK;
     }
 
-    /* Record the latest time window under mu_.  Multi-endpoint nodes (e.g. a
-     * controller with an upstream and a downstream timing peer) will key one of
-     * these per fss/time endpoint and advance per the conjunction (run to
-     * max(Lower), never past min(Upper)); for now a single window is stored. */
+    /* The window driver: a vendored sc_sync_windowed gates time advancement via
+     * an sc_ob_event + suspend (see sc_sync_window.h).  Engaged only when fss/time
+     * is bound; a node nobody time-syncs never constructs one and runs free. */
+    using sync_window_t = sc_core::sc_sync_windowed<sc_core::sc_sync_policy_tlm_quantum>;
+    using win_t         = sync_window_t::window;
+
+    /* A time::window carrier field (Unit) is the sc_time_unit exponent; the value
+     * is a tick count at that unit, so sc_time(value, unit) reconstructs it. */
+    static sc_core::sc_time time_from(int32_t unit, uint64_t value)
+    {
+        return sc_core::sc_time(static_cast<double>(value),
+                                static_cast<sc_core::sc_time_unit>(unit));
+    }
+
+    /* Record the latest time window under mu_ and, once the driver exists, hand it
+     * over (async_set_window is the thread-safe cross-thread entry).  Multi-
+     * endpoint nodes (a controller with an upstream and a downstream timing peer)
+     * will key one window per fss/time endpoint and advance per the conjunction
+     * (run to max(Lower), never past min(Upper)); for now a single window. */
     void set_time_window(int32_t unit, uint64_t lower, uint64_t upper)
     {
         std::lock_guard<std::mutex> lk(mu_);
         window_.set = true; window_.unit = unit; window_.lower = lower; window_.upper = upper;
+        if (sync_win_)
+            sync_win_->async_set_window({ time_from(unit, lower), time_from(unit, upper) });
+    }
+
+    /* Sync callback (kernel thread): the driver reached its bound — send OUR
+     * window out fss/time so the peer can extend.  Carried as ticks at the
+     * default sc_time resolution (SC_PS, exponent 1); the peer reads any unit. */
+    void send_time_window(const win_t &w)
+    {
+        if (!time_port_.endpoint.send) return;   /* peer's fss/time not bound */
+        time_window_view v;
+        v.unit  = 1;                  /* SC_PS — the default sc_time resolution */
+        v._pad  = 0;
+        v.lower = static_cast<uint64_t>(w.from.value());
+        v.upper = static_cast<uint64_t>(w.to.value());
+        fss_carrier_t c; std::memset(&c, 0, sizeof(c));
+        c.id        = FSS_TIME_ID;
+        c.data_ptr  = &v; c.data_size = sizeof(v);
+        c.meta_ptr  = (void *)FSS_TIME_META; c.meta_size = sizeof(FSS_TIME_META);
+        time_port_.endpoint.send(time_port_.endpoint.send_ctx, &c);
     }
 
     /* --- fss/config standard control port -------------------------------- */
@@ -758,6 +797,9 @@ private:
                 wait(work_event);
 
                 if (owner->stop_flag_.load(std::memory_order_acquire)) {
+                    /* Release any time-sync peer (send it open_window) so it does
+                     * not block waiting for a window we will never send again. */
+                    if (owner->sync_win_) owner->sync_win_->detach();
                     sc_core::sc_stop();
                     return;
                 }
@@ -853,6 +895,25 @@ private:
                 });
             }
             if (!stop_flag_.load(std::memory_order_acquire)) {
+                /* If the host bound fss/time (known now — get_endpoint ran in the
+                 * bind window), engage the window driver BEFORE elaboration: it is
+                 * an sc_module that gates time advancement via sc_ob_event +
+                 * suspend, orthogonal to this sc_start().  Run()-local so it tears
+                 * down with the kernel; sync_win_ aliases it under mu_. */
+                std::unique_ptr<sync_window_t> win;
+                if (time_port_ready_) {
+                    tlm_utils::tlm_quantumkeeper::set_global_quantum(
+                        sc_core::sc_time(1, sc_core::SC_US));   /* quantum = skew bound/hop */
+                    win.reset(new sync_window_t("_fss_time_window"));
+                    win->register_sync_cb([this](const win_t &w) { send_time_window(w); });
+                    std::lock_guard<std::mutex> lk(mu_);
+                    sync_win_ = win.get();
+                    if (window_.set)
+                        sync_win_->async_set_window(
+                            { time_from(window_.unit, window_.lower),
+                              time_from(window_.unit, window_.upper) });
+                }
+
                 sc_core::sc_start(sc_core::SC_ZERO_TIME);   /* complete elaboration */
                 {
                     std::lock_guard<std::mutex> lk(mu_);
@@ -860,6 +921,10 @@ private:
                 }
                 elaborated_cv_.notify_all();
                 sc_core::sc_start();                        /* run until sc_stop */
+
+                /* Kernel stopped: drop the alias under mu_ before win destructs. */
+                std::lock_guard<std::mutex> lk(mu_);
+                sync_win_ = nullptr;
             }
 
         } catch (const sc_core::sc_report &e) {
@@ -902,10 +967,15 @@ private:
     time_port                   time_port_{};
     bool                        time_port_ready_ = false;
 
-    /* Latest time window (see set_time_window); consumed by the kernel-bounding
-     * loop in a following increment. */
+    /* Latest time window (see set_time_window), applied to sync_win_ once it
+     * exists. */
     struct time_window_state { bool set = false; int32_t unit = 0; uint64_t lower = 0, upper = 0; };
     time_window_state           window_{};
+
+    /* Raw alias to the run()-local sc_sync_windowed (lifetime mirrors doorbell_:
+     * set under mu_ in run() once constructed, cleared under mu_ before the
+     * kernel thread leaves run()).  nullptr ⇒ this node is not time-synced. */
+    sync_window_t              *sync_win_ = nullptr;
 
     std::thread                 kernel_;
     std::mutex                  mu_;
