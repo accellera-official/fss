@@ -56,6 +56,7 @@ if(FMI_HEADERS_DIR AND FMI_LS_BUS_HEADERS_DIR)
     add_subdirectory(fss_can_target_fmi)
     add_subdirectory(fss_can_initiator_fmi)    # CAN initiator (FMU CanTransmit -> flat-TLM TX-write)
     add_subdirectory(fss_can_controller_fmi)   # CAN controller (TLM tx -> FMU step -> can::frame)
+    add_subdirectory(fss_can_target_paced_fmi) # time-sync bench: FMI device w/ FMU step-clamp
 else()
     message(STATUS "examples/fss-artefacts/fss_can_{target,initiator,controller}_fmi skipped — set FSS_FETCH_FMI=ON (needs FMI 3.0 + LS-BUS headers)")
 endif()
