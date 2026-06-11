@@ -36,17 +36,27 @@ namespace {
 
 /* The initiator's pacing.  PRODUCE_INTERVAL is its intrinsic production period;
  * POLL_INTERVAL is the back-off between free-space polls when the FIFO is full.
- * Both are µs-scale so the run spans many quanta (the time-sync exercise). */
+ * Both are µs-scale so the run spans many quanta (the time-sync exercise).
+ * IDLE_TICK keeps the initiator's clock advancing AFTER it has produced
+ * everything, so it stays a live timing peer (no sc_stop, no mid-run detach) until
+ * its downstream peer — the controller — detaches, at which point teardown
+ * cascades source-ward and the model lets the kernel stop. */
 static const sc_core::sc_time PRODUCE_INTERVAL(2, sc_core::SC_US);
 static const sc_core::sc_time POLL_INTERVAL(5, sc_core::SC_US);
+static const sc_core::sc_time IDLE_TICK(4, sc_core::SC_US);
 
-struct can_initiator_paced : sc_core::sc_module {
+struct can_initiator_paced : sc_core::sc_module,
+                             fss::systemc_tlm::fss_model_hooks {
     tlm_utils::simple_initiator_socket<can_initiator_paced> socket;
     uint32_t count = 16;   /* frames to send (the device oracle expects rx=16) */
 
     SC_CTOR(can_initiator_paced) : socket("socket") {
         SC_THREAD(run);
     }
+
+    /* Teardown cascade: when the controller (our only downstream timing peer)
+     * detaches, we have nothing left to do — let the kernel stop. */
+    bool fss_peer_detached(int /*port_index*/) override { return true; }
 
     /* One TLM READ round-trip: returns the controller's free queue slots. */
     uint32_t poll_free() {
@@ -88,7 +98,9 @@ struct can_initiator_paced : sc_core::sc_module {
 
             sc_core::wait(PRODUCE_INTERVAL);       /* production pacing */
         }
-        sc_core::sc_stop();
+        /* Produced everything — keep ticking (stay a live timing peer) until the
+         * controller detaches; fss_peer_detached then stops the kernel. */
+        for (;;) sc_core::wait(IDLE_TICK);
     }
 };
 

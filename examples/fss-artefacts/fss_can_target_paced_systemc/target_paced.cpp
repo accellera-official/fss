@@ -1,16 +1,22 @@
 /*
  * target_paced.cpp — fss_can_target_paced_systemc: the time-sync bench's CAN
  * device — the clean can_target plus a free-running heartbeat so it has its OWN
- * clock and can PARTICIPATE in time-sync.
+ * clock and can PARTICIPATE in time-sync, AND a completion-stop so it drives
+ * teardown.
  *
- * The plain can_target is purely reactive (it advances no time of its own — it
- * only records the frames delivered to it).  A node with no autonomous clock
- * cannot participate in the windowed sync: it would suspend at its first quantum
- * and never reach its bound to hand a window back, stalling its peer.  This
- * subclass adds a heartbeat SC_THREAD that ticks on its own, so the device
+ * The plain can_target is purely reactive (it advances no time of its own).  A
+ * node with no autonomous clock cannot participate in the windowed sync: it would
+ * suspend at its first quantum and never reach its bound to hand a window back,
+ * stalling its peer.  This subclass adds a heartbeat SC_THREAD so the device
  * advances independently and exchanges windows with the controller — making it a
- * first-class third timing node (the controller therefore has TWO timing peers:
- * the initiator upstream and this device downstream).
+ * first-class third timing node (so the controller has TWO timing peers).
+ *
+ * It also drives TEARDOWN (Mark's sink-driven design): the device is the SINK, so
+ * it knows when the federation is done — when it has received all EXPECTED frames.
+ * At that point it sc_stop()s; its binding opens its fss/time window to the
+ * controller, whose consumer is now gone, so the controller stops and opens ITS
+ * window upstream, so the initiator stops — teardown cascades sink→source through
+ * fss/time, with NO post-work idle tail (sim time ends right at completion).
  *
  *   "can_rx"  inbound — can::frame (one-way), recorded by the base b_transport.
  *
@@ -27,9 +33,17 @@
 
 namespace {
 
-/* The device's intrinsic clock period (its "bus idle" tick).  Free-running so
- * the device's kernel advances time on its own and reaches each window bound. */
-static const sc_core::sc_time DEV_TICK(8, sc_core::SC_US);
+/* The device's intrinsic clock period (its "bus idle" tick).  Free-running so the
+ * device's kernel advances time on its own and reaches each window bound.  Set to
+ * the sync quantum (1 µs): a node's effective skew floor is its OWN clock
+ * granularity (between ticks it really IS up to one tick past its last report), so
+ * a coarse heartbeat would SHOW as skew even when sync is perfect.  At the quantum,
+ * the device reports every quantum and the skew stays at ~1 quantum. */
+static const sc_core::sc_time DEV_TICK(1, sc_core::SC_US);
+
+/* The federation is done when the sink has received this many frames (the bench
+ * sends 16). */
+static const uint64_t EXPECT_FRAMES = 16;
 
 struct can_target_paced : can_target {
     SC_HAS_PROCESS(can_target_paced);
@@ -37,7 +51,19 @@ struct can_target_paced : can_target {
         SC_THREAD(heartbeat);
     }
 
-    void heartbeat() { for (;;) sc_core::wait(DEV_TICK); }
+    /* Free-running clock AND sink-driven teardown: tick on our own time, and once
+     * everything has arrived (rx_count is set by the base b_transport on the same
+     * kernel thread), sc_stop().  The binding then opens our fss/time window → the
+     * controller's consumer is gone → it stops and opens its window upstream → the
+     * initiator stops.  Teardown cascades sink→source with no idle tail.  Checking
+     * in the heartbeat (rather than overriding b_transport, which the base already
+     * registered on the socket) keeps it within one DEV_TICK of completion. */
+    void heartbeat() {
+        for (;;) {
+            sc_core::wait(DEV_TICK);
+            if (rx_count >= EXPECT_FRAMES) { sc_core::sc_stop(); return; }
+        }
+    }
 
     ~can_target_paced() {
         std::printf("SC CAN TARGET PASS: rx=%llu last_id=0x%X last_b0=%u\n",

@@ -138,6 +138,15 @@ struct fss_emitter {
 struct fss_model_hooks {
     /* Called once, after construction, before elaboration: declare outbounds. */
     virtual void fss_attach(fss_emitter & /*binding*/) {}
+    /* Called on the KERNEL thread when a timing peer has DETACHED (opened its
+     * window — it has finished and will send no more bounds).  `port_index` is the
+     * fss/time port that detached (0 = "fss/time", 1.. = "fss/time/<tag>" in
+     * allocation order).  Return true to STOP this node too — the policy that
+     * cascades teardown sink→source through fss/time: a relay whose consumer is
+     * gone, or a source whose only sink is gone, has nothing left to do.  Default
+     * false (ignore — keep running).  A node that self-terminates (e.g. a sink
+     * that has received everything) just calls sc_stop() itself. */
+    virtual bool fss_peer_detached(int /*port_index*/) { return false; }
     virtual ~fss_model_hooks() = default;
 };
 
@@ -657,6 +666,7 @@ private:
         std::string      name;
         sync_window_t   *sync = nullptr;       /* this peer's driver (run-local) */
         bool             seen = false;         /* peer has sent a real window */
+        bool             detached = false;     /* peer opened its window (done) */
         sc_core::sc_time last_from{};          /* its last-reported clock (skew) */
     };
 
@@ -707,21 +717,36 @@ private:
      * RELEASE (the peer detached) and is excluded from skew. */
     void set_time_window(int idx, int32_t unit, uint64_t lower, uint64_t upper)
     {
-        std::lock_guard<std::mutex> lk(mu_);
-        auto &p = time_ports_[idx];
-        /* UINT64_MAX Upper is the "open" (detach) sentinel — NOT round-tripped
-         * through a double, which would corrupt sc_max_time() and let the open
-         * window masquerade as a real {0, huge} window (polluting the skew). */
-        bool open = (upper == UINT64_MAX);
-        sc_core::sc_time lo = time_from(unit, lower);
-        sc_core::sc_time hi = open ? sc_core::sc_max_time() : time_from(unit, upper);
-        if (!open) { p.seen = true; p.last_from = lo; }
-        if (trace_on())
-            std::cerr << "[ts] " << name_ << " recv peer#" << idx << " {"
-                      << lo / sc_core::sc_time(1, sc_core::SC_NS) << ","
-                      << (hi == sc_core::sc_max_time() ? -1.0
-                          : hi / sc_core::sc_time(1, sc_core::SC_NS)) << "} ns\n";
-        if (p.sync) p.sync->async_set_window({ lo, hi });
+        bool open;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto &p = time_ports_[idx];
+            /* UINT64_MAX Upper is the "open" (detach) sentinel — NOT round-tripped
+             * through a double, which would corrupt sc_max_time() and let the open
+             * window masquerade as a real {0, huge} window (polluting the skew). */
+            open = (upper == UINT64_MAX);
+            sc_core::sc_time lo = time_from(unit, lower);
+            sc_core::sc_time hi = open ? sc_core::sc_max_time() : time_from(unit, upper);
+            if (!open) { p.seen = true; p.last_from = lo; }
+            else       { p.detached = true; }
+            if (trace_on())
+                std::cerr << "[ts] " << name_ << " recv peer#" << idx << " {"
+                          << lo / sc_core::sc_time(1, sc_core::SC_NS) << ","
+                          << (hi == sc_core::sc_max_time() ? -1.0
+                              : hi / sc_core::sc_time(1, sc_core::SC_NS)) << "} ns\n";
+            if (p.sync) p.sync->async_set_window({ lo, hi });
+        }
+        /* A peer DETACH must reach the model on the KERNEL thread (it may sc_stop):
+         * queue it and ring the doorbell, the same cross-thread path b_transport
+         * uses.  dispatch_thread drains detach_queue_ and calls fss_peer_detached. */
+        if (open) {
+            {
+                std::lock_guard<std::mutex> lk(queue_mu_);
+                detach_queue_.push_back(idx);
+            }
+            std::lock_guard<std::mutex> lk(mu_);
+            if (doorbell_) doorbell_->async_request_update();
+        }
     }
 
     /* Sync callback for peer `idx` (kernel thread): our driver for that peer
@@ -916,9 +941,24 @@ private:
                 }
 
                 std::deque<request> local;
+                std::deque<int>     detached;
                 {
                     std::lock_guard<std::mutex> lk(owner->queue_mu_);
                     local.swap(owner->queue_);
+                    detached.swap(owner->detach_queue_);
+                }
+
+                /* Peer detaches (kernel thread): tell the model; if it says it is
+                 * done (its consumer/producer is gone), stop — this is what
+                 * cascades teardown sink→source through fss/time. */
+                for (int idx : detached) {
+                    if (owner->hooks_ && owner->hooks_->fss_peer_detached(idx)) {
+                        owner->stop_flag_.store(true, std::memory_order_release);
+                        for (int i = 0; i < owner->n_time_ports_; ++i)
+                            if (owner->time_ports_[i].sync) owner->time_ports_[i].sync->detach();
+                        sc_core::sc_stop();
+                        return;
+                    }
                 }
                 for (auto &r : local) {
                     sc_core::sc_time delay = sc_core::SC_ZERO_TIME;
@@ -985,9 +1025,13 @@ private:
 
             /* Optional model hook: let a model that emits a custom carrier
              * declare its outbound endpoint(s) now (before the bind window so
-             * get_endpoint can find them).  No-op for models that don't. */
-            if (auto *h = dynamic_cast<fss_model_hooks *>(&top))
+             * get_endpoint can find them).  No-op for models that don't.  Capture
+             * the hooks pointer so dispatch_thread can deliver peer-detach events
+             * (the model lives on this kernel thread for the kernel's lifetime). */
+            if (auto *h = dynamic_cast<fss_model_hooks *>(&top)) {
+                hooks_ = h;
                 h->fss_attach(*this);
+            }
 
             wrapper_hub hub("_fss_hub", this);
 
@@ -1107,9 +1151,11 @@ private:
     Module                     *top_        = nullptr;
     doorbell                   *doorbell_   = nullptr;   /* cross-thread kernel poke */
     cci::cci_broker_if         *broker_if_  = nullptr;   /* for fss/config */
+    fss_model_hooks            *hooks_      = nullptr;   /* model hooks (peer-detach) */
 
     /* Shared dispatch queue (host thread pushes, kernel thread drains). */
     std::deque<request>         queue_;
+    std::deque<int>             detach_queue_;   /* fss/time ports that peer-detached */
     std::mutex                  queue_mu_;
     std::atomic<bool>           stop_flag_{false};
 

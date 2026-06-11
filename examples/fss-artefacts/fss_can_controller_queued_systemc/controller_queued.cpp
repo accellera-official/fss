@@ -68,6 +68,12 @@ struct can_controller_queued : sc_core::sc_module,
         can_tx = binding.declare_outbound("can_tx");
     }
 
+    /* Teardown cascade (Mark's sink-driven design): when a timing peer detaches,
+     * the relay's pipe is broken (in this bench the downstream device detaches
+     * first, having received everything) — nothing left to relay, so stop.  The
+     * binding then opens OUR fss/time window upstream, so the initiator stops too. */
+    bool fss_peer_detached(int /*port_index*/) override { return true; }
+
     /* READ = poll free space; WRITE = enqueue a derived frame (if room). */
     void b_transport(tlm::tlm_generic_payload &gp, sc_core::sc_time & /*delay*/) {
         if (gp.get_command() == tlm::TLM_READ_COMMAND) {

@@ -60,15 +60,15 @@ int main(int argc, char *argv[])
     destroy_fn_t destroy = (destroy_fn_t)dlsym(dl, "fss_transport_destroy");
     if (!create || !destroy) { fprintf(stderr, "[FAIL] dlsym\n"); return 1; }
 
-    /* Federation skew tolerance for the relay (multi-peer) controller: one quantum
-     * is the tight per-hop bound while all peers are active, but a relay sees a
-     * bounded transient (≤ ~10 quanta observed) at the initiator's detach and in
-     * the post-work idle tail — cross-thread window-delivery jitter, a small
-     * CONSTANT independent of run length (the run idles to hundreds of ms of sim
-     * time; the skew never tracks it).  Allow 32 µs so the assertion checks
-     * BOUNDED, not runaway.  Set in-process before the artefacts are dlopen'd, so
-     * each binding reads it.  (The 2-node bench leaves it unset → strict quantum.) */
-    setenv("FSS_TIMESYNC_BOUND_NS", "32000", 1);
+    /* Federation skew tolerance for the relay (multi-peer) controller.  With
+     * sink-driven teardown (no idle tail) and every node ticking at the quantum,
+     * the skew is ~1 quantum almost always; the residual is bounded cross-thread
+     * window-DELIVERY lag (a peer's last-delivered window can be a few exchanges
+     * stale when our kernel re-reports) — a small CONSTANT, worst ~8 quanta over
+     * 30 runs, NOT growing with run length.  Allow 16 µs to assert BOUNDED, not
+     * runaway.  Set in-process before the artefacts are dlopen'd so each binding
+     * reads it.  (The 2-node bench leaves it unset → strict 1-quantum.) */
+    setenv("FSS_TIMESYNC_BOUND_NS", "16000", 1);
 
     fss_transport_t *t1 = create(NULL);   /* hop1: init <-> ctrl */
     fss_transport_t *t2 = create(NULL);   /* hop2: ctrl <-> dev  */
@@ -124,11 +124,12 @@ int main(int argc, char *argv[])
     send_sim(t1, "ctrl/fss/sim", SIM_STARTED);
     send_sim(t1, "init/fss/sim", SIM_STARTED);
 
-    /* The 3-way windowed handshake per quantum over the ~160 µs of WORK is the
-     * wall-time cost; budget enough to drain all 16 frames, but not so long that
-     * the federation idle-spins (after the initiator finishes, ctrl+dev keep
-     * ticking — bounded skew, but pointless sim time). */
-    msleep(2500);
+    /* Teardown is SINK-DRIVEN and autonomous: when the device has all 16 frames it
+     * sc_stops and opens its fss/time window, cascading the stop up through the
+     * controller to the initiator (see the models).  This host sleep is only a
+     * SAFETY upper bound before we force teardown; the federation normally
+     * self-terminates well within it (the ~160 µs of windowed work). */
+    msleep(1500);
 
     send_sim(t1, "init/fss/sim", SIM_STOPPED);
     send_sim(t1, "ctrl/fss/sim", SIM_STOPPED);
