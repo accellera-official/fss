@@ -13,8 +13,9 @@ endif()
 set(FSS_PYLOADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/py_loader.c"
     CACHE INTERNAL "path to the python-loader artefact source")
 
+find_package(Threads REQUIRED)
 add_library(fss-python-loader INTERFACE)
-target_link_libraries(fss-python-loader INTERFACE fss-abi Python3::Python)
+target_link_libraries(fss-python-loader INTERFACE fss-abi Python3::Python Threads::Threads)
 
 # Signal availability to consumers (the per-model python artefacts).
 set(FSS_PYTHON_LOADER_AVAILABLE ON CACHE INTERNAL "python-loader is buildable")

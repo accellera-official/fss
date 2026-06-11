@@ -73,3 +73,20 @@ if(TARGET fss_can_target_paced_rust)
         TIMEOUT 60)
     add_dependencies(fss_can_timesync_sc fss_can_target_paced_rust)
 endif()
+
+# Cross-language variant: the SINK is a time-synced PYTHON device (its invented
+# clock lives in the python-loader, native C).  Same driver + fss/time wiring.
+# Proves a Python node honours the time::window protocol against SC peers.
+if(TARGET fss_can_target_paced_python)
+    add_test(NAME fss_can_timesync_python_sc
+             COMMAND fss_can_timesync_sc
+                     $<TARGET_FILE:fss_inproc>
+                     $<TARGET_FILE:fss_can_initiator_paced_systemc>
+                     $<TARGET_FILE:fss_can_controller_queued_systemc>
+                     $<TARGET_FILE:fss_can_target_paced_python>)
+    set_tests_properties(fss_can_timesync_python_sc PROPERTIES
+        PASS_REGULAR_EXPRESSION "PYTHON CAN TARGET PASS: rx=16 last_id=0x100 last_b0=15"
+        FAIL_REGULAR_EXPRESSION "FSS TIMESYNC.*FAIL"
+        TIMEOUT 60)
+    add_dependencies(fss_can_timesync_sc fss_can_target_paced_python)
+endif()

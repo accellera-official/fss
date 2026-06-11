@@ -20,6 +20,7 @@ add_subdirectory(fss_can_controller)
 add_subdirectory(fss_can_target_python)
 add_subdirectory(fss_can_initiator_python)   # CAN initiator (sends N flat-TLM TX-writes)
 add_subdirectory(fss_can_controller_python)  # CAN controller (flat-TLM -> derive -> can::frame)
+add_subdirectory(fss_can_target_paced_python) # time-sync bench: Python device w/ invented clock
 
 # SystemC artefacts: wrap the example-models SystemC TLM building blocks.
 if(FSS_FETCH_SYSTEMC OR TARGET systemc)
