@@ -43,6 +43,7 @@ if(CARGO_EXE)
     add_subdirectory(fss_can_target_rust)
     add_subdirectory(fss_can_initiator_rust)    # CAN initiator (sends N flat-TLM TX-writes)
     add_subdirectory(fss_can_controller_rust)   # CAN controller (flat-TLM -> derive -> can::frame)
+    add_subdirectory(fss_can_target_paced_rust) # time-sync bench: Rust device w/ invented clock
 else()
     message(STATUS "examples/fss-artefacts/fss_can_{target,initiator,controller}_rust skipped — cargo not found")
 endif()

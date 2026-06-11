@@ -294,6 +294,359 @@ macro_rules! fss_export_artefact {
     };
 }
 
+// ===========================================================================
+// Time-sync: a native-Rust windowed invented clock (the non-C++ analogue of the
+// SystemC binding's sc_sync_window).  A Rust model has no kernel, so its clock is
+// INVENTED — a `now` counter a background thread advances.  To be a first-class
+// federation timing peer it must HONOUR the time::window protocol on `fss/time`:
+//
+//   * receive a peer's window (time::Unit, time::Lower, time::Upper): "run at
+//     least to Lower, do NOT pass Upper".  We track the min Upper over peers as
+//     our `granted_upper` and never advance past it.
+//   * advance `now` toward granted_upper in quantum steps, and after each step
+//     send the peer OUR window {now, now+quantum} so it can extend — the
+//     symmetric one-way exchange.  When `now` reaches granted_upper we block
+//     until a peer extends it.
+//   * on stop, send an open_window (Upper = UINT64_MAX sentinel) to every peer —
+//     the detach that cascades teardown (a peer whose producer/consumer is gone
+//     stops too).
+//
+// The per-hop skew stays within one quantum (worst-case bounded by cross-thread
+// window-delivery lag); each node prints the same machine-checkable line the
+// SystemC binding does, asserted by the federation test.
+//
+// Carrier: time::window (core_protocols/time-sync/window.jsonnet) — FSS_TIME_ID,
+// wire layout int32 Unit@0, uint64 Lower@8, uint64 Upper@16 (24 bytes).  These
+// mirror the generated fss/core_protocols/time_sync.h; a layout test pins them.
+
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+
+/// The time::window carrier id (FSS_TIME_ID, from window.jsonnet).  A fixed core
+/// protocol the binding owns, like [`SIM_STARTED`]; must match the generated
+/// `fss/core_protocols/time_sync.h`.
+pub const FSS_TIME_ID: u64 = 0xf13a_7a68_c87a_6127;
+
+/// Sync quantum in picoseconds (1 µs) — matches the SystemC binding's global
+/// quantum, so a Rust node and an SC node stay within one quantum across a hop.
+pub const TIME_QUANTUM_PS: u64 = 1_000_000;
+
+const TIME_UNIT_PS: i32 = 1; // sc_time_unit exponent: Picosecond
+const TIME_OPEN_UPPER: u64 = u64::MAX; // time::Upper sentinel = open window (detach)
+const TW_OFF_UNIT: usize = 0;
+const TW_OFF_LOWER: usize = 8;
+const TW_OFF_UPPER: usize = 16;
+const TW_SIZE: usize = 24;
+
+/// Convert a (unit, value) tick count to picoseconds.  Absolute fs = value *
+/// 1000^unit (per window.jsonnet); ps = fs / 1000.  SC sends unit=PS (1), so this
+/// is the identity there; other units are converted for interop.
+fn ticks_to_ps(unit: i32, value: u64) -> u64 {
+    if unit >= 1 {
+        // value * 1000^(unit-1) ps
+        let mut v = value as u128;
+        for _ in 0..(unit - 1) {
+            v = v.saturating_mul(1000);
+        }
+        v.min(u64::MAX as u128) as u64
+    } else {
+        // unit 0 = femtoseconds: value/1000 ps
+        value / 1000
+    }
+}
+
+/// A raw `*mut Endpoint` we promise is heap-pinned (stable) and outlives the
+/// clock thread (the Node owns it; `fss_destroy` joins the thread first).
+struct SendPtr(*mut Endpoint);
+unsafe impl Send for SendPtr {}
+
+struct PeerSlot {
+    ep: SendPtr,       // for sending OUR window (send installed by transport at bind)
+    seen: bool,        // has sent us a real (bounded) window
+    last_from_ps: u64, // its last-reported clock (for skew)
+    upper_ps: u64,     // its latest Upper in ps (u64::MAX = detached/open); 0 = none yet
+}
+
+struct TsState {
+    now_ps: u64,
+    granted_upper_ps: u64,
+    peers: Vec<PeerSlot>,
+    max_skew_ps: u64,
+    stop: bool,
+    thread: Option<JoinHandle<()>>,
+}
+
+struct TsInner {
+    name: String,
+    quantum_ps: u64,
+    bound_ps: u64,        // skew tolerance (FSS_TIMESYNC_BOUND_NS or quantum)
+    stop_on_detach: bool, // a peer detach stops us (relay/source teardown policy)
+    st: Mutex<TsState>,
+    cv: Condvar,
+}
+
+/// A windowed invented clock for a Rust FSS node.  Create one, [`TimeSync::install`]
+/// it onto the [`Node`] (adds the `fss/time` peer port(s) and the start hook), and
+/// optionally signal it to stop via a [`TsHandle`].  Held by the artefact so its
+/// `Drop` stops + joins the clock thread.
+pub struct TimeSync {
+    inner: Arc<TsInner>,
+}
+
+/// A cloneable handle to signal the clock (e.g. a data endpoint that has received
+/// everything signals stop, triggering the detach cascade).
+#[derive(Clone)]
+pub struct TsHandle(Arc<TsInner>);
+
+impl TsHandle {
+    /// Stop the clock: it sends an open_window to every peer (detach) and exits.
+    pub fn signal_stop(&self) {
+        let mut st = self.0.st.lock().unwrap();
+        st.stop = true;
+        self.0.cv.notify_all();
+    }
+}
+
+fn read_bound_ps(quantum_ps: u64) -> u64 {
+    match std::env::var("FSS_TIMESYNC_BOUND_NS") {
+        Ok(s) => s.trim().parse::<u64>().map(|ns| ns * 1000).unwrap_or(quantum_ps),
+        Err(_) => quantum_ps,
+    }
+}
+
+impl TimeSync {
+    /// Create a clock named `name` (used in the skew report line).
+    pub fn new(name: &str) -> TimeSync {
+        let q = TIME_QUANTUM_PS;
+        TimeSync {
+            inner: Arc::new(TsInner {
+                name: name.to_string(),
+                quantum_ps: q,
+                bound_ps: read_bound_ps(q),
+                stop_on_detach: false,
+                st: Mutex::new(TsState {
+                    now_ps: 0,
+                    // bootstrap: free to run to one quantum before any peer window
+                    granted_upper_ps: q,
+                    peers: Vec::new(),
+                    max_skew_ps: 0,
+                    stop: false,
+                    thread: None,
+                }),
+                cv: Condvar::new(),
+            }),
+        }
+    }
+
+    /// If set, a peer DETACHING (open_window) stops this node too — the teardown
+    /// cascade for a relay (consumer gone) or source (only sink gone).  A pure
+    /// sink leaves this false and stops itself on completion.
+    pub fn stop_on_peer_detach(mut self) -> TimeSync {
+        Arc::get_mut(&mut self.inner)
+            .expect("call before install")
+            .stop_on_detach = true;
+        self
+    }
+
+    pub fn handle(&self) -> TsHandle {
+        TsHandle(self.inner.clone())
+    }
+
+    /// Add the timing-peer port(s) (`""` → `fss/time`, `"dev"` → `fss/time/dev`)
+    /// and the `fss/sim` Started hook that spawns the clock thread.  Call after
+    /// the model's own data endpoints are added (endpoint addresses are stable).
+    pub fn install(&self, node: &mut Node, peer_tags: &[&str]) {
+        for (i, tag) in peer_tags.iter().enumerate() {
+            let name = if tag.is_empty() {
+                "fss/time".to_string()
+            } else {
+                format!("fss/time/{}", tag)
+            };
+            let inner = self.inner.clone();
+            let idx = i;
+            node.add_endpoint(&name, move |c: &mut Carrier| {
+                ts_on_window(&inner, idx, c);
+                FSS_SEND_OK
+            });
+            let ep = node.endpoint_ptr(&name);
+            self.inner.st.lock().unwrap().peers.push(PeerSlot {
+                ep: SendPtr(ep),
+                seen: false,
+                last_from_ps: 0,
+                upper_ps: 0,
+            });
+        }
+        let inner = self.inner.clone();
+        node.on_start(move || {
+            let mut st = inner.st.lock().unwrap();
+            if st.thread.is_none() && !st.stop {
+                let ci = inner.clone();
+                st.thread = Some(std::thread::spawn(move || ts_clock_loop(ci)));
+            }
+        });
+    }
+}
+
+impl Drop for TimeSync {
+    fn drop(&mut self) {
+        let handle = {
+            let mut st = self.inner.st.lock().unwrap();
+            st.stop = true;
+            self.inner.cv.notify_all();
+            st.thread.take()
+        };
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Inbound on an `fss/time` port: fold peer `idx`'s window into the conjunction.
+fn ts_on_window(inner: &Arc<TsInner>, idx: usize, c: &mut Carrier) {
+    let data = unsafe { c.data() };
+    if c.id != FSS_TIME_ID || data.len() < TW_SIZE {
+        return;
+    }
+    let unit = i32::from_le_bytes(data[TW_OFF_UNIT..TW_OFF_UNIT + 4].try_into().unwrap());
+    let lower = u64::from_le_bytes(data[TW_OFF_LOWER..TW_OFF_LOWER + 8].try_into().unwrap());
+    let upper = u64::from_le_bytes(data[TW_OFF_UPPER..TW_OFF_UPPER + 8].try_into().unwrap());
+
+    let mut st = inner.st.lock().unwrap();
+    let open = upper == TIME_OPEN_UPPER;
+    if !open {
+        st.peers[idx].seen = true;
+        st.peers[idx].last_from_ps = ticks_to_ps(unit, lower);
+        st.peers[idx].upper_ps = ticks_to_ps(unit, upper);
+    } else {
+        st.peers[idx].upper_ps = u64::MAX; // detached: drops out of the min
+        if inner.stop_on_detach {
+            st.stop = true;
+        }
+    }
+    recompute_granted(&mut st, inner.quantum_ps);
+    inner.cv.notify_all();
+}
+
+fn recompute_granted(st: &mut TsState, quantum_ps: u64) {
+    // granted_upper = min over peers that have sent ANY window (real → bounded
+    // upper; open → u64::MAX, which drops out of the min).  If no peer has sent
+    // yet, keep the bootstrap (one quantum past now) so we make initial progress.
+    let mut any = false;
+    let mut lo = u64::MAX;
+    for p in &st.peers {
+        if p.seen || p.upper_ps != 0 {
+            if p.upper_ps < lo {
+                lo = p.upper_ps;
+            }
+            any = true;
+        }
+    }
+    st.granted_upper_ps = if any { lo } else { st.now_ps + quantum_ps };
+}
+
+/// The clock thread: advance `now` toward granted_upper in quantum steps, sending
+/// our window after each step; block at the bound; on stop send open_window +
+/// report skew.
+fn ts_clock_loop(inner: Arc<TsInner>) {
+    let q = inner.quantum_ps;
+    loop {
+        let now = {
+            let mut st = inner.st.lock().unwrap();
+            while !st.stop && st.granted_upper_ps <= st.now_ps {
+                st = inner.cv.wait(st).unwrap();
+            }
+            if st.stop {
+                break;
+            }
+            let next = (st.now_ps + q).min(st.granted_upper_ps);
+            st.now_ps = next;
+            // skew: gap to each active peer's last-known clock
+            let mut worst = st.max_skew_ps;
+            for p in &st.peers {
+                if p.seen && p.upper_ps != u64::MAX {
+                    let gap = next.abs_diff(p.last_from_ps);
+                    if gap > worst {
+                        worst = gap;
+                    }
+                }
+            }
+            st.max_skew_ps = worst;
+            next
+        };
+        ts_send_window_all(&inner, now, now + q);
+    }
+    // Stopped: release every peer with an open_window, then report.
+    {
+        let st = inner.st.lock().unwrap();
+        let now = st.now_ps;
+        drop(st);
+        ts_send_open_all(&inner, now);
+    }
+    ts_report(&inner);
+}
+
+fn ts_pack_window(buf: &mut [u8; TW_SIZE], lower_ps: u64, upper: u64) {
+    buf[TW_OFF_UNIT..TW_OFF_UNIT + 4].copy_from_slice(&TIME_UNIT_PS.to_le_bytes());
+    buf[4..8].copy_from_slice(&0u32.to_le_bytes());
+    buf[TW_OFF_LOWER..TW_OFF_LOWER + 8].copy_from_slice(&lower_ps.to_le_bytes());
+    buf[TW_OFF_UPPER..TW_OFF_UPPER + 8].copy_from_slice(&upper.to_le_bytes());
+}
+
+fn ts_send_one(ep: *mut Endpoint, buf: &mut [u8; TW_SIZE]) {
+    let mut c = Carrier {
+        id: FSS_TIME_ID,
+        data_ptr: buf.as_mut_ptr() as *mut c_void,
+        data_size: TW_SIZE as u64,
+        meta_ptr: std::ptr::null_mut(),
+        meta_size: 0,
+    };
+    unsafe {
+        send_on(ep, &mut c);
+    }
+}
+
+fn ts_send_window_all(inner: &Arc<TsInner>, lower_ps: u64, upper_ps: u64) {
+    // Collect the peer ptrs under the lock, send outside it.
+    let ptrs: Vec<*mut Endpoint> = {
+        let st = inner.st.lock().unwrap();
+        st.peers.iter().map(|p| p.ep.0).collect()
+    };
+    let mut buf = [0u8; TW_SIZE];
+    ts_pack_window(&mut buf, lower_ps, upper_ps);
+    for p in ptrs {
+        ts_send_one(p, &mut buf);
+    }
+}
+
+fn ts_send_open_all(inner: &Arc<TsInner>, now_ps: u64) {
+    let ptrs: Vec<*mut Endpoint> = {
+        let st = inner.st.lock().unwrap();
+        st.peers.iter().map(|p| p.ep.0).collect()
+    };
+    let mut buf = [0u8; TW_SIZE];
+    ts_pack_window(&mut buf, now_ps, TIME_OPEN_UPPER);
+    for p in ptrs {
+        ts_send_one(p, &mut buf);
+    }
+}
+
+fn ts_report(inner: &Arc<TsInner>) {
+    let st = inner.st.lock().unwrap();
+    let any = st.peers.iter().any(|p| p.seen);
+    if !any {
+        return;
+    }
+    let gap_ns = st.max_skew_ps as f64 / 1000.0;
+    let bound_ns = inner.bound_ps as f64 / 1000.0;
+    let verdict = if st.max_skew_ps <= inner.bound_ps { "PASS" } else { "FAIL" };
+    println!(
+        "FSS TIMESYNC {}: max_clock_gap={} ns bound={} ns {}",
+        inner.name, gap_ns, bound_ns, verdict
+    );
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

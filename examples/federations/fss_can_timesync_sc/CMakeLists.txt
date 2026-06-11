@@ -54,3 +54,22 @@ set_tests_properties(fss_can_timesync_sc PROPERTIES
     PASS_REGULAR_EXPRESSION "SC CAN TARGET PASS: rx=16 last_id=0x100 last_b0=15"
     FAIL_REGULAR_EXPRESSION "FSS TIMESYNC.*FAIL"
     TIMEOUT 60)
+
+# Cross-language variant: the SINK is a time-synced RUST device (its own invented
+# clock via fss::TimeSync) instead of the SC one — same driver, same fss/time
+# wiring (ctrl/fss/time/dev ↔ rust-dev/fss/time).  Proves a Rust node honours the
+# time::window protocol against SC peers and stays within the federation bound,
+# and that the Rust sink drives teardown (its detach cascades upstream).
+if(TARGET fss_can_target_paced_rust)
+    add_test(NAME fss_can_timesync_rust_sc
+             COMMAND fss_can_timesync_sc
+                     $<TARGET_FILE:fss_inproc>
+                     $<TARGET_FILE:fss_can_initiator_paced_systemc>
+                     $<TARGET_FILE:fss_can_controller_queued_systemc>
+                     ${FSS_CAN_TARGET_PACED_RUST_LIB})
+    set_tests_properties(fss_can_timesync_rust_sc PROPERTIES
+        PASS_REGULAR_EXPRESSION "RUST CAN TARGET PASS: rx=16 last_id=0x100 last_b0=15"
+        FAIL_REGULAR_EXPRESSION "FSS TIMESYNC.*FAIL"
+        TIMEOUT 60)
+    add_dependencies(fss_can_timesync_sc fss_can_target_paced_rust)
+endif()
