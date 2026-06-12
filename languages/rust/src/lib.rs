@@ -381,6 +381,10 @@ struct TsInner {
     quantum_ps: u64,
     bound_ps: u64,        // skew tolerance (FSS_TIMESYNC_BOUND_NS or quantum)
     stop_on_detach: bool, // a peer detach stops us (relay/source teardown policy)
+    // Per-quantum model work (a producer's pacing / a relay's drain), invoked once
+    // per advanced quantum from the clock loop OFF the state lock with the new
+    // `now` (ps).  None for a pure sink (its receive closure does the work).
+    on_tick: Mutex<Option<Box<dyn FnMut(u64) + Send>>>,
     st: Mutex<TsState>,
     cv: Condvar,
 }
@@ -424,6 +428,7 @@ impl TimeSync {
                 quantum_ps: q,
                 bound_ps: read_bound_ps(q),
                 stop_on_detach: false,
+                on_tick: Mutex::new(None),
                 st: Mutex::new(TsState {
                     now_ps: 0,
                     // bootstrap: free to run to one quantum before any peer window
@@ -445,6 +450,18 @@ impl TimeSync {
         Arc::get_mut(&mut self.inner)
             .expect("call before install")
             .stop_on_detach = true;
+        self
+    }
+
+    /// Register per-quantum model work (a producer's pace+poll, a relay's drain).
+    /// `f` is called once per advanced quantum from the clock thread, OFF the state
+    /// lock, with the new `now` in ps — so it may itself `send_on` (e.g. a poll
+    /// round-trip).  A pure sink omits this (its receive closure does the work).
+    pub fn on_tick<F>(self, f: F) -> TimeSync
+    where
+        F: FnMut(u64) + Send + 'static,
+    {
+        *self.inner.on_tick.lock().unwrap() = Some(Box::new(f));
         self
     }
 
@@ -573,6 +590,10 @@ fn ts_clock_loop(inner: Arc<TsInner>) {
             st.max_skew_ps = worst;
             next
         };
+        // Per-quantum model work (off the state lock; may send_on).
+        if let Some(cb) = inner.on_tick.lock().unwrap().as_mut() {
+            cb(now);
+        }
         ts_send_window_all(&inner, now, now + q);
     }
     // Stopped: release every peer with an open_window, then report.

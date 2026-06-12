@@ -91,6 +91,108 @@ if(TARGET fss_can_target_paced_python)
     add_dependencies(fss_can_timesync_sc fss_can_target_paced_python)
 endif()
 
+# All-Rust variant: paced initiator + queued controller + paced device — all Rust.
+# Proves three Rust nodes time-sync together with no SC kernel in the federation.
+if(TARGET fss_can_initiator_paced_rust AND TARGET fss_can_controller_queued_rust AND TARGET fss_can_target_paced_rust)
+    add_test(NAME fss_can_timesync_rust
+             COMMAND fss_can_timesync_sc
+                     $<TARGET_FILE:fss_inproc>
+                     ${FSS_CAN_INITIATOR_PACED_RUST_LIB}
+                     ${FSS_CAN_CONTROLLER_QUEUED_RUST_LIB}
+                     ${FSS_CAN_TARGET_PACED_RUST_LIB})
+    set_tests_properties(fss_can_timesync_rust PROPERTIES
+        PASS_REGULAR_EXPRESSION "RUST CAN TARGET PASS: rx=16 last_id=0x100 last_b0=15"
+        FAIL_REGULAR_EXPRESSION "FSS TIMESYNC.*FAIL"
+        TIMEOUT 60)
+    add_dependencies(fss_can_timesync_sc fss_can_initiator_paced_rust fss_can_controller_queued_rust)
+endif()
+
+# Mixed variant: a Rust RELAY (the controller) between SC source and SC sink.  The
+# real cross-language test of the multi-peer "anding" outside SC — the Rust
+# controller has TWO fss/time peers (SC initiator + SC device) and forwards
+# can::frames between SC nodes.  Oracle is the SC device.
+if(TARGET fss_can_controller_queued_rust)
+    add_test(NAME fss_can_timesync_rust_relay_sc
+             COMMAND fss_can_timesync_sc
+                     $<TARGET_FILE:fss_inproc>
+                     $<TARGET_FILE:fss_can_initiator_paced_systemc>
+                     ${FSS_CAN_CONTROLLER_QUEUED_RUST_LIB}
+                     $<TARGET_FILE:fss_can_target_paced_systemc>)
+    set_tests_properties(fss_can_timesync_rust_relay_sc PROPERTIES
+        PASS_REGULAR_EXPRESSION "SC CAN TARGET PASS: rx=16 last_id=0x100 last_b0=15"
+        FAIL_REGULAR_EXPRESSION "FSS TIMESYNC.*FAIL"
+        TIMEOUT 60)
+    add_dependencies(fss_can_timesync_sc fss_can_controller_queued_rust)
+endif()
+
+# Mixed variant: a Rust SOURCE (the paced initiator) driving an SC relay + SC sink.
+# Proves a Rust producer paces + back-pressures (Status readback) against an SC
+# controller over the flat-TLM round-trip, and time-syncs as the upstream peer.
+if(TARGET fss_can_initiator_paced_rust)
+    add_test(NAME fss_can_timesync_rust_src_sc
+             COMMAND fss_can_timesync_sc
+                     $<TARGET_FILE:fss_inproc>
+                     ${FSS_CAN_INITIATOR_PACED_RUST_LIB}
+                     $<TARGET_FILE:fss_can_controller_queued_systemc>
+                     $<TARGET_FILE:fss_can_target_paced_systemc>)
+    set_tests_properties(fss_can_timesync_rust_src_sc PROPERTIES
+        PASS_REGULAR_EXPRESSION "SC CAN TARGET PASS: rx=16 last_id=0x100 last_b0=15"
+        FAIL_REGULAR_EXPRESSION "FSS TIMESYNC.*FAIL"
+        TIMEOUT 60)
+    add_dependencies(fss_can_timesync_sc fss_can_initiator_paced_rust)
+endif()
+
+# All-Python variant: paced initiator + queued controller + paced device — all Python.
+# Proves three Python nodes (each with an invented clock in the loader) time-sync
+# together with no SC kernel in the federation.
+if(TARGET fss_can_initiator_paced_python AND TARGET fss_can_controller_queued_python AND TARGET fss_can_target_paced_python)
+    add_test(NAME fss_can_timesync_python
+             COMMAND fss_can_timesync_sc
+                     $<TARGET_FILE:fss_inproc>
+                     $<TARGET_FILE:fss_can_initiator_paced_python>
+                     $<TARGET_FILE:fss_can_controller_queued_python>
+                     $<TARGET_FILE:fss_can_target_paced_python>)
+    set_tests_properties(fss_can_timesync_python PROPERTIES
+        PASS_REGULAR_EXPRESSION "PYTHON CAN TARGET PASS: rx=16 last_id=0x100 last_b0=15"
+        FAIL_REGULAR_EXPRESSION "FSS TIMESYNC.*FAIL"
+        TIMEOUT 60)
+    add_dependencies(fss_can_timesync_sc fss_can_initiator_paced_python fss_can_controller_queued_python)
+endif()
+
+# Mixed variant: a Python RELAY (the queued controller) between SC source and SC sink.
+# Proves a Python controller answers SC initiator READ polls (free-space back-pressure)
+# and forwards can::frames between SC nodes under time-sync.  Oracle is the SC device.
+if(TARGET fss_can_controller_queued_python)
+    add_test(NAME fss_can_timesync_python_relay_sc
+             COMMAND fss_can_timesync_sc
+                     $<TARGET_FILE:fss_inproc>
+                     $<TARGET_FILE:fss_can_initiator_paced_systemc>
+                     $<TARGET_FILE:fss_can_controller_queued_python>
+                     $<TARGET_FILE:fss_can_target_paced_systemc>)
+    set_tests_properties(fss_can_timesync_python_relay_sc PROPERTIES
+        PASS_REGULAR_EXPRESSION "SC CAN TARGET PASS: rx=16 last_id=0x100 last_b0=15"
+        FAIL_REGULAR_EXPRESSION "FSS TIMESYNC.*FAIL"
+        TIMEOUT 60)
+    add_dependencies(fss_can_timesync_sc fss_can_controller_queued_python)
+endif()
+
+# Mixed variant: a Python SOURCE (the paced initiator) driving an SC relay + SC sink.
+# Proves a Python producer paces correctly against an SC controller and time-syncs
+# as the upstream peer.  Oracle is the SC device.
+if(TARGET fss_can_initiator_paced_python)
+    add_test(NAME fss_can_timesync_python_src_sc
+             COMMAND fss_can_timesync_sc
+                     $<TARGET_FILE:fss_inproc>
+                     $<TARGET_FILE:fss_can_initiator_paced_python>
+                     $<TARGET_FILE:fss_can_controller_queued_systemc>
+                     $<TARGET_FILE:fss_can_target_paced_systemc>)
+    set_tests_properties(fss_can_timesync_python_src_sc PROPERTIES
+        PASS_REGULAR_EXPRESSION "SC CAN TARGET PASS: rx=16 last_id=0x100 last_b0=15"
+        FAIL_REGULAR_EXPRESSION "FSS TIMESYNC.*FAIL"
+        TIMEOUT 60)
+    add_dependencies(fss_can_timesync_sc fss_can_initiator_paced_python)
+endif()
+
 # Cross-language variant: the SINK is a time-synced FMI device — its clock thread
 # steps the can_target FMU with a CAPPED dt (the FMU step clamp) to honour the
 # window.  Same driver + fss/time wiring.  Proves FMI honours the window vs SC.
@@ -106,4 +208,52 @@ if(TARGET fss_can_target_paced_fmi)
         FAIL_REGULAR_EXPRESSION "FSS TIMESYNC.*FAIL"
         TIMEOUT 60)
     add_dependencies(fss_can_timesync_sc fss_can_target_paced_fmi)
+endif()
+
+# All-FMI variant: FMI paced initiator + FMI queued controller + FMI paced device.
+# Proves three FMI nodes time-sync with no SC/Rust/Python in the federation.
+if(TARGET fss_can_initiator_paced_fmi AND TARGET fss_can_controller_queued_fmi AND TARGET fss_can_target_paced_fmi)
+    add_test(NAME fss_can_timesync_fmi
+             COMMAND fss_can_timesync_sc
+                     $<TARGET_FILE:fss_inproc>
+                     $<TARGET_FILE:fss_can_initiator_paced_fmi>
+                     $<TARGET_FILE:fss_can_controller_queued_fmi>
+                     $<TARGET_FILE:fss_can_target_paced_fmi>)
+    set_tests_properties(fss_can_timesync_fmi PROPERTIES
+        PASS_REGULAR_EXPRESSION "FMI CAN TARGET PASS: rx=16 last_id=0x100 last_b0=15"
+        FAIL_REGULAR_EXPRESSION "FSS TIMESYNC.*FAIL"
+        TIMEOUT 60)
+    add_dependencies(fss_can_timesync_sc fss_can_initiator_paced_fmi fss_can_controller_queued_fmi)
+endif()
+
+# Mixed: FMI queued controller as relay between SC initiator + SC device.
+# Proves the FMI relay answers SC READ polls and forwards can::frames under time-sync.
+if(TARGET fss_can_controller_queued_fmi)
+    add_test(NAME fss_can_timesync_fmi_relay_sc
+             COMMAND fss_can_timesync_sc
+                     $<TARGET_FILE:fss_inproc>
+                     $<TARGET_FILE:fss_can_initiator_paced_systemc>
+                     $<TARGET_FILE:fss_can_controller_queued_fmi>
+                     $<TARGET_FILE:fss_can_target_paced_systemc>)
+    set_tests_properties(fss_can_timesync_fmi_relay_sc PROPERTIES
+        PASS_REGULAR_EXPRESSION "SC CAN TARGET PASS: rx=16 last_id=0x100 last_b0=15"
+        FAIL_REGULAR_EXPRESSION "FSS TIMESYNC.*FAIL"
+        TIMEOUT 60)
+    add_dependencies(fss_can_timesync_sc fss_can_controller_queued_fmi)
+endif()
+
+# Mixed: FMI paced initiator as source driving SC queued controller + SC device.
+# Proves an FMI source paces correctly against an SC controller under time-sync.
+if(TARGET fss_can_initiator_paced_fmi)
+    add_test(NAME fss_can_timesync_fmi_src_sc
+             COMMAND fss_can_timesync_sc
+                     $<TARGET_FILE:fss_inproc>
+                     $<TARGET_FILE:fss_can_initiator_paced_fmi>
+                     $<TARGET_FILE:fss_can_controller_queued_systemc>
+                     $<TARGET_FILE:fss_can_target_paced_systemc>)
+    set_tests_properties(fss_can_timesync_fmi_src_sc PROPERTIES
+        PASS_REGULAR_EXPRESSION "SC CAN TARGET PASS: rx=16 last_id=0x100 last_b0=15"
+        FAIL_REGULAR_EXPRESSION "FSS TIMESYNC.*FAIL"
+        TIMEOUT 60)
+    add_dependencies(fss_can_timesync_sc fss_can_initiator_paced_fmi)
 endif()

@@ -21,6 +21,8 @@ add_subdirectory(fss_can_target_python)
 add_subdirectory(fss_can_initiator_python)   # CAN initiator (sends N flat-TLM TX-writes)
 add_subdirectory(fss_can_controller_python)  # CAN controller (flat-TLM -> derive -> can::frame)
 add_subdirectory(fss_can_target_paced_python) # time-sync bench: Python device w/ invented clock
+add_subdirectory(fss_can_initiator_paced_python)    # time-sync bench: paced Python initiator
+add_subdirectory(fss_can_controller_queued_python)  # time-sync bench: bounded-FIFO draining Python controller
 
 # SystemC artefacts: wrap the example-models SystemC TLM building blocks.
 if(FSS_FETCH_SYSTEMC OR TARGET systemc)
@@ -45,6 +47,8 @@ if(CARGO_EXE)
     add_subdirectory(fss_can_initiator_rust)    # CAN initiator (sends N flat-TLM TX-writes)
     add_subdirectory(fss_can_controller_rust)   # CAN controller (flat-TLM -> derive -> can::frame)
     add_subdirectory(fss_can_target_paced_rust) # time-sync bench: Rust device w/ invented clock
+    add_subdirectory(fss_can_initiator_paced_rust)   # time-sync bench: paced/polling Rust initiator
+    add_subdirectory(fss_can_controller_queued_rust) # time-sync bench: bounded-FIFO draining Rust controller
 else()
     message(STATUS "examples/fss-artefacts/fss_can_{target,initiator,controller}_rust skipped — cargo not found")
 endif()
@@ -57,6 +61,8 @@ if(FMI_HEADERS_DIR AND FMI_LS_BUS_HEADERS_DIR)
     add_subdirectory(fss_can_initiator_fmi)    # CAN initiator (FMU CanTransmit -> flat-TLM TX-write)
     add_subdirectory(fss_can_controller_fmi)   # CAN controller (TLM tx -> FMU step -> can::frame)
     add_subdirectory(fss_can_target_paced_fmi) # time-sync bench: FMI device w/ FMU step-clamp
+    add_subdirectory(fss_can_initiator_paced_fmi)    # time-sync bench: paced FMI initiator (source-role)
+    add_subdirectory(fss_can_controller_queued_fmi)  # time-sync bench: queued FMI relay (N-peer clock)
 else()
     message(STATUS "examples/fss-artefacts/fss_can_{target,initiator,controller}_fmi skipped — set FSS_FETCH_FMI=ON (needs FMI 3.0 + LS-BUS headers)")
 endif()

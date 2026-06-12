@@ -1,0 +1,36 @@
+# fss_can_initiator_paced_fmi — time-synced FMI CAN source (wraps can_initiator FMU).
+# The clock thread paces emission to the federation quantum (source-role flavour:
+# no FMU step clamp — the FMU is driven at its natural FMU_STEP_SIZE, decoupled
+# from now_ps).  stop_on_detach = true so a downstream detach cascades upstream.
+
+if(NOT (FMI_HEADERS_DIR AND FMI_LS_BUS_HEADERS_DIR))
+    message(STATUS "examples/fss_can_initiator_paced_fmi: skipped — FMI headers not available")
+    return()
+endif()
+if(NOT TARGET fss-fmi)
+    message(STATUS "examples/fss_can_initiator_paced_fmi: skipped — fss-fmi not built (languages/fmi)")
+    return()
+endif()
+if(NOT FSS_TLM_ID_HEADER_AVAILABLE OR NOT TARGET fss-known-carrier-tlm)
+    message(STATUS "examples/fss_can_initiator_paced_fmi: skipped — TLM carrier header not generated")
+    return()
+endif()
+
+find_package(Threads REQUIRED)
+
+add_library(fss_can_initiator_paced_fmi MODULE can_fmi_tx_paced.c)
+set_target_properties(fss_can_initiator_paced_fmi PROPERTIES
+    PREFIX ""
+    OUTPUT_NAME fss_can_initiator_paced_fmi
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON)
+target_include_directories(fss_can_initiator_paced_fmi PRIVATE ${FMI_LS_BUS_HEADERS_DIR})
+target_link_libraries(fss_can_initiator_paced_fmi PRIVATE
+    fss-fmi
+    fss-known-carrier-tlm
+    fss-lang-c-meta
+    fss-abi
+    Threads::Threads)
+target_compile_definitions(fss_can_initiator_paced_fmi PRIVATE
+    FSS_FMU_PATH="$<TARGET_FILE:can_initiator>")
+add_dependencies(fss_can_initiator_paced_fmi can_initiator fss-tlm-id-gen)

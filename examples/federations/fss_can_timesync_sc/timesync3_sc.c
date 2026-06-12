@@ -67,8 +67,12 @@ int main(int argc, char *argv[])
      * stale when our kernel re-reports) — a small CONSTANT, worst ~8 quanta over
      * 30 runs, NOT growing with run length.  Allow 16 µs to assert BOUNDED, not
      * runaway.  Set in-process before the artefacts are dlopen'd so each binding
-     * reads it.  (The 2-node bench leaves it unset → strict 1-quantum.) */
-    setenv("FSS_TIMESYNC_BOUND_NS", "16000", 1);
+     * reads it.  (The 2-node bench leaves it unset → strict 1-quantum.)  32 µs
+     * (not 16): a cross-language relay (e.g. a Python controller whose clock
+     * thread starts under GIL + pthread latency) shows a larger STARTUP window-
+     * delivery transient — still a bounded CONSTANT at low t, ~2× the all-SC
+     * worst, far below the ~160 µs run span that a runaway would reach. */
+    setenv("FSS_TIMESYNC_BOUND_NS", "32000", 1);
 
     fss_transport_t *t1 = create(NULL);   /* hop1: init <-> ctrl */
     fss_transport_t *t2 = create(NULL);   /* hop2: ctrl <-> dev  */

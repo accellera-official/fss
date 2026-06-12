@@ -83,6 +83,8 @@ struct py_node {
     PyObject      *obj;        /* the python model instance      */
     int            has_start;
     int            has_done;   /* model exposes done() (sink completion) */
+    int            has_tick;   /* model exposes tick(now_ps) (producer/relay pacing) */
+    int            stop_on_detach; /* a peer detach stops us (source/relay teardown) */
     char           name[EP_NAME_CAP];
 
     /* --- time-sync: a windowed invented clock (engaged only if fss/time bound) -- */
@@ -166,10 +168,18 @@ static int py_receive(void *self, fss_carrier_t *c)
 
     PyGILState_STATE gil = PyGILState_Ensure();
     int rc = FSS_SEND_NO_RECEIVER;
-    PyObject *res = PyObject_CallMethod(n->obj, "receive", "Ky#",
-                                        (unsigned long long)c->id,
-                                        (const char *)c->data_ptr,
-                                        (Py_ssize_t)c->data_size);
+    /* Hand the model a WRITABLE memoryview over the carrier buffer (not a bytes
+     * copy): in-proc this IS the producer's flat gp, so a round-trip target can
+     * write a response back — e.g. txn::Status=Ok for a poll/ack (the analogue of
+     * the Rust controller's c.data_mut()).  Read-only models are unaffected
+     * (struct.unpack_from / len / indexing all accept a memoryview).  The view is
+     * valid only for this call; the model must not retain it. */
+    PyObject *mv = PyMemoryView_FromMemory((char *)c->data_ptr,
+                                           (Py_ssize_t)c->data_size, PyBUF_WRITE);
+    PyObject *res = mv ? PyObject_CallMethod(n->obj, "receive", "KO",
+                                             (unsigned long long)c->id, mv)
+                       : NULL;
+    Py_XDECREF(mv);
     if (res) {
         if (PyLong_Check(res))      rc = (int)PyLong_AsLong(res);
         else if (res == Py_None)    rc = FSS_SEND_OK;
@@ -335,6 +345,7 @@ static int time_receive(void *self, fss_carrier_t *c)
         n->peer_upper[idx]     = ts_to_ps(unit, upper);
     } else {
         n->peer_upper[idx] = UINT64_MAX;   /* detached: drops out of the min */
+        if (n->stop_on_detach) n->ts_stop = 1; /* source/relay teardown cascade */
     }
     ts_recompute_granted(n);
     pthread_cond_broadcast(&n->ts_cv);
@@ -356,6 +367,30 @@ static void ts_send(py_node *n, int idx, uint64_t lower_ps, uint64_t upper)
     fss_carrier_t c; memset(&c, 0, sizeof(c));
     c.id = FSS_TIME_ID; c.data_ptr = buf; c.data_size = TW_SIZE;
     ep->send(ep->send_ctx, &c);
+}
+
+/* Per-quantum model work (a producer's pacing, a relay's drain): call the model's
+ * tick(now_ps) under the GIL and send each (out_name,id,data,meta) spec it yields.
+ * The analogue of an SC SC_THREAD's wait()-paced body / the Rust on_tick hook. */
+static void ts_model_tick(py_node *n, uint64_t now_ps)
+{
+    if (!n->has_tick || !n->obj) return;
+    PyGILState_STATE gil = PyGILState_Ensure();
+    PyObject *seq = PyObject_CallMethod(n->obj, "tick", "K", (unsigned long long)now_ps);
+    if (seq) {
+        PyObject *it = PyObject_GetIter(seq);
+        if (it) {
+            PyObject *spec;
+            while ((spec = PyIter_Next(it)) != NULL) {
+                send_spec(n, spec);   /* releases the GIL across each outbound send */
+                Py_DECREF(spec);
+            }
+            Py_DECREF(it);
+        }
+        Py_DECREF(seq);
+    }
+    if (PyErr_Occurred()) PyErr_Print();
+    PyGILState_Release(gil);
 }
 
 /* The clock thread: advance now toward granted_upper in quantum steps, sending
@@ -381,6 +416,7 @@ static void *ts_clock_thread(void *arg)
             }
         }
         pthread_mutex_unlock(&n->ts_mu);
+        ts_model_tick(n, now);   /* producer/relay acts for this quantum */
         for (int i = 0; i < n->n_time; ++i) ts_send(n, i, now, now + q);
     }
     /* Stopped: release every peer (open_window) + report skew. */
@@ -450,6 +486,10 @@ FSS_EXPORT fss_node_t *fss_create(fss_transport_t *transport, const char *name)
     n->obj       = obj;
     n->has_start = PyObject_HasAttrString(obj, "start");
     n->has_done  = PyObject_HasAttrString(obj, "done");
+    /* A model with tick() is a producer/relay: it acts each quantum and tears down
+     * when a timing peer detaches (a sink instead has done() and stops itself). */
+    n->has_tick  = PyObject_HasAttrString(obj, "tick");
+    n->stop_on_detach = n->has_tick;
     load_endpoints(n);
     PyGILState_Release(gil);
 
