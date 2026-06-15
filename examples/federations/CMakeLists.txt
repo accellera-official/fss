@@ -68,23 +68,10 @@ else()
     message(STATUS "examples/federations/fss_tlm_over_shm skipped — needs fss_shm + fss_inproc + fss_spi_memory_systemc")
 endif()
 
-# Rust artefact federation: C host -> inproc -> Rust CAN target.
-add_subdirectory(fss_can_inproc_to_rust)
-
-# SystemC artefact federation: C host -> inproc -> SystemC CAN target (verifies
-# the SC CAN device + the binding's inline-txn::Data mapping).
-add_subdirectory(fss_can_inproc_to_systemc)
-
-# Faithful all-SystemC CAN chain: initiator -(TLM)-> controller -(can::frame)->
-# device, proving the controller's derive + the live-gp fast path.
-add_subdirectory(fss_can_chain_sc)
-
-# All-SystemC CAN time-sync bench: paced initiator + queued controller (both
-# free-running) with fss/time bound both ways — exchanges time windows.
-add_subdirectory(fss_can_timesync_sc)
-
-# Python receiver federation: forked sender -> SHM -> Python CAN target.
-add_subdirectory(fss_can_shm_to_python)
+# The CAN federation/bench tests (inproc_to_*, chain_sc, timesync_sc,
+# shm_to_python) were retired once the time-synced + config-driven
+# examples/platforms/can_bus matrix (576 cells) subsumed their coverage; the
+# plain CAN models they drove were removed with them.
 
 # 3-node chain: initiator -> controller (bridge) -> memory.
 if(TARGET fss_simple_initiator_systemc AND TARGET fss_spi_controller_systemc AND TARGET fss_spi_memory_systemc)

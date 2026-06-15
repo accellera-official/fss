@@ -29,3 +29,6 @@ old/
 .cache/
 2026-*.txt
 SESSION_SUMMARY_*.md
+
+# ctest scratch output
+Testing/

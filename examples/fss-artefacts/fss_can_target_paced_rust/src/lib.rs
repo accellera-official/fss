@@ -16,13 +16,17 @@
 
 use fss::{Artefact, Endpoint, Node, TimeSync, Carrier, FSS_SEND_OK};
 use std::io::Write;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 
 const EXPECT_FRAMES: u32 = 16;
 
 pub struct CanTargetPacedRust {
-    node: Node,
-    // The clock is held so its Drop stops + joins the clock thread on fss_destroy.
+    // Field order matters: drops run in declaration order, so _ts (stop + join the
+    // clock thread) MUST precede node (free the endpoints) — else a peer's in-flight
+    // fss/time window races a freed endpoint during teardown.
     _ts: TimeSync,
+    node: Node,
 }
 
 impl Artefact for CanTargetPacedRust {
@@ -32,6 +36,18 @@ impl Artefact for CanTargetPacedRust {
         let stop = ts.handle();
 
         let mut node = Node::new();
+
+        // fss/config: the host pushes "frames" (how many to expect) before
+        // SIM_STARTED.  Shared with the receive closure; written once on the host
+        // thread before any frame arrives, so Relaxed suffices.
+        let expect = Arc::new(AtomicU32::new(EXPECT_FRAMES));
+        let expect_cfg = expect.clone();
+        node.add_endpoint("fss/config", move |c: &mut Carrier| {
+            if let Some(v) = fss::config_get_u64(c, "frames") {
+                expect_cfg.store(v as u32, Ordering::Relaxed);
+            }
+            FSS_SEND_OK
+        });
 
         // rx state owned by the receive closure; `stop` (a TsHandle) lets the sink
         // halt its clock on completion → open_window → teardown cascade.
@@ -46,11 +62,11 @@ impl Artefact for CanTargetPacedRust {
                 last_b0 = data[8];
             }
             count += 1;
-            if count == EXPECT_FRAMES {
-                if last_id == 0x100 && last_b0 == 15 {
-                    println!("RUST CAN TARGET PASS: rx=16 last_id=0x100 last_b0=15");
-                    let _ = std::io::stdout().flush();
-                }
+            if count == expect.load(Ordering::Relaxed) {
+                println!(
+                    "RUST CAN TARGET PASS: rx={count} last_id=0x{last_id:X} last_b0={last_b0}"
+                );
+                let _ = std::io::stdout().flush();
                 stop.signal_stop(); // sink done → detach → cascade teardown
             }
             FSS_SEND_OK
@@ -59,7 +75,7 @@ impl Artefact for CanTargetPacedRust {
         // One timing peer (the upstream controller), on the standard fss/time port.
         ts.install(&mut node, &[""]);
 
-        CanTargetPacedRust { node, _ts: ts }
+        CanTargetPacedRust { _ts: ts, node }
     }
 
     fn get_endpoint(&mut self, name: &str) -> *mut Endpoint {

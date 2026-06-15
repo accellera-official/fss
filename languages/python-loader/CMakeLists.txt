@@ -17,5 +17,12 @@ find_package(Threads REQUIRED)
 add_library(fss-python-loader INTERFACE)
 target_link_libraries(fss-python-loader INTERFACE fss-abi Python3::Python Threads::Threads)
 
+# The loader applies config::param_request on fss/config — it needs the generated
+# fss/core_protocols/config.h (FSS_CONFIG_ID).  Propagate the include dir +
+# generation dependency to every python artefact that compiles the loader source.
+if(TARGET fss-config-id)
+    target_link_libraries(fss-python-loader INTERFACE fss-config-id)
+endif()
+
 # Signal availability to consumers (the per-model python artefacts).
 set(FSS_PYTHON_LOADER_AVAILABLE ON CACHE INTERNAL "python-loader is buildable")

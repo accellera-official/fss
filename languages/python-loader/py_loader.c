@@ -32,11 +32,13 @@
  */
 #include "fss/artefact_abi.h"
 #include "fss/endpoint.h"
+#include "fss/core_protocols/config.h"   /* generated: FSS_CONFIG_ID */
 
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 
 #include <pthread.h>
+#include <time.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -80,9 +82,11 @@ struct py_node {
     int            is_out[MAX_EP];
     int            n_eps;
     fss_endpoint_t sim;        /* standard fss/sim control port */
+    fss_endpoint_t config;     /* standard fss/config control port */
     PyObject      *obj;        /* the python model instance      */
     int            has_start;
     int            has_done;   /* model exposes done() (sink completion) */
+    int            has_config; /* model exposes config(json_str) */
     int            has_tick;   /* model exposes tick(now_ps) (producer/relay pacing) */
     int            stop_on_detach; /* a peer detach stops us (source/relay teardown) */
     char           name[EP_NAME_CAP];
@@ -202,6 +206,27 @@ static int py_receive(void *self, fss_carrier_t *c)
     return rc;
 }
 
+/* fss/config: JSON form pushed before SIM_STARTED (host thread, pre-clock — no
+ * race with tick()).  Carrier layout (param_request.jsonnet): OpCode u32@0,
+ * ParamName(char*)@8, ParamValue 40B@16, Status u32@56.  The host puts a JSON
+ * C-string in ParamValue ("frames"/"period_us"); hand it to the model's optional
+ * config(json_str) hook, which parses the keys it understands.  Runs on the host
+ * thread — acquire the GIL to call into Python. */
+static int config_receive(void *self, fss_carrier_t *c)
+{
+    py_node *n = (py_node *)self;
+    if (!c || c->id != FSS_CONFIG_ID || !c->data_ptr) return FSS_SEND_NO_RECEIVER;
+    if (n->obj && n->has_config) {
+        const char *json = (const char *)c->data_ptr + 16;   /* ParamValue@16 */
+        PyGILState_STATE gil = PyGILState_Ensure();
+        PyObject *res = PyObject_CallMethod(n->obj, "config", "s", json);
+        if (res) Py_DECREF(res); else PyErr_Print();
+        PyGILState_Release(gil);
+    }
+    int32_t st = 0; memcpy((char *)c->data_ptr + 56, &st, 4);   /* Status = Ok */
+    return FSS_SEND_OK;
+}
+
 /* fss/sim: on Started, fire the model's start() and send each spec it yields.
  * (Other lifecycle codes are accepted and ignored.) */
 static int sim_receive(void *self, fss_carrier_t *c)
@@ -311,18 +336,26 @@ static uint64_t ts_to_ps(int32_t unit, uint64_t value)
     return value / 1000u;   /* unit 0 = femtoseconds */
 }
 
-/* granted_upper = min over peers that have sent ANY window (open → MAX, drops out
- * of the min); none yet → bootstrap one quantum past now.  Call under ts_mu. */
+/* granted_upper = min over ALL configured peers (SC "anding": every peer must
+ * grant).  A peer caps the clock by: seen → its Upper; detached (Upper=MAX) →
+ * drops out of the min; UNSEEN (not yet joined) → the bootstrap ceiling (one
+ * quantum of absolute time) — we take the single step needed to emit our first
+ * window but MUST NOT advance past it until the peer joins, so the federation
+ * never races ahead of (laps) a late wall-clock joiner (e.g. a cross-process
+ * initiator started after a connect/settle delay; without this the rest of the
+ * federation runs to teardown before the joiner delivers a frame).  Under ts_mu. */
 static void ts_recompute_granted(py_node *n)
 {
-    int any = 0; uint64_t lo = UINT64_MAX;
+    if (n->n_time <= 0) { n->granted_upper_ps = n->now_ps + TIME_QUANTUM_PS; return; }
+    uint64_t lo = UINT64_MAX;
     for (int i = 0; i < n->n_time; ++i) {
-        if (n->peer_seen[i] || n->peer_upper[i] != 0) {
-            if (n->peer_upper[i] < lo) lo = n->peer_upper[i];
-            any = 1;
-        }
+        uint64_t cap;
+        if (n->peer_seen[i])                       cap = n->peer_upper[i];       /* real, or MAX once detached */
+        else if (n->peer_upper[i] == UINT64_MAX)   cap = UINT64_MAX;             /* detached unseen → drops out */
+        else                                       cap = TIME_QUANTUM_PS;        /* unseen & live → hold */
+        if (cap < lo) lo = cap;
     }
-    n->granted_upper_ps = any ? lo : n->now_ps + TIME_QUANTUM_PS;
+    n->granted_upper_ps = lo;
 }
 
 /* Inbound on an fss/time port: fold peer idx's window into the conjunction. */
@@ -354,10 +387,10 @@ static int time_receive(void *self, fss_carrier_t *c)
 }
 
 /* Send a time::window {lower_ps, upper} to peer idx (upper==MAX → open). */
-static void ts_send(py_node *n, int idx, uint64_t lower_ps, uint64_t upper)
+static int ts_send(py_node *n, int idx, uint64_t lower_ps, uint64_t upper)
 {
     fss_endpoint_t *ep = &n->time_eps[idx];
-    if (!ep->send) return;
+    if (!ep->send) return FSS_SEND_OK;
     uint8_t buf[TW_SIZE];
     int32_t unit = TIME_UNIT_PS; uint32_t pad = 0;
     memcpy(buf + 0,  &unit,     4);
@@ -366,7 +399,26 @@ static void ts_send(py_node *n, int idx, uint64_t lower_ps, uint64_t upper)
     memcpy(buf + 16, &upper,    8);
     fss_carrier_t c; memset(&c, 0, sizeof(c));
     c.id = FSS_TIME_ID; c.data_ptr = buf; c.data_size = TW_SIZE;
-    ep->send(ep->send_ctx, &c);
+    return ep->send(ep->send_ctx, &c);
+}
+
+/* Readiness barrier: fss/time is a reliable round-trip — ts_send returns
+ * FSS_SEND_OK only once that peer's receiver is matched and has taken the
+ * window.  Confirm each peer's first window before advancing, so a window lost
+ * to transport-discovery latency (zenoh query/reply not yet matched at startup)
+ * can't strand us blocked at our bound forever.  Thereafter windows are
+ * fire-and-forget. */
+static void ts_confirm(py_node *n)
+{
+    for (int i = 0; i < n->n_time; ++i) {
+        while (ts_send(n, i, 0, TIME_QUANTUM_PS) != FSS_SEND_OK) {
+            pthread_mutex_lock(&n->ts_mu);
+            int stop = n->ts_stop;
+            pthread_mutex_unlock(&n->ts_mu);
+            if (stop) return;
+            struct timespec ts = { 0, 2 * 1000000L }; nanosleep(&ts, NULL);
+        }
+    }
 }
 
 /* Per-quantum model work (a producer's pacing, a relay's drain): call the model's
@@ -399,9 +451,12 @@ static void *ts_clock_thread(void *arg)
 {
     py_node *n = (py_node *)arg;
     const uint64_t q = TIME_QUANTUM_PS;
+    ts_confirm(n);   /* readiness barrier: prove the channel(s) live before advancing */
     for (;;) {
         uint64_t now;
         pthread_mutex_lock(&n->ts_mu);
+        /* Channels confirmed live: a plain wait suffices — a peer's window WILL
+         * arrive and broadcast ts_cv. */
         while (!n->ts_stop && n->granted_upper_ps <= n->now_ps)
             pthread_cond_wait(&n->ts_cv, &n->ts_mu);
         if (n->ts_stop) { pthread_mutex_unlock(&n->ts_mu); break; }
@@ -486,6 +541,7 @@ FSS_EXPORT fss_node_t *fss_create(fss_transport_t *transport, const char *name)
     n->obj       = obj;
     n->has_start = PyObject_HasAttrString(obj, "start");
     n->has_done  = PyObject_HasAttrString(obj, "done");
+    n->has_config = PyObject_HasAttrString(obj, "config");
     /* A model with tick() is a producer/relay: it acts each quantum and tears down
      * when a timing peer detaches (a sink instead has done() and stops itself). */
     n->has_tick  = PyObject_HasAttrString(obj, "tick");
@@ -503,6 +559,8 @@ FSS_EXPORT fss_node_t *fss_create(fss_transport_t *transport, const char *name)
     }
     n->sim.self    = n;
     n->sim.receive = sim_receive;
+    n->config.self    = n;
+    n->config.receive = config_receive;
     return (fss_node_t *)n;
 }
 
@@ -510,6 +568,7 @@ FSS_EXPORT fss_endpoint_t *fss_get_endpoint(fss_node_t *node, const char *endpoi
 {
     py_node *n = (py_node *)node;
     if (strcmp(endpoint_name, "fss/sim") == 0) return &n->sim;
+    if (strcmp(endpoint_name, "fss/config") == 0) return &n->config;
     /* Any "fss/time"-prefixed name is a timing-peer port (the loader's invented
      * clock); "fss/time" = peer 0, "fss/time/<tag>" = further peers.  Allocating
      * one arms the clock thread (started on fss/sim Started). */

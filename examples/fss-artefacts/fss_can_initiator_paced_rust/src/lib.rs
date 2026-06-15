@@ -11,6 +11,8 @@
 
 use fss::{Artefact, Carrier, Endpoint, Node, TimeSync};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 
 #[allow(dead_code, non_upper_case_globals)]
 mod tlm {
@@ -28,8 +30,12 @@ struct SendPtr(*mut Endpoint);
 unsafe impl Send for SendPtr {}
 
 pub struct CanInitiatorPacedRust {
-    node: Node,
+    // Field order matters: Rust drops fields in declaration order, and fss_destroy
+    // drops this struct.  _ts MUST drop before node so the clock thread is stopped
+    // and joined BEFORE the endpoints it (and peers) deliver into are freed —
+    // otherwise a peer's in-flight fss/time window races a freed endpoint.
     _ts: TimeSync,
+    node: Node,
 }
 
 impl Artefact for CanInitiatorPacedRust {
@@ -39,15 +45,28 @@ impl Artefact for CanInitiatorPacedRust {
         node.add_outbound("socket");
         let socket = SendPtr(node.endpoint_ptr("socket"));
 
+        // fss/config: the host pushes "frames" before SIM_STARTED.  Shared with the
+        // clock thread's on_tick producer; written once on the host thread before
+        // the clock starts, so Relaxed ordering suffices.
+        let frames = Arc::new(AtomicU32::new(FRAMES));
+        let frames_cfg = frames.clone();
+        node.add_endpoint("fss/config", move |c: &mut Carrier| {
+            if let Some(v) = fss::config_get_u64(c, "frames") {
+                frames_cfg.store(v as u32, Ordering::Relaxed);
+            }
+            fss::FSS_SEND_OK
+        });
+
         let ts = TimeSync::new(nm)
             .stop_on_peer_detach() // controller detach → we stop → cascade
             .on_tick({
                 // `sent` is owned by this FnMut (the clock thread is its sole
                 // caller); the socket ptr is captured as usize so the closure is Send.
                 let socket = socket.0 as usize;
+                let frames = frames.clone();
                 let mut sent: u32 = 0;
                 move |_now_ps: u64| {
-                    if sent >= FRAMES {
+                    if sent >= frames.load(Ordering::Relaxed) {
                         return; // idle — keep clock alive until peer detaches
                     }
                     let i = sent;
@@ -100,7 +119,7 @@ impl Artefact for CanInitiatorPacedRust {
         // One timing peer: the downstream controller on fss/time.
         ts.install(&mut node, &[""]);
 
-        CanInitiatorPacedRust { node, _ts: ts }
+        CanInitiatorPacedRust { _ts: ts, node }
     }
 
     fn get_endpoint(&mut self, name: &str) -> *mut Endpoint {

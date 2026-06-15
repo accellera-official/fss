@@ -15,6 +15,10 @@ if(NOT FSS_TLM_ID_HEADER_AVAILABLE OR NOT TARGET fss-known-carrier-tlm)
     message(STATUS "examples/fss_can_initiator_paced_fmi: skipped — TLM carrier header not generated")
     return()
 endif()
+if(NOT FSS_CONFIG_ID_HEADER_AVAILABLE OR NOT TARGET fss-config-id)
+    message(STATUS "examples/fss_can_initiator_paced_fmi: skipped — FSS_CONFIG_ID header not generated")
+    return()
+endif()
 
 find_package(Threads REQUIRED)
 
@@ -29,8 +33,9 @@ target_link_libraries(fss_can_initiator_paced_fmi PRIVATE
     fss-fmi
     fss-known-carrier-tlm
     fss-lang-c-meta
+    fss-config-id
     fss-abi
     Threads::Threads)
 target_compile_definitions(fss_can_initiator_paced_fmi PRIVATE
     FSS_FMU_PATH="$<TARGET_FILE:can_initiator>")
-add_dependencies(fss_can_initiator_paced_fmi can_initiator fss-tlm-id-gen)
+add_dependencies(fss_can_initiator_paced_fmi can_initiator fss-tlm-id-gen fss-config-id-gen)

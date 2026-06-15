@@ -11,6 +11,7 @@ by the loader's clock thread.  Returns an iterable of send-specs
 loader gives it stop-on-detach (no done() needed; the controller's detach stops us).
 """
 import ctypes
+import json
 import struct
 
 from tlm_flat import (
@@ -23,12 +24,12 @@ from tlm_flat import (
     FSS_TLM_OFF_txn_StreamingWidth,
 )
 
-FRAMES = 16
 CAN_ID = 0x100
 DLC = 8
 GP_BYTES = 72          # covers every flat field offset (highest is tlm::GpOption@64)
 PAYLOAD_OFF = GP_BYTES  # payload appended right after the GP fields
-PRODUCE_EVERY = 12      # quanta between frames (strictly > drain's 10 → no overflow)
+DEFAULT_FRAMES = 16
+DEFAULT_PRODUCE_EVERY = 12   # quanta between frames (strictly > drain's 10 → no overflow)
 
 
 def fss_create(name):
@@ -41,13 +42,24 @@ class CanInitiatorPaced:
         self._ticks = 0
         self._sent = 0
         self._keep = []   # keep ctypes buffers alive (Data is a self-pointer)
+        self._frames = DEFAULT_FRAMES
+        self._produce_every = DEFAULT_PRODUCE_EVERY
 
     def endpoints(self):
         return [("socket", "out")]
 
+    def config(self, s):
+        # fss/config JSON pushed before SIM_STARTED: "frames" = total frames to
+        # emit; "period_us" = send period in µs (== quanta between frames, 1 µs/quantum).
+        cfg = json.loads(s)
+        if "frames" in cfg:
+            self._frames = int(cfg["frames"])
+        if cfg.get("period_us", 0) > 0:
+            self._produce_every = int(cfg["period_us"])
+
     def tick(self, now_ps):
         self._ticks += 1
-        if self._ticks % PRODUCE_EVERY != 0 or self._sent >= FRAMES:
+        if self._ticks % self._produce_every != 0 or self._sent >= self._frames:
             return []
 
         i = self._sent

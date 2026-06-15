@@ -36,6 +36,27 @@ go.  The peer uses that to extend its own bound.  Across a chain the time skew i
 bounded by `quantum × hop-count` — e.g. initiator→controller→device is two hops,
 so nodes stay within `2 × quantum` of each other.
 
+## Startup readiness (the bootstrap barrier)
+
+A node must not suspend at its first bound until it knows its peer is listening —
+otherwise a first window lost to transport-discovery latency (e.g. a zenoh
+session not yet matched at startup) strands the federation: the peer never saw
+the window, so it never grants, and the sender waits forever.
+
+No separate barrier carrier is needed, because `fss/time` rides a **reliable
+round-trip** channel (the bind return-path contract: zenoh query/reply, shm
+reply-ring; in-proc is synchronous): a window `send()` returns `FSS_SEND_OK`
+only once the peer's receiver is matched and has taken it.  The rule is therefore
+simply:
+
+> **A node retries its FIRST window to each peer until the send returns
+> `FSS_SEND_OK`, and only then begins advancing/suspending.**  Subsequent windows
+> are fire-and-forget — the channel is proven live.
+
+This is point-to-point (`A↔B` and `B↔C` confirm independently) and uniform across
+bindings.  The SystemC node performs the confirm on the kernel thread *before* it
+suspends, so it needs no foreign-thread re-origination while suspended.
+
 ## Per-simulator realisation
 
 | node | run to ≥ Lower | do not pass Upper | (0,0) stop |
@@ -55,6 +76,7 @@ windowing; the SystemC node reuses it.
 ## Design-pending
 
 - Reply/ack shape beyond "send your own window" (explicit grant accounting).
-- Multi-peer barriers and a coordinator role (HLA-style TAR/TAG remains the
-  reference point).
+- A *coordinator* role / multi-participant barrier (HLA-style TAR/TAG remains the
+  reference point).  The point-to-point startup barrier (above) is settled; a
+  federation-wide rendezvous is not.
 - The acceptance test: skew across the full chain ≤ `quantum × max-path`.

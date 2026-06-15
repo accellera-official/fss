@@ -34,8 +34,11 @@ struct SendPtr(*mut Endpoint);
 unsafe impl Send for SendPtr {}
 
 pub struct CanControllerQueuedRust {
-    node: Node,
+    // Field order matters: drops run in declaration order, so _ts (stop + join the
+    // clock thread) MUST precede node (free the endpoints) — else a peer's in-flight
+    // fss/time window races a freed endpoint during teardown.
     _ts: TimeSync,
+    node: Node,
 }
 
 impl Artefact for CanControllerQueuedRust {
@@ -169,7 +172,7 @@ impl Artefact for CanControllerQueuedRust {
         // Two timing peers: upstream initiator ("" = fss/time), downstream device ("dev").
         ts.install(&mut node, &["", "dev"]);
 
-        CanControllerQueuedRust { node, _ts: ts }
+        CanControllerQueuedRust { _ts: ts, node }
     }
 
     fn get_endpoint(&mut self, name: &str) -> *mut Endpoint {

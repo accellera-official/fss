@@ -16,6 +16,10 @@ if(NOT TARGET fss-fmi)
     message(STATUS "examples/fss_can_target_paced_fmi: skipped — fss-fmi not built (languages/fmi)")
     return()
 endif()
+if(NOT FSS_CONFIG_ID_HEADER_AVAILABLE OR NOT TARGET fss-config-id)
+    message(STATUS "examples/fss_can_target_paced_fmi: skipped — FSS_CONFIG_ID header not generated")
+    return()
+endif()
 
 find_package(Threads REQUIRED)
 
@@ -25,7 +29,7 @@ set_target_properties(fss_can_target_paced_fmi PROPERTIES
     OUTPUT_NAME fss_can_target_paced_fmi)
 target_include_directories(fss_can_target_paced_fmi PRIVATE ${FMI_LS_BUS_HEADERS_DIR})
 target_link_libraries(fss_can_target_paced_fmi PRIVATE
-    fss-fmi fss-known-carrier-can fss-abi Threads::Threads)
+    fss-fmi fss-known-carrier-can fss-lang-c-meta fss-config-id fss-abi Threads::Threads)
 target_compile_definitions(fss_can_target_paced_fmi PRIVATE
     FSS_FMU_PATH="$<TARGET_FILE:can_target>")
-add_dependencies(fss_can_target_paced_fmi can_target)
+add_dependencies(fss_can_target_paced_fmi can_target fss-config-id-gen)

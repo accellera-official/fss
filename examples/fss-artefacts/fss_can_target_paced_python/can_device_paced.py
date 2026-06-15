@@ -12,10 +12,11 @@ open_window (detach) to the controller, cascading the federation stop.
 Contract addition over the plain device:
   device.done() -> bool   # sink completion (polled by the loader after receive)
 """
+import json
 import struct
 
 FSS_SEND_OK = 0
-EXPECT_FRAMES = 16
+DEFAULT_EXPECT_FRAMES = 16
 
 
 def fss_create(name):
@@ -28,9 +29,17 @@ class CanDevicePaced:
         self.rx = 0
         self.last_id = 0
         self.last_b0 = 0
+        self._expect = DEFAULT_EXPECT_FRAMES
 
     # No endpoints() → the loader defaults to a single inbound "can_rx".  The
     # fss/time timing port is allocated by the loader when the host binds it.
+
+    def config(self, s):
+        # fss/config JSON pushed before SIM_STARTED: "frames" = the count this
+        # sink expects before signalling done().
+        cfg = json.loads(s)
+        if "frames" in cfg:
+            self._expect = int(cfg["frames"])
 
     def receive(self, carrier_id, data):
         if len(data) >= 9:
@@ -41,7 +50,7 @@ class CanDevicePaced:
 
     def done(self):
         # Sink complete → the loader stops the clock → detach → teardown cascade.
-        return self.rx >= EXPECT_FRAMES
+        return self.rx >= self._expect
 
     def report(self):
         print("PYTHON CAN TARGET PASS: rx={} last_id=0x{:X} last_b0={}".format(

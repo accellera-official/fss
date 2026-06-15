@@ -47,6 +47,7 @@
 #include "fss/c/meta.h"
 
 #include <pthread.h>
+#include <time.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -126,17 +127,23 @@ static uint64_t ts_to_ps(int32_t unit, uint64_t value)
     return value / 1000u;
 }
 
-/* granted = min over peers that have sent any window (open drops out). Under mu. */
+/* granted = min over ALL configured peers (SC "anding": every peer must grant).
+ * seen → its Upper; detached (Upper=MAX) → drops out; UNSEEN (not yet joined) →
+ * the bootstrap ceiling (one quantum) so we emit our first window but never
+ * advance past it until the peer joins — stops the federation lapping a late
+ * wall-clock joiner (cross-process initiator post connect/settle).  Under mu. */
 static void recompute_granted(node_t *n)
 {
-    int any = 0; uint64_t lo = UINT64_MAX;
+    if (n->n_time <= 0) { n->granted_upper_ps = n->now_ps + TIME_QUANTUM_PS; return; }
+    uint64_t lo = UINT64_MAX;
     for (int i = 0; i < n->n_time; ++i) {
-        if (n->peer_seen[i] || n->peer_upper[i] != 0) {
-            if (n->peer_upper[i] < lo) lo = n->peer_upper[i];
-            any = 1;
-        }
+        uint64_t cap;
+        if (n->peer_seen[i])                     cap = n->peer_upper[i];
+        else if (n->peer_upper[i] == UINT64_MAX) cap = UINT64_MAX;
+        else                                     cap = TIME_QUANTUM_PS;
+        if (cap < lo) lo = cap;
     }
-    n->granted_upper_ps = any ? lo : n->now_ps + TIME_QUANTUM_PS;
+    n->granted_upper_ps = lo;
 }
 
 /* Inbound on fss/time[idx]: fold peer's window; any detach stops the relay. */
@@ -167,17 +174,36 @@ static int time_receive(void *self, fss_carrier_t *c)
 }
 
 /* Send a time::window to peer idx. */
-static void ts_send(node_t *n, int idx, uint64_t lower_ps, uint64_t upper)
+static int ts_send(node_t *n, int idx, uint64_t lower_ps, uint64_t upper)
 {
     fss_endpoint_t *ep = &n->time_eps[idx];
-    if (!ep->send) return;
+    if (!ep->send) return FSS_SEND_OK;
     uint8_t buf[TW_SIZE];
     int32_t unit = TIME_UNIT_PS; uint32_t pad = 0;
     memcpy(buf + 0,  &unit,     4); memcpy(buf + 4,  &pad,      4);
     memcpy(buf + 8,  &lower_ps, 8); memcpy(buf + 16, &upper,    8);
     fss_carrier_t c; memset(&c, 0, sizeof(c));
     c.id = FSS_TIME_ID; c.data_ptr = buf; c.data_size = TW_SIZE;
-    ep->send(ep->send_ctx, &c);
+    return ep->send(ep->send_ctx, &c);
+}
+
+/* Readiness barrier: fss/time is a reliable round-trip — ts_send returns
+ * FSS_SEND_OK only once that peer's receiver is matched and has taken the
+ * window.  As a RELAY we confirm BOTH peers' first window before advancing, so a
+ * window lost to transport-discovery latency (zenoh query/reply not yet matched
+ * at startup) can't strand us blocked at our bound forever.  Thereafter windows
+ * are fire-and-forget. */
+static void ts_confirm(node_t *n)
+{
+    for (int i = 0; i < n->n_time; ++i) {
+        while (ts_send(n, i, 0, TIME_QUANTUM_PS) != FSS_SEND_OK) {
+            pthread_mutex_lock(&n->mu);
+            int stop = n->ts_stop;
+            pthread_mutex_unlock(&n->mu);
+            if (stop) return;
+            struct timespec ts = { 0, 2 * 1000000L }; nanosleep(&ts, NULL);
+        }
+    }
 }
 
 /* Inbound on "tx": the round-trip TLM register-write from the initiator. */
@@ -288,9 +314,12 @@ static void *clock_thread(void *arg)
     node_t *n = (node_t *)arg;
     const uint64_t q = TIME_QUANTUM_PS;
     uint64_t quantum_count = 0;
+    ts_confirm(n);   /* readiness barrier: prove both channels live before advancing */
     for (;;) {
         uint64_t old_now, next; int have; queued_tx_t req;
         pthread_mutex_lock(&n->mu);
+        /* Channels confirmed live: a plain wait suffices — a peer's window WILL
+         * arrive and broadcast cv. */
         while (!n->ts_stop && n->granted_upper_ps <= n->now_ps)
             pthread_cond_wait(&n->cv, &n->mu);
         if (n->ts_stop) { pthread_mutex_unlock(&n->mu); break; }

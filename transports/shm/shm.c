@@ -530,6 +530,28 @@ static int shm_setup(shm_state *s, const char *channel, int is_creator, int roun
         return -1;
     }
 
+    /* CRASH-SAFE NAME RECLAMATION (unlink-after-open).  Both sides now hold open
+     * sem/shm fds, so the kernel objects live via those fds until every ref is
+     * closed (which process death does automatically) — the NAMES are no longer
+     * needed.  The attacher unlinks them here: once it has opened by name, the
+     * creator (which published `magic` only after creating all sems) is guaranteed
+     * to hold its fds, so removing the names breaks nothing.  After this the names
+     * are gone from the system namespace, so a later CRASH or SIGKILL of either
+     * process leaks NOTHING.  Without it, killed processes (e.g. a ctest-timed-out
+     * cell) strand their pid-named sems until reboot, marching toward the system
+     * `kern.posix.sem.max` cap → eventual sem_open ENOSPC.  Channel is SPSC (one
+     * attacher), so no later opener needs the names.  Creator-side destroy still
+     * unlinks (now a harmless ENOENT) as the backstop for the never-attached case. */
+    if (!is_creator) {
+        sem_unlink(s->sem_empty_name);
+        sem_unlink(s->sem_full_name);
+        if (round_trip) {
+            sem_unlink(s->sem_reply_empty_name);
+            sem_unlink(s->sem_reply_full_name);
+        }
+        shm_unlink(s->shm_name);
+    }
+
     /* The reader thread is NOT spawned here.  In v0.1 the channel is
      * one-directional SPSC: only the RECEIVE side (the one that registers a
      * sink via fss_shm_set_sink) consumes sem_full and delivers.  Spawning a
@@ -649,10 +671,28 @@ static fss_node_t *shm_open_vt(void *self, const char *name)
     return node;
 }
 
+/* Stop + join the reader (idempotent): after this no reader thread can be
+ * dispatching into a sink, so a node's endpoints may be freed safely.  Shared by
+ * close (before it frees a hosted artefact) and destroy. */
+static void shm_stop_reader(shm_state *s)
+{
+    if (!s->reader_started) return;
+    atomic_store_explicit(&s->stop, 1, memory_order_release);
+    if (s->sem_full) sem_post(s->sem_full);
+    pthread_join(s->reader, NULL);
+    s->reader_started = 0;
+}
+
 static void shm_close_vt(void *self, fss_node_t *node)
 {
     shm_state *s = (shm_state *)self;
     if (s->art_node && node == s->art_node) {
+        /* Quiesce our reader BEFORE freeing the artefact: its endpoints are this
+         * transport's (and possibly other transports') receive sinks; a reader
+         * mid-dispatch into a freed endpoint is a use-after-free.  (The caller is
+         * responsible for tearing down OTHER transports that borrow this node's
+         * endpoints as sinks before calling close — see the host.) */
+        shm_stop_reader(s);
         if (s->art_destroy) s->art_destroy(node);
         if (s->art_dl)      dlclose(s->art_dl);
         s->art_node = NULL; s->art_dl = NULL;
@@ -756,12 +796,8 @@ FSS_EXPORT void fss_transport_destroy(fss_transport_t *transport)
     if (!transport) return;
     shm_state *s = (shm_state *)transport->self;
 
-    /* Stop the reader: set the flag, then post sem_full once to unblock it. */
-    if (s->reader_started) {
-        atomic_store_explicit(&s->stop, 1, memory_order_release);
-        if (s->sem_full) sem_post(s->sem_full);
-        pthread_join(s->reader, NULL);
-    }
+    /* Stop the reader (idempotent: close may already have joined it). */
+    shm_stop_reader(s);
 
     /* Tear down a hosted artefact (open("<node>=<path>[@<ep>]")).  The reader is
      * already stopped, so there is no in-flight receive into the artefact. */

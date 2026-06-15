@@ -87,6 +87,7 @@
 #include <deque>
 #include <exception>
 #include <functional>
+#include <chrono>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -147,6 +148,13 @@ struct fss_model_hooks {
      * false (ignore — keep running).  A node that self-terminates (e.g. a sink
      * that has received everything) just calls sc_stop() itself. */
     virtual bool fss_peer_detached(int /*port_index*/) { return false; }
+    /* Called when a config::param_request carries a JSON ParamValue (the CAN
+     * platform's config form: a flat object of integer values, e.g.
+     * {"frames":1000,"period_us":2}).  Called before SIM_STARTED, so the model
+     * can adjust run parameters pre-run.  Default: ignore (keep baked-in
+     * defaults).  Integer/CCI Set carriers still go through apply_config's CCI
+     * path; this hook is only for the JSON form. */
+    virtual void fss_configure(const char * /*json*/) {}
     virtual ~fss_model_hooks() = default;
 };
 
@@ -668,6 +676,7 @@ private:
         bool             seen = false;         /* peer has sent a real window */
         bool             detached = false;     /* peer opened its window (done) */
         sc_core::sc_time last_from{};          /* its last-reported clock (skew) */
+        bool             confirmed = false;    /* first window round-trip delivered */
     };
 
     /* Packed view of the time::window carrier (FSS_TIME layout): a (lower, upper)
@@ -788,7 +797,25 @@ private:
         c.id        = FSS_TIME_ID;
         c.data_ptr  = &v; c.data_size = sizeof(v);
         c.meta_ptr  = (void *)FSS_TIME_META; c.meta_size = sizeof(FSS_TIME_META);
-        ep.send(ep.send_ctx, &c);
+        /* Readiness barrier.  fss/time is a reliable round-trip (zenoh query/reply,
+         * shm reply-ring): send() returns FSS_SEND_OK only once the peer's receiver
+         * is matched and has taken the window.  The FIRST window to a peer must be
+         * DELIVERED before this driver suspends on its bound — otherwise a window
+         * lost to transport-discovery latency strands the kernel suspended with no
+         * way to re-originate (kernel thread is OS-blocked while suspended).  So
+         * retry ONLY the first send per peer until OK; thereafter every window is
+         * plain fire-and-forget.  Runs on the kernel thread, BEFORE the suspend,
+         * and WITHOUT mu_ held, so dispatch_thread can fold the peer's reply
+         * concurrently.  The teardown open_window (w.to == max) is best-effort. */
+        auto &p = time_ports_[idx];
+        if (p.confirmed || w.to == sc_core::sc_max_time()) {
+            ep.send(ep.send_ctx, &c);
+        } else {
+            while (!stop_flag_.load(std::memory_order_acquire) &&
+                   ep.send(ep.send_ctx, &c) != FSS_SEND_OK)
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            p.confirmed = true;
+        }
     }
 
     /* --- fss/config standard control port -------------------------------- */
@@ -838,6 +865,16 @@ private:
     int apply_config(fss_carrier_t *carrier)
     {
         auto *req = static_cast<config_request_view *>(carrier->data_ptr);
+
+        /* JSON ParamValue (the CAN platform's form): hand the raw blob to the
+         * model hook, which parses the keys it understands.  Recognised by the
+         * leading '{'.  No ParamName is named in this form. */
+        const char *pv = reinterpret_cast<const char *>(&req->param_value);
+        if (req->opcode == CFG_OP_SET && pv[0] == '{') {
+            if (hooks_) hooks_->fss_configure(pv);
+            req->status = CFG_OK;
+            return FSS_SEND_OK;
+        }
 
         int32_t status = CFG_OK;
         if (req->opcode != CFG_OP_SET || !req->param_name || !broker_if_) {

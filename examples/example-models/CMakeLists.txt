@@ -12,9 +12,11 @@
 # it (here, the FSS artefact).  No add_subdirectory — there is nothing to build
 # on its own.
 
-# Clean, FSS-independent CAN corpus: the same CAN shape (id + payload) in four
-# languages, none aware of the others.  An FSS federation wires them together
-# later; each must run standalone first.
+# Clean, FSS-independent CAN corpus consumed by the paced/queued FSS artefacts:
+# can_systemc provides can_target.h (the SC paced device's base); can_fmi
+# provides the FMU targets the paced FMI artefacts wrap.  The standalone Rust
+# and Python CAN corpus was removed with the plain artefacts — the paced Rust
+# and Python models are self-contained (generated flat constants only).
 if(FMI_HEADERS_DIR AND FMI_LS_BUS_HEADERS_DIR)
     add_subdirectory(can_fmi)
 else()
@@ -22,5 +24,3 @@ else()
 endif()
 
 add_subdirectory(can_systemc)  # self-skips if SystemC absent
-add_subdirectory(can_python)   # self-skips if python3 absent
-add_subdirectory(can_rust)     # self-skips if cargo absent

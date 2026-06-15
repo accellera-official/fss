@@ -29,9 +29,12 @@
 #include "fss/endpoint.h"
 #include "fss/transport_abi.h"
 #include "fss/known_carriers/tlm_id.h"   /* FSS_TLM_ID / FSS_TLM_META */
+#include "fss/core_protocols/config.h"   /* FSS_CONFIG_ID */
 #include "fss/c/meta.h"                  /* fss_meta_flatten / fss_meta_resolve */
+#include "fss/c/cfg_json.h"              /* fss_cfg_json_get_u64 */
 
 #include <pthread.h>
+#include <time.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -65,6 +68,7 @@ typedef struct {
     fss_endpoint_t   socket;       /* outbound flat tlm::transaction TX-writes */
     fss_endpoint_t   time_ep;      /* fss/time peer port                       */
     fss_endpoint_t   sim;          /* fss/sim control port (spawns clock)      */
+    fss_endpoint_t   config_ep;    /* fss/config control port (run length/rate)*/
     char             name[32];
 
     /* flat TLM carrier — resolved once at create */
@@ -82,6 +86,8 @@ typedef struct {
     int              peer_seen;
     double           fmu_time;     /* FMU's own time — advanced by FMU_STEP_SIZE */
     int              produced;
+    uint64_t         produce_every; /* quanta between emissions (= period_us)    */
+    uint64_t         produce_max;   /* total frames to emit (= "frames")         */
     int              ts_stop, ts_running;
     pthread_t        clock_thread;
     pthread_mutex_t  mu;
@@ -98,13 +104,18 @@ static uint64_t ts_to_ps(int32_t unit, uint64_t value)
     return value / 1000u;
 }
 
-/* granted_upper = peer Upper (open → MAX); none yet → bootstrap. Call under mu. */
+/* granted_upper = the peer's grant: seen → its Upper (open → MAX); UNSEEN (not
+ * yet joined) → the bootstrap ceiling (one quantum) so we emit our first window
+ * but never advance past it until the peer joins — stops a source lapping a peer
+ * that joins late in wall-clock (cross-process connect/settle).  Call under mu. */
 static void recompute_granted(node_t *n)
 {
-    if (n->peer_seen || n->peer_upper != 0)
-        n->granted_upper_ps = n->peer_upper;
+    if (n->peer_seen)
+        n->granted_upper_ps = n->peer_upper;             /* real, or MAX once detached */
+    else if (n->peer_upper == UINT64_MAX)
+        n->granted_upper_ps = UINT64_MAX;                /* detached unseen → run free */
     else
-        n->granted_upper_ps = n->now_ps + TIME_QUANTUM_PS;
+        n->granted_upper_ps = TIME_QUANTUM_PS;           /* unseen & live → hold */
 }
 
 /* Inbound on fss/time: fold the peer's window.  Open window = detach → stop. */
@@ -132,16 +143,33 @@ static int time_receive(void *self, fss_carrier_t *c)
     return FSS_SEND_OK;
 }
 
-static void ts_send(node_t *n, uint64_t lower_ps, uint64_t upper)
+static int ts_send(node_t *n, uint64_t lower_ps, uint64_t upper)
 {
-    if (!n->time_ep.send) return;
+    if (!n->time_ep.send) return FSS_SEND_OK;
     uint8_t buf[TW_SIZE];
     int32_t unit = TIME_UNIT_PS; uint32_t pad = 0;
     memcpy(buf + 0,  &unit,     4); memcpy(buf + 4,  &pad,      4);
     memcpy(buf + 8,  &lower_ps, 8); memcpy(buf + 16, &upper,    8);
     fss_carrier_t c; memset(&c, 0, sizeof(c));
     c.id = FSS_TIME_ID; c.data_ptr = buf; c.data_size = TW_SIZE;
-    n->time_ep.send(n->time_ep.send_ctx, &c);
+    return n->time_ep.send(n->time_ep.send_ctx, &c);
+}
+
+/* Readiness barrier: fss/time is a reliable round-trip — ts_send returns
+ * FSS_SEND_OK only once the peer's receiver is matched and has taken the window.
+ * Confirm the first window before advancing, so a window lost to transport-
+ * discovery latency (zenoh query/reply not yet matched at startup) can't strand
+ * us blocked at our bound forever.  Thereafter windows are fire-and-forget. */
+static void ts_confirm(node_t *n)
+{
+    for (;;) {
+        if (ts_send(n, 0, TIME_QUANTUM_PS) == FSS_SEND_OK) return;
+        pthread_mutex_lock(&n->mu);
+        int stop = n->ts_stop;
+        pthread_mutex_unlock(&n->mu);
+        if (stop) return;
+        struct timespec ts = { 0, 2 * 1000000L }; nanosleep(&ts, NULL);
+    }
 }
 
 /* Build and emit one flat tlm::transaction WRITE on "socket". */
@@ -174,9 +202,12 @@ static void *clock_thread(void *arg)
     node_t *n = (node_t *)arg;
     const uint64_t q = TIME_QUANTUM_PS;
     uint64_t quantum_count = 0;
+    ts_confirm(n);   /* readiness barrier: prove the channel live before advancing */
     for (;;) {
         uint64_t old_now, next;
         pthread_mutex_lock(&n->mu);
+        /* Channel confirmed live: a plain wait suffices — the peer's window WILL
+         * arrive and broadcast cv. */
         while (!n->ts_stop && n->granted_upper_ps <= n->now_ps)
             pthread_cond_wait(&n->cv, &n->mu);
         if (n->ts_stop) { pthread_mutex_unlock(&n->mu); break; }
@@ -194,8 +225,8 @@ static void *clock_thread(void *arg)
 
         quantum_count++;
 
-        /* Every PRODUCE_EVERY quanta and still below cap: drive FMU once. */
-        if (quantum_count % PRODUCE_EVERY == 0 && produced < PRODUCE_MAX) {
+        /* Every produce_every quanta and still below cap: drive FMU once. */
+        if (quantum_count % n->produce_every == 0 && (uint64_t)produced < n->produce_max) {
             double ft = n->fmu_time;
             fss_fmi_enter_event(n->fmi);
             fss_fmi_advance(n->fmi, ft, FMU_STEP_SIZE);
@@ -228,6 +259,21 @@ static void *clock_thread(void *arg)
         fflush(stdout);
     }
     return NULL;
+}
+
+/* fss/config: JSON form pushed before SIM_STARTED (host thread, pre-clock — plain
+ * field stores are safe).  "frames" = total frames to emit; "period_us" = the
+ * production period in µs == quanta between emissions (the quantum is 1 µs). */
+static int config_receive(void *self, fss_carrier_t *c)
+{
+    node_t *n = (node_t *)self;
+    if (!c || c->id != FSS_CONFIG_ID || !c->data_ptr) return FSS_SEND_NO_RECEIVER;
+    const char *json = (const char *)c->data_ptr + 16;   /* ParamValue@16 */
+    uint64_t v = 0;
+    if (fss_cfg_json_get_u64(json, "frames", &v))               n->produce_max   = v;
+    if (fss_cfg_json_get_u64(json, "period_us", &v) && v > 0)    n->produce_every = v;
+    int32_t st = 0; memcpy((char *)c->data_ptr + 56, &st, 4);    /* Status = Ok */
+    return FSS_SEND_OK;
 }
 
 /* fss/sim: on Started, spawn the clock thread. */
@@ -276,6 +322,8 @@ FSS_EXPORT fss_node_t *fss_create(fss_transport_t *transport, const char *name)
 
     n->granted_upper_ps = TIME_QUANTUM_PS;
     n->bound_ps         = TIME_QUANTUM_PS;
+    n->produce_every    = PRODUCE_EVERY;
+    n->produce_max      = PRODUCE_MAX;
     {
         const char *be = getenv("FSS_TIMESYNC_BOUND_NS");
         if (be) { char *e; unsigned long long v = strtoull(be, &e, 10);
@@ -287,6 +335,7 @@ FSS_EXPORT fss_node_t *fss_create(fss_transport_t *transport, const char *name)
     n->socket.self  = n;   /* outbound: send installed by host bind */
     n->time_ep.self = n; n->time_ep.receive = time_receive;
     n->sim.self     = n; n->sim.receive     = sim_receive;
+    n->config_ep.self = n; n->config_ep.receive = config_receive;
     return (fss_node_t *)n;
 }
 
@@ -295,6 +344,7 @@ FSS_EXPORT fss_endpoint_t *fss_get_endpoint(fss_node_t *node, const char *endpoi
     node_t *n = (node_t *)node;
     if (strcmp(endpoint_name, "socket") == 0)   return &n->socket;
     if (strcmp(endpoint_name, "fss/time") == 0) return &n->time_ep;
+    if (strcmp(endpoint_name, "fss/config") == 0) return &n->config_ep;
     if (strcmp(endpoint_name, "fss/sim") == 0)  return &n->sim;
     return NULL;
 }

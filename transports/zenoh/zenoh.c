@@ -189,6 +189,12 @@ static int zenoh_query_send(void *send_ctx, fss_carrier_t *carrier)
     z_get_options_t opts;
     z_get_options_default(&opts);
     opts.payload = z_move(payload);
+    /* NB: do NOT shorten opts.timeout_ms here.  z_get already self-bounds (zenoh's
+     * default query timeout, ~10 s) so a dead-peer query can't hang forever — and
+     * the startup readiness barrier (ts_confirm) RETRIES the first window until OK,
+     * so a too-short timeout makes a merely-slow (loaded) reply look like a dead
+     * peer and the clock never confirms → federation stalls.  The default is long
+     * enough for a loaded live reply and short enough to bound teardown. */
 
     if (z_get(z_loan(s->session), z_loan(ke), "", z_move(closure), &opts) < 0) {
         z_drop(z_move(handler));
@@ -605,8 +611,9 @@ FSS_EXPORT fss_transport_t *fss_transport_create(const char *config)
     z_owned_config_t zc;
     parse_config(s, config, &zc);
 
-    if (z_open(&s->session, z_move(zc), NULL) < 0) {
-        fprintf(stderr, "fss_zenoh: z_open failed\n");
+    z_result_t zr = z_open(&s->session, z_move(zc), NULL);
+    if (zr < 0) {
+        fprintf(stderr, "fss_zenoh: z_open failed (z_result=%d)\n", (int)zr);
         free(s);
         return NULL;
     }

@@ -61,6 +61,13 @@ The bind/lifecycle design is settled at the single-carrier level
 is the remaining open block.  Ties into needing a psystemc
 mid-elaboration pause.
 
+One piece of "barrier synchronisation" — the **point-to-point startup
+readiness barrier** — is now settled, but in the time-sync protocol rather
+than here: because `fss/time` rides a reliable round-trip, a node confirms its
+first window reached each peer (`send` → `FSS_SEND_OK`) before advancing, with
+no separate barrier carrier.  See `core_protocols/time-sync/README.md`
+("Startup readiness").  A *federation-wide* coordinator barrier is still open.
+
 ## 8. Endpoint naming and discovery
 
 The `name` passed to `transport->open` is transport-defined and

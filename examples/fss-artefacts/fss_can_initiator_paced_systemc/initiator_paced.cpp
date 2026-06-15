@@ -25,6 +25,7 @@
  */
 #include "fss/systemc_tlm/artefact.h"
 #include "fss/artefact_abi.h"
+#include "fss/c/cfg_json.h"
 
 #include <systemc>
 #include <tlm>
@@ -49,9 +50,19 @@ struct can_initiator_paced : sc_core::sc_module,
                              fss::systemc_tlm::fss_model_hooks {
     tlm_utils::simple_initiator_socket<can_initiator_paced> socket;
     uint32_t count = 16;   /* frames to send (the device oracle expects rx=16) */
+    sc_core::sc_time produce_interval = PRODUCE_INTERVAL;  /* production period */
 
     SC_CTOR(can_initiator_paced) : socket("socket") {
         SC_THREAD(run);
+    }
+
+    /* fss/config (JSON form): set run length and production rate before the run.
+     * "frames" = total frames to emit; "period_us" = production period in µs. */
+    void fss_configure(const char *json) override {
+        uint64_t v = 0;
+        if (fss_cfg_json_get_u64(json, "frames", &v))    count = static_cast<uint32_t>(v);
+        if (fss_cfg_json_get_u64(json, "period_us", &v) && v > 0)
+            produce_interval = sc_core::sc_time(static_cast<double>(v), sc_core::SC_US);
     }
 
     /* Teardown cascade: when the controller (our only downstream timing peer)
@@ -96,7 +107,7 @@ struct can_initiator_paced : sc_core::sc_module,
             sc_core::sc_time delay = sc_core::SC_ZERO_TIME;
             socket->b_transport(gp, delay);
 
-            sc_core::wait(PRODUCE_INTERVAL);       /* production pacing */
+            sc_core::wait(produce_interval);       /* production pacing */
         }
         /* Produced everything — keep ticking (stay a live timing peer) until the
          * controller detaches; fss_peer_detached then stops the kernel. */

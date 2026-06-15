@@ -24,6 +24,7 @@
  */
 #include "fss/systemc_tlm/artefact.h"
 #include "fss/artefact_abi.h"
+#include "fss/c/cfg_json.h"
 
 #include "can_target.h"   /* base: records rx_count / last_id / last_byte0 */
 
@@ -41,14 +42,22 @@ namespace {
  * the device reports every quantum and the skew stays at ~1 quantum. */
 static const sc_core::sc_time DEV_TICK(1, sc_core::SC_US);
 
-/* The federation is done when the sink has received this many frames (the bench
- * sends 16). */
+/* The federation is done when the sink has received this many frames (default
+ * matches the bench's 16; overridable via fss/config "frames"). */
 static const uint64_t EXPECT_FRAMES = 16;
 
-struct can_target_paced : can_target {
+struct can_target_paced : can_target, fss::systemc_tlm::fss_model_hooks {
     SC_HAS_PROCESS(can_target_paced);
+    uint64_t expect_frames = EXPECT_FRAMES;   /* frames to await before teardown */
     explicit can_target_paced(sc_core::sc_module_name n) : can_target(n) {
         SC_THREAD(heartbeat);
+    }
+
+    /* fss/config (JSON form): set how many frames to expect before driving
+     * teardown.  "frames" mirrors the initiator's production count. */
+    void fss_configure(const char *json) override {
+        uint64_t v = 0;
+        if (fss_cfg_json_get_u64(json, "frames", &v)) expect_frames = v;
     }
 
     /* Free-running clock AND sink-driven teardown: tick on our own time, and once
@@ -61,7 +70,7 @@ struct can_target_paced : can_target {
     void heartbeat() {
         for (;;) {
             sc_core::wait(DEV_TICK);
-            if (rx_count >= EXPECT_FRAMES) { sc_core::sc_stop(); return; }
+            if (rx_count >= expect_frames) { sc_core::sc_stop(); return; }
         }
     }
 

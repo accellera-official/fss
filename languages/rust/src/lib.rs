@@ -327,6 +327,44 @@ use std::thread::JoinHandle;
 /// `fss/core_protocols/time_sync.h`.
 pub const FSS_TIME_ID: u64 = 0xf13a_7a68_c87a_6127;
 
+/// The config::param_request carrier id (from config/param_request.jsonnet).  A
+/// fixed core protocol the binding owns; must match the generated
+/// `fss/core_protocols/config.h` (FSS_CONFIG_ID).
+pub const FSS_CONFIG_ID: u64 = 0x1f3d_d8fa_e716_1678;
+
+/// config::ParamValue byte offset (param_request.jsonnet: OpCode@0, ParamName@8,
+/// ParamValue@16, Status@56).  The CAN platform carries a flat JSON object of
+/// integer values here (e.g. {"frames":1000,"period_us":2}).
+const CFG_OFF_PARAM_VALUE: usize = 16;
+
+/// Extract an unsigned-integer value by key from a config::param_request carrier
+/// whose ParamValue is a flat JSON object (the CAN platform's config form).
+/// Returns None if the carrier is not a config carrier or the key is absent.
+/// Mirrors `fss/c/cfg_json.h`'s `fss_cfg_json_get_u64`.
+pub fn config_get_u64(c: &Carrier, key: &str) -> Option<u64> {
+    if c.id != FSS_CONFIG_ID {
+        return None;
+    }
+    let data = unsafe { c.data() };
+    if data.len() <= CFG_OFF_PARAM_VALUE {
+        return None;
+    }
+    let pv = &data[CFG_OFF_PARAM_VALUE..];
+    let end = pv.iter().position(|&b| b == 0).unwrap_or(pv.len());
+    let json = std::str::from_utf8(&pv[..end]).ok()?;
+    // Find "key" then the following decimal integer.
+    let needle = format!("\"{key}\"");
+    let after = &json[json.find(&needle)? + needle.len()..];
+    let after = after.trim_start();
+    let after = after.strip_prefix(':')?.trim_start();
+    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u64>().ok()
+    }
+}
+
 /// Sync quantum in picoseconds (1 µs) — matches the SystemC binding's global
 /// quantum, so a Rust node and an SC node stay within one quantum across a hop.
 pub const TIME_QUANTUM_PS: u64 = 1_000_000;
@@ -545,20 +583,36 @@ fn ts_on_window(inner: &Arc<TsInner>, idx: usize, c: &mut Carrier) {
 }
 
 fn recompute_granted(st: &mut TsState, quantum_ps: u64) {
-    // granted_upper = min over peers that have sent ANY window (real → bounded
-    // upper; open → u64::MAX, which drops out of the min).  If no peer has sent
-    // yet, keep the bootstrap (one quantum past now) so we make initial progress.
-    let mut any = false;
+    // granted_upper = min over ALL configured peers (SC "anding": every peer must
+    // grant).  A peer caps the clock by:
+    //   • seen + bounded upper  → its Upper (normal lockstep);
+    //   • detached (Upper=MAX)   → MAX, i.e. drops out of the min;
+    //   • UNSEEN (not yet joined)→ the bootstrap ceiling (one quantum of absolute
+    //     time): we may take the single step needed to emit our first window, but
+    //     MUST NOT advance past it until the peer joins.  This is what stops the
+    //     federation from racing ahead of — lapping — a late wall-clock joiner
+    //     (e.g. a cross-process initiator started after a connect/settle delay);
+    //     without it, the rest of the federation runs to teardown before the
+    //     joiner ever delivers a frame (observed: data arriving ~2 ms of sim-time
+    //     late, FIFO never drained, device rx=0).
+    if st.peers.is_empty() {
+        st.granted_upper_ps = st.now_ps + quantum_ps;
+        return;
+    }
     let mut lo = u64::MAX;
     for p in &st.peers {
-        if p.seen || p.upper_ps != 0 {
-            if p.upper_ps < lo {
-                lo = p.upper_ps;
-            }
-            any = true;
+        let cap = if p.seen {
+            p.upper_ps // real bounded upper, or MAX once it has detached
+        } else if p.upper_ps == u64::MAX {
+            u64::MAX // detached before ever being seen → drops out
+        } else {
+            quantum_ps // unseen & live → hold at the bootstrap ceiling
+        };
+        if cap < lo {
+            lo = cap;
         }
     }
-    st.granted_upper_ps = if any { lo } else { st.now_ps + quantum_ps };
+    st.granted_upper_ps = lo;
 }
 
 /// The clock thread: advance `now` toward granted_upper in quantum steps, sending
@@ -566,9 +620,13 @@ fn recompute_granted(st: &mut TsState, quantum_ps: u64) {
 /// report skew.
 fn ts_clock_loop(inner: Arc<TsInner>) {
     let q = inner.quantum_ps;
+    // Confirm each peer's channel is live before advancing (see ts_confirm_peers).
+    ts_confirm_peers(&inner);
     loop {
         let now = {
             let mut st = inner.st.lock().unwrap();
+            // Wait for a grant beyond `now`.  The channels are confirmed live, so a
+            // plain wait suffices: the peer's window WILL arrive and broadcast cv.
             while !st.stop && st.granted_upper_ps <= st.now_ps {
                 st = inner.cv.wait(st).unwrap();
             }
@@ -613,7 +671,7 @@ fn ts_pack_window(buf: &mut [u8; TW_SIZE], lower_ps: u64, upper: u64) {
     buf[TW_OFF_UPPER..TW_OFF_UPPER + 8].copy_from_slice(&upper.to_le_bytes());
 }
 
-fn ts_send_one(ep: *mut Endpoint, buf: &mut [u8; TW_SIZE]) {
+fn ts_send_one(ep: *mut Endpoint, buf: &mut [u8; TW_SIZE]) -> c_int {
     let mut c = Carrier {
         id: FSS_TIME_ID,
         data_ptr: buf.as_mut_ptr() as *mut c_void,
@@ -621,8 +679,31 @@ fn ts_send_one(ep: *mut Endpoint, buf: &mut [u8; TW_SIZE]) {
         meta_ptr: std::ptr::null_mut(),
         meta_size: 0,
     };
-    unsafe {
-        send_on(ep, &mut c);
+    unsafe { send_on(ep, &mut c) }
+}
+
+// Readiness barrier.  fss/time is a reliable round-trip (zenoh query/reply, shm
+// reply-ring): send_on returns FSS_SEND_OK only once the peer's receiver is
+// matched and has taken the window.  Confirm the FIRST window to each peer
+// before advancing — a window lost to transport-discovery latency (zenoh
+// query/reply not yet matched at startup) would otherwise leave us blocked at
+// our bound forever, since the peer never saw it and so never grants.  Retry
+// only this first send per peer; thereafter every window is fire-and-forget.
+fn ts_confirm_peers(inner: &Arc<TsInner>) {
+    let q = inner.quantum_ps;
+    let ptrs: Vec<*mut Endpoint> = {
+        let st = inner.st.lock().unwrap();
+        st.peers.iter().map(|p| p.ep.0).collect()
+    };
+    let mut buf = [0u8; TW_SIZE];
+    ts_pack_window(&mut buf, 0, q);
+    for p in ptrs {
+        while ts_send_one(p, &mut buf) != FSS_SEND_OK {
+            if inner.st.lock().unwrap().stop {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
     }
 }
 
