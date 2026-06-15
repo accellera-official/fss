@@ -647,14 +647,14 @@ int main(int argc, char *argv[])
     if (!init_node) { fprintf(stderr, "[FAIL] principle: open initiator\n"); goto pdone; }
 
     fss_endpoint_t *init_socket = tu->get_endpoint(tu->self, init_node, "socket");
-    /* The initiator is the chain HEAD: its single timing peer (the controller) is
-     * DOWNSTREAM, so its port is named "fss/time/down" — by the naming convention
-     * a node with no plain "fss/time" port is the head, whose upstream is us. */
-    fss_endpoint_t *init_time   = tu->get_endpoint(tu->self, init_node, "fss/time/down");
+    fss_endpoint_t *init_time   = tu->get_endpoint(tu->self, init_node, "fss/time");
     init_sim = tu->get_endpoint(tu->self, init_node, "fss/sim");
     if (!init_socket || !init_time) { fprintf(stderr, "[FAIL] principle: init eps\n"); goto pdone; }
-    /* Install the head's UPSTREAM (to-orchestrator) sim send: the initiator
-     * announces Elaborated (federation running) and Stopped (done) here. */
+    /* Designate the initiator as the federation HEAD by installing a SEND on its
+     * fss/sim port (the language-agnostic head marker every binding tests): the
+     * head announces Elaborated (federation running) and Stopped (done) here,
+     * straight to the orchestrator's status latch.  All its timing peers are
+     * therefore downstream. */
     if (init_sim) { init_sim->send = fed_status_receive; init_sim->send_ctx = &fed; }
     /* The orchestrator is the configurator: push the run config to every node it
      * hosts in-process (init always; ctrl/dev when co-hosted inproc).  Cross-hop
@@ -741,10 +741,10 @@ int main(int argc, char *argv[])
         if (tu->bind(tu->self, init_socket, "ctrl/tx") != FSS_SEND_OK) {
             fprintf(stderr, "[FAIL] principle: bind init/socket -> ctrl/tx\n"); goto pdone;
         }
-        /* hop1 inproc fss/time both ways (init's downstream port is fss/time/down),
-         * then upgrade both sends to demuxing shims for the readiness wave. */
+        /* hop1 inproc fss/time both ways, then upgrade both sends to demuxing
+         * shims so the readiness wave rides them. */
         if (tu->bind(tu->self, init_time, "ctrl/fss/time") != FSS_SEND_OK ||
-            tu->bind(tu->self, ctrl_t0, "init/fss/time/down") != FSS_SEND_OK) {
+            tu->bind(tu->self, ctrl_t0, "init/fss/time") != FSS_SEND_OK) {
             fprintf(stderr, "[FAIL] principle: bind inproc hop1 fss/time\n"); goto pdone;
         }
         inproc_link_shim(init_time, &ip_h1_dn, ctrl_t0, ctrl_sim);  /* init -> ctrl */

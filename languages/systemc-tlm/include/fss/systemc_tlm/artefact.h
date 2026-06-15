@@ -389,19 +389,22 @@ public:
     }
 
 private:
-    /* Classify each timing peer by the standard naming convention: the port
-     * named exactly "fss/time" is the UPSTREAM peer (toward the source); any
-     * "fss/time/<tag>" peer is DOWNSTREAM (toward a sink).  A node with no
-     * "fss/time" port is the HEAD — its upstream is the orchestrator, reached on
-     * the fss/sim port's send.  Called under mu_ once binding is complete. */
+    /* Classify each timing peer's chain direction.  The HEAD (source) is the node
+     * whose fss/sim port carries a SEND — only the orchestrator installs one, on
+     * the federation head, so this is a language-agnostic marker.  The head has
+     * no upstream peer (it reports UP to the orchestrator on fss/sim), so ALL its
+     * timing peers are downstream.  Every other node reaches its upstream peer on
+     * the port named exactly "fss/time"; any "fss/time/<tag>" peer is downstream
+     * (toward a sink).  Called under mu_ once binding is complete. */
     void classify_chain_locked()
     {
         if (chain_classified_) return;
+        bool head = (sim_port_ready_ && sim_port_.endpoint.send != nullptr);
         upstream_idx_ = -1;
         n_downstream_ = 0;
         for (int i = 0; i < n_time_ports_; ++i) {
-            if (time_ports_[i].name == "fss/time") upstream_idx_ = i;   /* upstream */
-            else                                   ++n_downstream_;     /* downstream */
+            if (!head && time_ports_[i].name == "fss/time") upstream_idx_ = i;   /* upstream */
+            else                                            ++n_downstream_;     /* downstream */
         }
         chain_classified_ = true;
     }

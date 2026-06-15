@@ -32,7 +32,7 @@
  *   "can_tx"        outbound can::frame
  *   "fss/time"      timing peer 0 (upstream initiator)
  *   "fss/time/dev"  timing peer 1 (downstream device)
- *   "fss/sim"       spawns clock on SIM_STARTED
+ *   "fss/sim"       upward readiness wave; starts clock when gate opens
  */
 #include "fmi.h"
 #include "fmi3LsBusUtil.h"
@@ -45,6 +45,7 @@
 #include "fss/known_carriers/tlm_id.h"   /* FSS_TLM_ID / FSS_TLM_META */
 #include "fss/known_carriers/can_id.h"   /* FSS_CAN_ID / FSS_CAN_META */
 #include "fss/c/meta.h"
+#include "fss/core_protocols/sim.h"      /* FSS_SIM_ID */
 
 #include <pthread.h>
 #include <time.h>
@@ -76,7 +77,10 @@
 #define DRAIN_EVERY     10                  /* drain one frame per 10 quanta */
 #define OP_BUF_SIZE     256
 #define FLAT_META_CAP   2048
-#define SIM_STARTED     2u
+#define SIM_BOUND       0u  /* sim::EventCode::Bound      */
+#define SIM_ELABORATED  1u  /* sim::EventCode::Elaborated */
+#define SIM_STARTED     2u  /* sim::EventCode::Started    */
+#define SIM_STOPPED     5u  /* sim::EventCode::Stopped    */
 
 /* Per-peer context so time_receive knows which peer sent the window. */
 typedef struct { void *node; int idx; } time_peer_ctx;
@@ -112,10 +116,15 @@ typedef struct {
     int              peer_seen[MAX_TIME_PEERS];
     double           sim_time;     /* FMU time accumulator */
     int              ts_stop, ts_running;
+    /* upward readiness wave */
+    int              wired, downstream_ready, n_downstream, upstream_idx;
+    int              head, chain_classified;
     pthread_t        clock_thread;
     pthread_mutex_t  mu;
     pthread_cond_t   cv;
 } node_t;
+
+static void *clock_thread(void *arg);   /* forward — defined after helpers */
 
 static uint64_t ts_to_ps(int32_t unit, uint64_t value)
 {
@@ -187,23 +196,37 @@ static int ts_send(node_t *n, int idx, uint64_t lower_ps, uint64_t upper)
     return ep->send(ep->send_ctx, &c);
 }
 
-/* Readiness barrier: fss/time is a reliable round-trip — ts_send returns
- * FSS_SEND_OK only once that peer's receiver is matched and has taken the
- * window.  As a RELAY we confirm BOTH peers' first window before advancing, so a
- * window lost to transport-discovery latency (zenoh query/reply not yet matched
- * at startup) can't strand us blocked at our bound forever.  Thereafter windows
- * are fire-and-forget. */
-static void ts_confirm(node_t *n)
+/* Announce Elaborated UP to our upstream peer (peer 0, "fss/time").  Retry until
+ * delivered (readiness handshake, NOT a data window). */
+static void send_sim_up(node_t *n)
 {
-    for (int i = 0; i < n->n_time; ++i) {
-        while (ts_send(n, i, 0, TIME_QUANTUM_PS) != FSS_SEND_OK) {
-            pthread_mutex_lock(&n->mu);
-            int stop = n->ts_stop;
-            pthread_mutex_unlock(&n->mu);
-            if (stop) return;
-            struct timespec ts = { 0, 2 * 1000000L }; nanosleep(&ts, NULL);
-        }
+    fss_endpoint_t *up = (n->upstream_idx >= 0) ? &n->time_eps[n->upstream_idx] : &n->sim;
+    if (!up || !up->send) return;
+    uint32_t code = SIM_ELABORATED;
+    uint8_t  buf[4]; memcpy(buf, &code, 4);
+    fss_carrier_t c; memset(&c, 0, sizeof(c));
+    c.id = FSS_SIM_ID; c.data_ptr = buf; c.data_size = 4;
+    for (;;) {
+        if (up->send(up->send_ctx, &c) == FSS_SEND_OK) return;
+        pthread_mutex_lock(&n->mu);
+        int stop = n->ts_stop;
+        pthread_mutex_unlock(&n->mu);
+        if (stop) return;
+        struct timespec ts = { 0, 2 * 1000000L }; nanosleep(&ts, NULL);
     }
+}
+
+/* START BARRIER: spawn the clock once wired AND all downstream peers ready.
+ * The relay (n_downstream==1, "fss/time/dev") waits for one Elaborated.
+ * Called from sim_receive. */
+static void try_start(node_t *n)
+{
+    if (!n->wired || n->downstream_ready < n->n_downstream) return;
+    pthread_mutex_lock(&n->mu);
+    int spawn = !n->ts_running && !n->ts_stop;
+    if (spawn) n->ts_running = 1;
+    pthread_mutex_unlock(&n->mu);
+    if (spawn) pthread_create(&n->clock_thread, NULL, clock_thread, n);
 }
 
 /* Inbound on "tx": the round-trip TLM register-write from the initiator. */
@@ -314,7 +337,7 @@ static void *clock_thread(void *arg)
     node_t *n = (node_t *)arg;
     const uint64_t q = TIME_QUANTUM_PS;
     uint64_t quantum_count = 0;
-    ts_confirm(n);   /* readiness barrier: prove both channels live before advancing */
+    send_sim_up(n);   /* announce Elaborated UP before advancing time */
     for (;;) {
         uint64_t old_now, next; int have; queued_tx_t req;
         pthread_mutex_lock(&n->mu);
@@ -374,18 +397,35 @@ static void *clock_thread(void *arg)
     return NULL;
 }
 
-/* fss/sim: on Started, spawn the clock thread. */
+/* fss/sim: upward readiness wave dispatcher.
+ *   Bound|Started → classify chain + mark wired + try_start;
+ *   Elaborated    → count downstream peer ("fss/time/dev") + try_start;
+ *   Stopped       → existing stop. */
 static int sim_receive(void *self, fss_carrier_t *c)
 {
     node_t *n = (node_t *)self;
     if (!c || !c->data_ptr || c->data_size < 4) return FSS_SEND_OK;
     uint32_t code; memcpy(&code, c->data_ptr, 4);
-    if (code != SIM_STARTED) return FSS_SEND_OK;
-    pthread_mutex_lock(&n->mu);
-    int spawn = !n->ts_running && !n->ts_stop;
-    if (spawn) n->ts_running = 1;
-    pthread_mutex_unlock(&n->mu);
-    if (spawn) pthread_create(&n->clock_thread, NULL, clock_thread, n);
+    if (code == SIM_BOUND || code == SIM_STARTED) {
+        if (!n->chain_classified) {
+            /* Controller is a relay: peer 0 ("fss/time") is upstream,
+             * peer 1 ("fss/time/dev") is downstream (n_downstream=1). */
+            n->head         = (n->sim.send != NULL);
+            n->upstream_idx = n->head ? -1 : 0;   /* non-head: upstream = peer 0 */
+            n->n_downstream = n->head ? n->n_time : (n->n_time > 1 ? n->n_time - 1 : 0);
+            n->chain_classified = 1;
+        }
+        n->wired = 1;
+        try_start(n);
+    } else if (code == SIM_ELABORATED) {
+        ++n->downstream_ready;
+        try_start(n);
+    } else if (code == SIM_STOPPED) {
+        pthread_mutex_lock(&n->mu);
+        n->ts_stop = 1;
+        pthread_cond_broadcast(&n->cv);
+        pthread_mutex_unlock(&n->mu);
+    }
     return FSS_SEND_OK;
 }
 

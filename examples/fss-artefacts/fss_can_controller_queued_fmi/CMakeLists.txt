@@ -17,6 +17,10 @@ if(NOT FSS_TLM_ID_HEADER_AVAILABLE OR NOT TARGET fss-known-carrier-tlm
     message(STATUS "examples/fss_can_controller_queued_fmi: skipped — TLM/CAN carrier headers not generated")
     return()
 endif()
+if(NOT FSS_SIM_ID_HEADER_AVAILABLE OR NOT TARGET fss-sim-id)
+    message(STATUS "examples/fss_can_controller_queued_fmi: skipped — FSS_SIM_ID header not generated")
+    return()
+endif()
 
 find_package(Threads REQUIRED)
 
@@ -32,8 +36,9 @@ target_link_libraries(fss_can_controller_queued_fmi PRIVATE
     fss-known-carrier-tlm
     fss-known-carrier-can
     fss-lang-c-meta
+    fss-sim-id
     fss-abi
     Threads::Threads)
 target_compile_definitions(fss_can_controller_queued_fmi PRIVATE
     FSS_FMU_PATH="$<TARGET_FILE:can_controller>")
-add_dependencies(fss_can_controller_queued_fmi can_controller fss-tlm-id-gen fss-can-id-gen)
+add_dependencies(fss_can_controller_queued_fmi can_controller fss-tlm-id-gen fss-can-id-gen fss-sim-id-gen)

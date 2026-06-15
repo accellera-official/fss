@@ -33,6 +33,7 @@
 #include "fss/artefact_abi.h"
 #include "fss/endpoint.h"
 #include "fss/core_protocols/config.h"   /* generated: FSS_CONFIG_ID */
+#include "fss/core_protocols/sim.h"      /* generated: FSS_SIM_ID    */
 
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
@@ -53,7 +54,10 @@
 
 #define MAX_EP        4
 #define EP_NAME_CAP   32
-#define SIM_STARTED   2u   /* sim::EventCode::Started (atoms/sim/EventCode) */
+#define SIM_BOUND      0u  /* sim::EventCode::Bound      */
+#define SIM_ELABORATED 1u  /* sim::EventCode::Elaborated */
+#define SIM_STARTED    2u  /* sim::EventCode::Started    */
+#define SIM_STOPPED    5u  /* sim::EventCode::Stopped    */
 
 /* Time-sync (the non-C++ analogue of the SystemC sc_sync_window — native C in the
  * loader).  A Python model has no kernel, so the LOADER owns an invented clock
@@ -104,11 +108,21 @@ struct py_node {
     pthread_t      clock_thread;
     pthread_mutex_t ts_mu;
     pthread_cond_t  ts_cv;
+
+    /* --- upward readiness wave (START BARRIER) ----------------------------- */
+    int            wired;              /* Bound (or Started) received           */
+    int            downstream_ready;  /* count of Elaborated received          */
+    int            n_downstream;      /* peers we await before starting        */
+    int            upstream_idx;      /* time_eps[] index of upstream, or -1   */
+    int            head;              /* 1 iff sim.send != NULL (orchestrator)  */
+    int            chain_classified;  /* classify done once on wired           */
+    int            start_fired;       /* try_start ran (guard against re-entry) */
 };
 
 /* Time-sync forward declarations (defined below, used by the endpoint callbacks). */
 static void  ts_request_stop(py_node *n);
 static void *ts_clock_thread(void *arg);
+static void  try_start(py_node *n);   /* START BARRIER: fire clock + model start when gate opens */
 
 /* Find an outbound endpoint by name, or NULL. */
 static fss_endpoint_t *find_out(py_node *n, const char *name)
@@ -227,41 +241,39 @@ static int config_receive(void *self, fss_carrier_t *c)
     return FSS_SEND_OK;
 }
 
-/* fss/sim: on Started, fire the model's start() and send each spec it yields.
- * (Other lifecycle codes are accepted and ignored.) */
+/* fss/sim: upward readiness wave dispatcher.
+ *   Bound|Started → mark wired + classify chain + try_start;
+ *   Elaborated    → count downstream peer running + try_start;
+ *   Stopped       → existing stop behaviour. */
 static int sim_receive(void *self, fss_carrier_t *c)
 {
     py_node *n = (py_node *)self;
     if (!n->obj || !c || !c->data_ptr || c->data_size < 4) return FSS_SEND_OK;
     uint32_t code;
     memcpy(&code, c->data_ptr, 4);
-    if (code != SIM_STARTED) return FSS_SEND_OK;
 
-    /* If any fss/time port was bound, engage the invented clock now (no GIL: the
-     * clock thread runs the window protocol in pure C). */
-    if (n->n_time > 0 && !n->ts_running) {
-        n->ts_running = 1;
-        pthread_create(&n->clock_thread, NULL, ts_clock_thread, n);
-    }
-
-    if (!n->has_start) return FSS_SEND_OK;
-
-    PyGILState_STATE gil = PyGILState_Ensure();
-    PyObject *seq = PyObject_CallMethod(n->obj, "start", NULL);
-    if (seq) {
-        PyObject *it = PyObject_GetIter(seq);
-        if (it) {
-            PyObject *spec;
-            while ((spec = PyIter_Next(it)) != NULL) {
-                send_spec(n, spec);
-                Py_DECREF(spec);
+    if (code == SIM_BOUND || code == SIM_STARTED) {
+        /* Classify chain role once, then mark wired and try to start. */
+        if (!n->chain_classified) {
+            n->head         = (n->sim.send != NULL);
+            n->upstream_idx = -1;
+            n->n_downstream = 0;
+            for (int i = 0; i < n->n_time; ++i) {
+                if (!n->head && strcmp(n->time_names[i], "fss/time") == 0)
+                    n->upstream_idx = i;
+                else
+                    ++n->n_downstream;
             }
-            Py_DECREF(it);
+            n->chain_classified = 1;
         }
-        Py_DECREF(seq);
+        n->wired = 1;
+        try_start(n);
+    } else if (code == SIM_ELABORATED) {
+        ++n->downstream_ready;
+        try_start(n);
+    } else if (code == SIM_STOPPED) {
+        ts_request_stop(n);
     }
-    if (PyErr_Occurred()) PyErr_Print();
-    PyGILState_Release(gil);
     return FSS_SEND_OK;
 }
 
@@ -402,22 +414,25 @@ static int ts_send(py_node *n, int idx, uint64_t lower_ps, uint64_t upper)
     return ep->send(ep->send_ctx, &c);
 }
 
-/* Readiness barrier: fss/time is a reliable round-trip — ts_send returns
- * FSS_SEND_OK only once that peer's receiver is matched and has taken the
- * window.  Confirm each peer's first window before advancing, so a window lost
- * to transport-discovery latency (zenoh query/reply not yet matched at startup)
- * can't strand us blocked at our bound forever.  Thereafter windows are
- * fire-and-forget. */
-static void ts_confirm(py_node *n)
+/* Announce Elaborated UP the chain: on the upstream time-peer endpoint (non-head)
+ * or on the fss/sim endpoint's send (head → orchestrator).  Retry until delivered
+ * (readiness handshake; NOT a data window), mirroring the SC send_sim_up helper. */
+static void ts_send_elaborated_up(py_node *n)
 {
-    for (int i = 0; i < n->n_time; ++i) {
-        while (ts_send(n, i, 0, TIME_QUANTUM_PS) != FSS_SEND_OK) {
-            pthread_mutex_lock(&n->ts_mu);
-            int stop = n->ts_stop;
-            pthread_mutex_unlock(&n->ts_mu);
-            if (stop) return;
-            struct timespec ts = { 0, 2 * 1000000L }; nanosleep(&ts, NULL);
-        }
+    fss_endpoint_t *up = (n->upstream_idx >= 0)
+                             ? &n->time_eps[n->upstream_idx]
+                             : &n->sim;
+    if (!up || !up->send) return;
+    uint32_t code = SIM_ELABORATED;
+    uint8_t  buf[4]; memcpy(buf, &code, 4);
+    fss_carrier_t c; memset(&c, 0, sizeof(c));
+    c.id = FSS_SIM_ID; c.data_ptr = buf; c.data_size = 4;
+    while (up->send(up->send_ctx, &c) != FSS_SEND_OK) {
+        pthread_mutex_lock(&n->ts_mu);
+        int stop = n->ts_stop;
+        pthread_mutex_unlock(&n->ts_mu);
+        if (stop) return;
+        struct timespec ts = { 0, 2 * 1000000L }; nanosleep(&ts, NULL);
     }
 }
 
@@ -451,7 +466,10 @@ static void *ts_clock_thread(void *arg)
 {
     py_node *n = (py_node *)arg;
     const uint64_t q = TIME_QUANTUM_PS;
-    ts_confirm(n);   /* readiness barrier: prove the channel(s) live before advancing */
+    /* Readiness wave: announce Elaborated UP before advancing time so the upstream
+     * peer is guaranteed to be running before it receives any window (pure fire-
+     * and-forget thereafter — no first-window retry needed). */
+    ts_send_elaborated_up(n);
     for (;;) {
         uint64_t now;
         pthread_mutex_lock(&n->ts_mu);
@@ -498,6 +516,45 @@ static void ts_request_stop(py_node *n)
     n->ts_stop = 1;
     pthread_cond_broadcast(&n->ts_cv);
     pthread_mutex_unlock(&n->ts_mu);
+}
+
+/* START BARRIER: start the clock (and run the model's start() once) only when
+ * this node is wired AND all its downstream time-peers have reported Elaborated.
+ * The sink (n_downstream==0) fires as soon as wired.  Called from sim_receive. */
+static void try_start(py_node *n)
+{
+    if (!n->wired || n->downstream_ready < n->n_downstream) return;
+    if (n->start_fired || n->ts_stop) return;
+    n->start_fired = 1;
+
+    /* Spawn the clock thread (pure C, no GIL): it will announce Elaborated UP
+     * then run the steady-state window loop. */
+    if (n->n_time > 0) {
+        n->ts_running = 1;
+        pthread_create(&n->clock_thread, NULL, ts_clock_thread, n);
+    }
+
+    /* Fire the model's start() produce block (same as the old SIM_STARTED path,
+     * now deferred until the run gate opens).  n_time==0 nodes have no clock but
+     * still need to produce on start.  Acquire the GIL — Python C-API. */
+    if (!n->has_start) return;
+
+    PyGILState_STATE gil = PyGILState_Ensure();
+    PyObject *seq = PyObject_CallMethod(n->obj, "start", NULL);
+    if (seq) {
+        PyObject *it = PyObject_GetIter(seq);
+        if (it) {
+            PyObject *spec;
+            while ((spec = PyIter_Next(it)) != NULL) {
+                send_spec(n, spec);   /* releases GIL across each outbound send */
+                Py_DECREF(spec);
+            }
+            Py_DECREF(it);
+        }
+        Py_DECREF(seq);
+    }
+    if (PyErr_Occurred()) PyErr_Print();
+    PyGILState_Release(gil);
 }
 
 FSS_EXPORT fss_node_t *fss_create(fss_transport_t *transport, const char *name)

@@ -18,7 +18,7 @@
  *
  *   "socket"   outbound — flat tlm::transaction TX-write
  *   "fss/time" timing peer (single, idx 0)
- *   "fss/sim"  spawns clock on SIM_STARTED
+ *   "fss/sim"  upward readiness wave; starts clock when gate opens
  */
 #include "fmi.h"
 #include "fmi3LsBusUtil.h"
@@ -32,6 +32,7 @@
 #include "fss/core_protocols/config.h"   /* FSS_CONFIG_ID */
 #include "fss/c/meta.h"                  /* fss_meta_flatten / fss_meta_resolve */
 #include "fss/c/cfg_json.h"              /* fss_cfg_json_get_u64 */
+#include "fss/core_protocols/sim.h"      /* FSS_SIM_ID */
 
 #include <pthread.h>
 #include <time.h>
@@ -58,7 +59,10 @@
 #define FMU_STEP_SIZE   0.001               /* FMU natural period (1 ms) */
 #define PRODUCE_EVERY   12                  /* emit 1 frame per 12 quanta */
 #define PRODUCE_MAX     16
-#define SIM_STARTED     2u
+#define SIM_BOUND       0u  /* sim::EventCode::Bound      */
+#define SIM_ELABORATED  1u  /* sim::EventCode::Elaborated */
+#define SIM_STARTED     2u  /* sim::EventCode::Started    */
+#define SIM_STOPPED     5u  /* sim::EventCode::Stopped    */
 
 #define FLAT_META_CAP   2048
 #define GP_BYTES        72
@@ -89,10 +93,15 @@ typedef struct {
     uint64_t         produce_every; /* quanta between emissions (= period_us)    */
     uint64_t         produce_max;   /* total frames to emit (= "frames")         */
     int              ts_stop, ts_running;
+    /* upward readiness wave */
+    int              wired, downstream_ready, n_downstream, upstream_idx;
+    int              head, chain_classified;
     pthread_t        clock_thread;
     pthread_mutex_t  mu;
     pthread_cond_t   cv;
 } node_t;
+
+static void *clock_thread(void *arg);   /* forward — defined after helpers */
 
 static uint64_t ts_to_ps(int32_t unit, uint64_t value)
 {
@@ -155,21 +164,37 @@ static int ts_send(node_t *n, uint64_t lower_ps, uint64_t upper)
     return n->time_ep.send(n->time_ep.send_ctx, &c);
 }
 
-/* Readiness barrier: fss/time is a reliable round-trip — ts_send returns
- * FSS_SEND_OK only once the peer's receiver is matched and has taken the window.
- * Confirm the first window before advancing, so a window lost to transport-
- * discovery latency (zenoh query/reply not yet matched at startup) can't strand
- * us blocked at our bound forever.  Thereafter windows are fire-and-forget. */
-static void ts_confirm(node_t *n)
+/* Announce Elaborated UP the chain.  Head (sim.send present) → sends on fss/sim;
+ * non-head → sends on the upstream time-peer endpoint.  Retry until delivered
+ * (readiness handshake, NOT a data window). */
+static void send_sim_up(node_t *n)
 {
+    fss_endpoint_t *up = (n->upstream_idx >= 0) ? &n->time_ep : &n->sim;
+    if (!up || !up->send) return;
+    uint32_t code = SIM_ELABORATED;
+    uint8_t  buf[4]; memcpy(buf, &code, 4);
+    fss_carrier_t c; memset(&c, 0, sizeof(c));
+    c.id = FSS_SIM_ID; c.data_ptr = buf; c.data_size = 4;
     for (;;) {
-        if (ts_send(n, 0, TIME_QUANTUM_PS) == FSS_SEND_OK) return;
+        if (up->send(up->send_ctx, &c) == FSS_SEND_OK) return;
         pthread_mutex_lock(&n->mu);
         int stop = n->ts_stop;
         pthread_mutex_unlock(&n->mu);
         if (stop) return;
         struct timespec ts = { 0, 2 * 1000000L }; nanosleep(&ts, NULL);
     }
+}
+
+/* START BARRIER: spawn the clock once wired AND all downstream peers ready.
+ * The sink (n_downstream==0) fires as soon as wired.  Called from sim_receive. */
+static void try_start(node_t *n)
+{
+    if (!n->wired || n->downstream_ready < n->n_downstream) return;
+    pthread_mutex_lock(&n->mu);
+    int spawn = !n->ts_running && !n->ts_stop;
+    if (spawn) n->ts_running = 1;
+    pthread_mutex_unlock(&n->mu);
+    if (spawn) pthread_create(&n->clock_thread, NULL, clock_thread, n);
 }
 
 /* Build and emit one flat tlm::transaction WRITE on "socket". */
@@ -202,7 +227,7 @@ static void *clock_thread(void *arg)
     node_t *n = (node_t *)arg;
     const uint64_t q = TIME_QUANTUM_PS;
     uint64_t quantum_count = 0;
-    ts_confirm(n);   /* readiness barrier: prove the channel live before advancing */
+    send_sim_up(n);   /* announce Elaborated UP before advancing time */
     for (;;) {
         uint64_t old_now, next;
         pthread_mutex_lock(&n->mu);
@@ -276,18 +301,35 @@ static int config_receive(void *self, fss_carrier_t *c)
     return FSS_SEND_OK;
 }
 
-/* fss/sim: on Started, spawn the clock thread. */
+/* fss/sim: upward readiness wave dispatcher.
+ *   Bound|Started → classify chain + mark wired + try_start;
+ *   Elaborated    → count downstream peer + try_start;
+ *   Stopped       → existing stop. */
 static int sim_receive(void *self, fss_carrier_t *c)
 {
     node_t *n = (node_t *)self;
     if (!c || !c->data_ptr || c->data_size < 4) return FSS_SEND_OK;
     uint32_t code; memcpy(&code, c->data_ptr, 4);
-    if (code != SIM_STARTED) return FSS_SEND_OK;
-    pthread_mutex_lock(&n->mu);
-    int spawn = !n->ts_running && !n->ts_stop;
-    if (spawn) n->ts_running = 1;
-    pthread_mutex_unlock(&n->mu);
-    if (spawn) pthread_create(&n->clock_thread, NULL, clock_thread, n);
+    if (code == SIM_BOUND || code == SIM_STARTED) {
+        if (!n->chain_classified) {
+            /* Initiator is the HEAD (sim.send present); its single fss/time
+             * peer is downstream (n_downstream=1, upstream_idx=-1). */
+            n->head         = (n->sim.send != NULL);
+            n->upstream_idx = -1;   /* head: no upstream — report on fss/sim */
+            n->n_downstream = 1;    /* single fss/time peer is downstream     */
+            n->chain_classified = 1;
+        }
+        n->wired = 1;
+        try_start(n);
+    } else if (code == SIM_ELABORATED) {
+        ++n->downstream_ready;
+        try_start(n);
+    } else if (code == SIM_STOPPED) {
+        pthread_mutex_lock(&n->mu);
+        n->ts_stop = 1;
+        pthread_cond_broadcast(&n->cv);
+        pthread_mutex_unlock(&n->mu);
+    }
     return FSS_SEND_OK;
 }
 

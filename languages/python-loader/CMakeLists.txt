@@ -24,5 +24,11 @@ if(TARGET fss-config-id)
     target_link_libraries(fss-python-loader INTERFACE fss-config-id)
 endif()
 
+# The loader dispatches sim::event on fss/sim — it needs the generated
+# fss/core_protocols/sim.h (FSS_SIM_ID) for the upward readiness wave.
+if(TARGET fss-sim-id)
+    target_link_libraries(fss-python-loader INTERFACE fss-sim-id)
+endif()
+
 # Signal availability to consumers (the per-model python artefacts).
 set(FSS_PYTHON_LOADER_AVAILABLE ON CACHE INTERNAL "python-loader is buildable")

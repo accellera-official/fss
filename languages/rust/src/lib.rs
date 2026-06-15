@@ -62,10 +62,12 @@ pub const FSS_SEND_OK: c_int = 0;
 pub const FSS_SEND_UNBOUND: c_int = 1;
 pub const FSS_SEND_NO_RECEIVER: c_int = 2;
 
-/// `sim::EventCode::Started` (atoms/sim/EventCode.libsonnet default_encoding) at
-/// byte 0 of a sim::event carrier. The standard `fss/sim` control port fires a
-/// model's start hook when it receives this code.
+/// sim::EventCode values (atoms/sim/EventCode.libsonnet default_encoding) at
+/// byte 0 of a sim::event carrier.
+pub const SIM_BOUND: u32 = 0;
+pub const SIM_ELABORATED: u32 = 1;
 pub const SIM_STARTED: u32 = 2;
+pub const SIM_STOPPED: u32 = 5;
 
 /// Mirror of `fss_carrier_t` (`abi/include/fss/carrier.h`). `data_ptr`/`meta_ptr`
 /// are process pointers in memory (offsets on the wire). Strict 40-byte layout.
@@ -327,6 +329,9 @@ use std::thread::JoinHandle;
 /// `fss/core_protocols/time_sync.h`.
 pub const FSS_TIME_ID: u64 = 0xf13a_7a68_c87a_6127;
 
+/// The sim::event carrier id (FSS_SIM_ID, from sim/event.jsonnet).
+pub const FSS_SIM_ID: u64 = 0x893d_9179_e7c9_9450;
+
 /// The config::param_request carrier id (from config/param_request.jsonnet).  A
 /// fixed core protocol the binding owns; must match the generated
 /// `fss/core_protocols/config.h` (FSS_CONFIG_ID).
@@ -403,6 +408,7 @@ struct PeerSlot {
     seen: bool,        // has sent us a real (bounded) window
     last_from_ps: u64, // its last-reported clock (for skew)
     upper_ps: u64,     // its latest Upper in ps (u64::MAX = detached/open); 0 = none yet
+    upstream: bool,    // true iff this is the upstream timing peer (tag == "")
 }
 
 struct TsState {
@@ -412,6 +418,14 @@ struct TsState {
     max_skew_ps: u64,
     stop: bool,
     thread: Option<JoinHandle<()>>,
+    // Wave state (START BARRIER)
+    wired: bool,
+    downstream_ready: usize,
+    upstream_idx: Option<usize>,   // index of "fss/time" peer; None = head
+    n_downstream: usize,           // peers that are downstream (must send Elaborated)
+    head: bool,                    // fss/sim endpoint has a send installed
+    classified: bool,
+    sim_ep: SendPtr,               // fss/sim endpoint ptr for head detection
 }
 
 struct TsInner {
@@ -475,6 +489,13 @@ impl TimeSync {
                     max_skew_ps: 0,
                     stop: false,
                     thread: None,
+                    wired: false,
+                    downstream_ready: 0,
+                    upstream_idx: None,
+                    n_downstream: 0,
+                    head: false,
+                    classified: false,
+                    sim_ep: SendPtr(std::ptr::null_mut()),
                 }),
                 cv: Condvar::new(),
             }),
@@ -508,8 +529,9 @@ impl TimeSync {
     }
 
     /// Add the timing-peer port(s) (`""` → `fss/time`, `"dev"` → `fss/time/dev`)
-    /// and the `fss/sim` Started hook that spawns the clock thread.  Call after
-    /// the model's own data endpoints are added (endpoint addresses are stable).
+    /// and the `fss/sim` control port that drives the upward readiness wave.
+    /// Call after the model's own data endpoints are added (endpoint addresses
+    /// are stable).
     pub fn install(&self, node: &mut Node, peer_tags: &[&str]) {
         for (i, tag) in peer_tags.iter().enumerate() {
             let name = if tag.is_empty() {
@@ -519,6 +541,7 @@ impl TimeSync {
             };
             let inner = self.inner.clone();
             let idx = i;
+            let is_upstream = tag.is_empty();
             node.add_endpoint(&name, move |c: &mut Carrier| {
                 ts_on_window(&inner, idx, c);
                 FSS_SEND_OK
@@ -529,16 +552,23 @@ impl TimeSync {
                 seen: false,
                 last_from_ps: 0,
                 upper_ps: 0,
+                upstream: is_upstream,
             });
         }
+        // Add the fss/sim control port; capture ptr for head detection after add.
         let inner = self.inner.clone();
-        node.on_start(move || {
-            let mut st = inner.st.lock().unwrap();
-            if st.thread.is_none() && !st.stop {
-                let ci = inner.clone();
-                st.thread = Some(std::thread::spawn(move || ts_clock_loop(ci)));
+        node.add_endpoint("fss/sim", move |c: &mut Carrier| {
+            let data = unsafe { c.data() };
+            if c.id == FSS_SIM_ID && data.len() >= 4 {
+                let code = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+                ts_on_sim(&inner, code);
             }
+            FSS_SEND_OK
         });
+        // Capture the fss/sim endpoint ptr for head detection (send filled by
+        // transport at bind iff this node is the head).
+        let sim_ep = node.endpoint_ptr("fss/sim");
+        self.inner.st.lock().unwrap().sim_ep = SendPtr(sim_ep);
     }
 }
 
@@ -620,8 +650,8 @@ fn recompute_granted(st: &mut TsState, quantum_ps: u64) {
 /// report skew.
 fn ts_clock_loop(inner: Arc<TsInner>) {
     let q = inner.quantum_ps;
-    // Confirm each peer's channel is live before advancing (see ts_confirm_peers).
-    ts_confirm_peers(&inner);
+    // Announce Elaborated UP (replaces the old ts_confirm_peers first-window retry).
+    ts_send_elaborated_up(&inner);
     loop {
         let now = {
             let mut st = inner.st.lock().unwrap();
@@ -682,28 +712,98 @@ fn ts_send_one(ep: *mut Endpoint, buf: &mut [u8; TW_SIZE]) -> c_int {
     unsafe { send_on(ep, &mut c) }
 }
 
-// Readiness barrier.  fss/time is a reliable round-trip (zenoh query/reply, shm
-// reply-ring): send_on returns FSS_SEND_OK only once the peer's receiver is
-// matched and has taken the window.  Confirm the FIRST window to each peer
-// before advancing — a window lost to transport-discovery latency (zenoh
-// query/reply not yet matched at startup) would otherwise leave us blocked at
-// our bound forever, since the peer never saw it and so never grants.  Retry
-// only this first send per peer; thereafter every window is fire-and-forget.
-fn ts_confirm_peers(inner: &Arc<TsInner>) {
-    let q = inner.quantum_ps;
-    let ptrs: Vec<*mut Endpoint> = {
-        let st = inner.st.lock().unwrap();
-        st.peers.iter().map(|p| p.ep.0).collect()
-    };
-    let mut buf = [0u8; TW_SIZE];
-    ts_pack_window(&mut buf, 0, q);
-    for p in ptrs {
-        while ts_send_one(p, &mut buf) != FSS_SEND_OK {
-            if inner.st.lock().unwrap().stop {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(2));
+/// Classify chain role once, when wired.  Head iff fss/sim endpoint has a send
+/// installed (the orchestrator installs it only on the head).  Called under st lock.
+fn ts_classify_locked(st: &mut TsState) {
+    if st.classified { return; }
+    let sim_ep = st.sim_ep.0;
+    let head = unsafe { !sim_ep.is_null() && (*sim_ep).send.is_some() };
+    st.head = head;
+    st.upstream_idx = None;
+    st.n_downstream = 0;
+    for (i, p) in st.peers.iter().enumerate() {
+        if !head && p.upstream {
+            st.upstream_idx = Some(i);    // upstream: the "fss/time" peer
+        } else {
+            st.n_downstream += 1;         // downstream toward sink
         }
+    }
+    st.classified = true;
+}
+
+/// Dispatch a sim::event received on fss/sim.
+fn ts_on_sim(inner: &Arc<TsInner>, code: u32) {
+    match code {
+        SIM_BOUND | SIM_STARTED => {
+            // "you are wired" — classify then arm the start gate
+            {
+                let mut st = inner.st.lock().unwrap();
+                ts_classify_locked(&mut st);
+                st.wired = true;
+            }
+            ts_try_start(inner);
+        }
+        SIM_ELABORATED => {
+            // a downstream peer is running
+            {
+                let mut st = inner.st.lock().unwrap();
+                st.downstream_ready += 1;
+            }
+            ts_try_start(inner);
+        }
+        SIM_STOPPED => {
+            let mut st = inner.st.lock().unwrap();
+            st.stop = true;
+            inner.cv.notify_all();
+        }
+        _ => {}
+    }
+}
+
+/// Try-start gate: spawn the clock if wired AND all downstream peers ready.
+fn ts_try_start(inner: &Arc<TsInner>) {
+    let mut st = inner.st.lock().unwrap();
+    if st.thread.is_some() || st.stop {
+        return;
+    }
+    if st.wired && st.downstream_ready >= st.n_downstream {
+        let ci = inner.clone();
+        st.thread = Some(std::thread::spawn(move || ts_clock_loop(ci)));
+    }
+}
+
+/// Send a sim::event carrier UP the chain: on the fss/sim endpoint if head,
+/// otherwise on the upstream "fss/time" peer endpoint.
+/// Retry until FSS_SEND_OK (readiness handshake — NOT a data window).
+fn ts_send_elaborated_up(inner: &Arc<TsInner>) {
+    // Choose the upstream endpoint pointer.
+    let ep: *mut Endpoint = {
+        let st = inner.st.lock().unwrap();
+        if st.head {
+            st.sim_ep.0
+        } else {
+            match st.upstream_idx {
+                Some(i) => st.peers[i].ep.0,
+                None    => return, // no upstream and not head — nothing to send
+            }
+        }
+    };
+    if ep.is_null() { return; }
+    // Build sim::event carrier {event_code = SIM_ELABORATED (1) LE @0}.
+    let mut buf = [0u8; 4];
+    buf[0..4].copy_from_slice(&SIM_ELABORATED.to_le_bytes());
+    let mut c = Carrier {
+        id: FSS_SIM_ID,
+        data_ptr: buf.as_mut_ptr() as *mut c_void,
+        data_size: 4,
+        meta_ptr: std::ptr::null_mut(),
+        meta_size: 0,
+    };
+    // Retry until delivered — the upstream won't send us a window until we do.
+    loop {
+        if unsafe { send_on(ep, &mut c) } == FSS_SEND_OK { break; }
+        if inner.st.lock().unwrap().stop { return; }
+        std::thread::sleep(std::time::Duration::from_millis(2));
     }
 }
 
