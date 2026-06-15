@@ -16,14 +16,19 @@
 # meta, not a shared C++ ABI, which is the whole point of the standard (see
 # typeid-crosslang-decision).  The host drives any artefact by path.
 #
-# RUNNING THE MATRIX: every cell passes, but the 512 CROSS-PROCESS cells each fork
-# children that exchange fss/time windows over shm/zenoh, so under -j parallel
-# OVERSUBSCRIPTION a handful of random cross-process cells hit a load-gated
-# teardown transient (a timeout, rarely a clock-thread/transport teardown race)
-# that passes on re-run.  This is contention, not a broken cell.  For a
-# deterministic green run let ctest absorb the transients:
+# RUNNING THE MATRIX: every cell passes, but the CROSS-PROCESS cells each fork
+# children running time-synced kernels, so under -j parallel OVERSUBSCRIPTION a
+# handful of random cross-process cells hit a known, PRE-EXISTING deadlock: a
+# synchronous cross-kernel b_transport into a node that is time-SUSPENDED at its
+# bound cannot be serviced (the suspended kernel wakes on the doorbell but
+# re-suspends before its dispatch thread runs), and if the caller must itself
+# advance to release that suspend, the two stall.  CPU starvation widens the race
+# window.  This is NOT the readiness wave and NOT a broken cell — it is the
+# passive/zero-handoff b_transport path that psystemc provides (see
+# docs/design/open-issues.md).  Until then, let ctest absorb the transient:
 #     ctest -L platform_matrix -j6 --repeat until-pass:3
-# The all-inproc cells (no forking) are unconditionally stable.
+# The all-inproc cells (no forking) are unconditionally stable; every cross-
+# process cell is rock-solid in isolation.
 
 if(NOT TARGET fss_inproc)
     message(STATUS "examples/platforms/can_bus skipped — fss_inproc not built")

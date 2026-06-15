@@ -61,12 +61,24 @@ The bind/lifecycle design is settled at the single-carrier level
 is the remaining open block.  Ties into needing a psystemc
 mid-elaboration pause.
 
-One piece of "barrier synchronisation" — the **point-to-point startup
-readiness barrier** — is now settled, but in the time-sync protocol rather
-than here: because `fss/time` rides a reliable round-trip, a node confirms its
-first window reached each peer (`send` → `FSS_SEND_OK`) before advancing, with
-no separate barrier carrier.  See `core_protocols/time-sync/README.md`
-("Startup readiness").  A *federation-wide* coordinator barrier is still open.
+The **startup readiness barrier** is now settled, as an explicit sim-status
+protocol (not by probing the data plane).  Readiness flows as an UPWARD wave
+along the federation chain: the sink starts first, each node announces
+`sim::event{Elaborated}` ("running") to its upstream once it is running and every
+downstream peer has, and the head reports the federation ready to the
+orchestrator.  `fss/time` is therefore pure fire-and-forget (the earlier
+first-window `FSS_SEND_OK` confirm is removed).  This composes node-to-node and
+node-to-orchestrator; see `core_protocols/sim-events/README.md`.  A
+*federation-wide* coordinator barrier for arbitrary DAGs (vs a chain) is still open.
+
+KNOWN LIMITATION (pre-existing, surfaced under load): a synchronous cross-kernel
+`b_transport` into a node that is *time-suspended* at its bound cannot be
+serviced — the suspended kernel wakes on the doorbell but re-suspends before its
+dispatch thread runs.  If the caller must itself advance to release that suspend,
+the two deadlock.  Rare; provoked only by CPU oversubscription (`-j` parallel
+test runs), so the platform matrix uses `ctest --repeat until-pass`.  The real
+fix is the passive/zero-handoff `b_transport` path (a foreign thread entering the
+kernel safely under lock) — i.e. psystemc.
 
 ## 8. Endpoint naming and discovery
 

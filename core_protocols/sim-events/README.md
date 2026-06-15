@@ -42,6 +42,42 @@ sequenceDiagram
 Single round-trip per event.  The host issues one carrier per phase
 transition; the artefact processes synchronously and returns Status.
 
+## Federation startup barrier — the readiness wave
+
+The lifecycle's first real choreography. A federation is a chain
+(orchestrator → source → … → sink). Because a node may synchronously depend on
+its downstream peer (e.g. a producer that polls a consumer), the federation
+starts **sink-first** and readiness flows **UP**:
+
+| Code | Flow | Meaning | Emit when |
+|------|------|---------|-----------|
+| `Bound`=0 | local | "you are wired" | whoever bound a node's endpoints tells it |
+| `Elaborated`=1 | UP (to upstream) | "I am running" | wired AND every downstream peer sent `Elaborated` |
+| `Stopped`=5 | UP (to upstream) | "done" | own work complete (sink: N frames; relay/source: + downstream `Stopped`) |
+
+A node leaves its bind window — elaborates and runs — only once it is `Bound`
+AND `downstream_ready == n_downstream` (the sink, with no downstream, runs on
+`Bound` alone). Having armed itself it announces `Elaborated` up and only then
+runs, so by the time its upstream sends it a window or a poll it is already
+servicing — which is what lets `fss/time` be pure fire-and-forget (no readiness
+probe on the data plane). The source's `Elaborated` tells the orchestrator the
+federation is running; its `Stopped`, that the federation is done.
+
+**One link carries time + sim (+ data), demultiplexed by `carrier.id`.** The
+readiness wave needs no dedicated channel: a node sends its `sim::event` on the
+SAME endpoint it uses for the time window to that neighbour, and the receiver's
+sink dispatches on `carrier.id` (`FSS_TIME_ID` → time port, `FSS_SIM_ID` → sim
+port). The HEAD is identified language-agnostically: the orchestrator installs a
+SEND on the head's `fss/sim` port (so the head reports up to the orchestrator
+there); every other node reports up on its upstream timing peer.
+
+**Native phase → code.** Each binding maps its own lifecycle to these codes in
+one place: SystemC gates `sc_start` on the wave and emits `Elaborated` after
+`sc_start(SC_ZERO_TIME)`; the Rust/Python/FMI invented-clock bindings gate the
+clock thread and emit `Elaborated` as its first act. Translation is confined to
+the binding (e.g. an FMI node maps FMU instantiate/initialize/terminate), so a
+mixed-language federation interoperates through these codes, not a shared ABI.
+
 ## Status
 
 - Atom composition: defined.
@@ -50,12 +86,12 @@ transition; the artefact processes synchronously and returns Status.
 
 ## Design-pending
 
-- **Multi-message phase choreography.**  A real lifecycle traverses
-  `Bound → Elaborated → Started → ... → Stopped` across multiple
-  carriers, with potential conditional branches (Pause/Resume) and
-  failure handling.  v0.1 specifies only the per-event request/response;
-  the orchestration of those events into a coherent state machine is
-  separate work.
+- **Multi-message phase choreography.**  The startup/teardown barrier IS
+  now specified and implemented — the readiness wave above
+  (`Bound`/`Elaborated`/`Stopped` along the federation chain, demuxed off
+  the time links).  What remains: conditional branches (`Pause`/`Resume`),
+  `Status=Failed` propagation, and a *federation-wide* coordinator barrier
+  for arbitrary DAGs rather than a single chain.
 - **Time-advance / quantum negotiation** is a SEPARATE protocol — a
   dedicated time-window carrier `(t_lower, t_upper)` meaning "run to at
   least `t_lower`, do not pass `t_upper`", sent one-way and answered by
