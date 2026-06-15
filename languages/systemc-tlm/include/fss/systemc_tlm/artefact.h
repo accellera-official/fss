@@ -22,12 +22,25 @@
  *                      by name.  Sent in the bind window, so it is applied
  *                      pre-elaboration (the in-band replacement for any
  *                      C++ "configure" hook).  See config_receive.
- *   sim::event{Started} → closes the bind window:
- *                      sc_start(SC_ZERO_TIME) completes elaboration, then
- *                      sc_start() runs the kernel.  Host BLOCKS until
- *                      elaboration is done (elaborated_ set).
+ *   sim::event{Bound}  → "you are wired" (sent by whoever bound this node's
+ *                      endpoints).  Arms the START BARRIER (see below).
+ *   sim::event{Elaborated} → received from a DOWNSTREAM time-peer: "I am
+ *                      running".  Counts toward this node's downstream-ready set.
  *   sim::event{Stopped} → signals stop without destroy.
  *   fss_destroy      → signals stop (idempotent); joins kernel thread.
+ *
+ * START BARRIER — the upward readiness wave (sim-status, NOT the time window).
+ *   A node may only run once every node it synchronously depends on downstream
+ *   is already running, so the federation starts SINK-FIRST and the wave flows
+ *   UP: a node closes its bind window (elaborate + run) when it is Bound AND all
+ *   its downstream time-peers have sent Elaborated; the sink (no downstream)
+ *   runs as soon as it is Bound.  Having elaborated and armed its window drivers
+ *   — and with its downstream already running — it announces Elaborated UP (to
+ *   its upstream time-peer, or to the orchestrator if it is the head) and only
+ *   THEN enters sc_start().  Its upstream begins on that signal, so by the time
+ *   the upstream sends a window or a poll this node is already servicing it.
+ *   That is what lets fss/time be pure fire-and-forget: no window is ever lost
+ *   to startup, so there is no first-window retry conflating data with status.
  *
  * Each DLL statically embeds its own SystemC and is loaded RTLD_LOCAL,
  * so sc_curr_simcontext is per-DLL.  TLM b_transport is called directly
@@ -346,20 +359,74 @@ private:
     }
 
 public:
-    /* Close the bind window: signal the kernel to elaborate + run, and
-     * block until elaboration is complete (so subsequent sends are valid). */
-    void start()
+    /* START BARRIER, part 1 — "you are wired" (sim::event{Bound}).  Whoever bound
+     * this node's endpoints sends this once binding is complete; it arms the run
+     * gate (a node never runs before it is wired, else its sends have no target).
+     * Classify our timing peers now (all get_endpoint calls are done by the time
+     * we are told we are wired) so the gate knows how many downstream peers to
+     * await.  Non-blocking: the kernel thread leaves the bind window on its own
+     * once the gate opens (wired AND every downstream peer running). */
+    void on_wired()
     {
         {
             std::lock_guard<std::mutex> lk(mu_);
-            started_ = true;
+            classify_chain_locked();
+            wired_ = true;
         }
         start_cv_.notify_all();
-        std::unique_lock<std::mutex> lk(mu_);
-        elaborated_cv_.wait(lk, [this] { return elaborated_; });
+    }
+
+    /* START BARRIER, part 2 — a DOWNSTREAM time-peer reported Elaborated ("I am
+     * running").  Count it toward the run gate; when all downstream peers are
+     * running (and we are wired) the kernel thread elaborates and runs. */
+    void on_downstream_ready()
+    {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            ++downstream_ready_;
+        }
+        start_cv_.notify_all();
     }
 
 private:
+    /* Classify each timing peer by the standard naming convention: the port
+     * named exactly "fss/time" is the UPSTREAM peer (toward the source); any
+     * "fss/time/<tag>" peer is DOWNSTREAM (toward a sink).  A node with no
+     * "fss/time" port is the HEAD — its upstream is the orchestrator, reached on
+     * the fss/sim port's send.  Called under mu_ once binding is complete. */
+    void classify_chain_locked()
+    {
+        if (chain_classified_) return;
+        upstream_idx_ = -1;
+        n_downstream_ = 0;
+        for (int i = 0; i < n_time_ports_; ++i) {
+            if (time_ports_[i].name == "fss/time") upstream_idx_ = i;   /* upstream */
+            else                                   ++n_downstream_;     /* downstream */
+        }
+        chain_classified_ = true;
+    }
+
+    /* Announce a lifecycle event UP the chain: to our upstream time-peer, or to
+     * the orchestrator (the head's fss/sim send) if we have no upstream peer.
+     * The sim::event rides the SAME endpoint the time window uses, demultiplexed
+     * by carrier id at the receiver.  Setup-phase handshake on a reliable link:
+     * retry until delivered (this is the readiness barrier — NOT a data window). */
+    void send_sim_up(uint32_t code)
+    {
+        fss_endpoint_t *up;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            up = (upstream_idx_ >= 0) ? &time_ports_[upstream_idx_].endpoint
+                                      : &sim_port_.endpoint;
+        }
+        if (!up || !up->send) return;
+        sim_event_view v; v.event_code = code;
+        fss_carrier_t c; std::memset(&c, 0, sizeof(c));
+        c.id = FSS_SIM_ID; c.data_ptr = &v; c.data_size = sizeof(v);
+        while (!stop_flag_.load(std::memory_order_acquire) &&
+               up->send(up->send_ctx, &c) != FSS_SEND_OK)
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
     /* One request pushed by the host thread, drained by dispatch_thread. */
     struct request {
         tlm::tlm_fw_transport_if<> *fw_if;
@@ -626,9 +693,12 @@ private:
                   "sim::EventCode must be at byte_offset 0");
 
     /* Static receive callback for the fss/sim control port (self is sim_port *).
-     * Dispatches lifecycle events: Started → start() (elaborate + run);
-     * Stopped → signal_stop() (stop without destroy).  Other codes are ignored
-     * for now (the bind/elaborate/time-advance events are not driven here). */
+     * Dispatches the lifecycle chain (see START BARRIER in the header):
+     *   Bound      → on_wired()           — "you are wired", arm the run gate;
+     *   Elaborated → on_downstream_ready() — a downstream peer is running;
+     *   Stopped    → signal_stop()         — stop without destroy.
+     * Started is accepted as a wired-kick too, so a peer/orchestrator that has
+     * not yet migrated to the wave still releases this node. */
     static int sim_receive(void *self, fss_carrier_t *carrier)
     {
         auto *sp = static_cast<sim_port *>(self);
@@ -637,9 +707,11 @@ private:
 
         const auto *ev = static_cast<const sim_event_view *>(carrier->data_ptr);
         switch (ev->event_code) {
-        case SIM_STARTED: sp->owner->start();       break;
-        case SIM_STOPPED: sp->owner->signal_stop(); break;
-        default:          /* not handled in v0.1 */ break;
+        case SIM_BOUND:      sp->owner->on_wired();            break;
+        case SIM_STARTED:    sp->owner->on_wired();            break;
+        case SIM_ELABORATED: sp->owner->on_downstream_ready(); break;
+        case SIM_STOPPED:    sp->owner->signal_stop();         break;
+        default:             /* not handled in v0.1 */         break;
         }
         return FSS_SEND_OK;
     }
@@ -676,7 +748,6 @@ private:
         bool             seen = false;         /* peer has sent a real window */
         bool             detached = false;     /* peer opened its window (done) */
         sc_core::sc_time last_from{};          /* its last-reported clock (skew) */
-        bool             confirmed = false;    /* first window round-trip delivered */
     };
 
     /* Packed view of the time::window carrier (FSS_TIME layout): a (lower, upper)
@@ -797,25 +868,12 @@ private:
         c.id        = FSS_TIME_ID;
         c.data_ptr  = &v; c.data_size = sizeof(v);
         c.meta_ptr  = (void *)FSS_TIME_META; c.meta_size = sizeof(FSS_TIME_META);
-        /* Readiness barrier.  fss/time is a reliable round-trip (zenoh query/reply,
-         * shm reply-ring): send() returns FSS_SEND_OK only once the peer's receiver
-         * is matched and has taken the window.  The FIRST window to a peer must be
-         * DELIVERED before this driver suspends on its bound — otherwise a window
-         * lost to transport-discovery latency strands the kernel suspended with no
-         * way to re-originate (kernel thread is OS-blocked while suspended).  So
-         * retry ONLY the first send per peer until OK; thereafter every window is
-         * plain fire-and-forget.  Runs on the kernel thread, BEFORE the suspend,
-         * and WITHOUT mu_ held, so dispatch_thread can fold the peer's reply
-         * concurrently.  The teardown open_window (w.to == max) is best-effort. */
-        auto &p = time_ports_[idx];
-        if (p.confirmed || w.to == sc_core::sc_max_time()) {
-            ep.send(ep.send_ctx, &c);
-        } else {
-            while (!stop_flag_.load(std::memory_order_acquire) &&
-                   ep.send(ep.send_ctx, &c) != FSS_SEND_OK)
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            p.confirmed = true;
-        }
+        /* Pure fire-and-forget.  The upward readiness wave (see START BARRIER)
+         * guarantees this peer is already RUNNING — its transport matched, its
+         * driver armed — before we ever send, so a window is never lost to
+         * startup discovery.  Readiness is a sim-status signal, NOT a retried
+         * data window: fss/time carries time-sync and nothing else. */
+        ep.send(ep.send_ctx, &c);
     }
 
     /* --- fss/config standard control port -------------------------------- */
@@ -905,9 +963,8 @@ private:
          * the same lock immediately before the channel is destroyed, so this
          * can never ring a dangling doorbell. */
         std::lock_guard<std::mutex> lk(mu_);
-        stop_flag_.store(true, std::memory_order_release);
-        started_ = true;   /* unblock run() if still parked in the bind window */
-        start_cv_.notify_all();
+        stop_flag_.store(true, std::memory_order_release);   /* gate also checks this */
+        start_cv_.notify_all();   /* unblock run() if still parked in the bind window */
         if (doorbell_)
             doorbell_->async_request_update();
     }
@@ -1083,13 +1140,16 @@ private:
             }
             construct_cv_.notify_all();
 
-            /* Wait for the host to close the bind window — a sim::event{Started}
-             * delivered to the fss/sim standard endpoint (or destruction before
-             * start). */
+            /* START BARRIER (see header): leave the bind window only once we are
+             * wired AND every downstream time-peer is already running.  The sink
+             * (no downstream) leaves as soon as it is wired; the wave then flows
+             * up.  classify_chain_locked() (run on the Bound event) has set
+             * n_downstream_, so this predicate is stable by the time wired_ holds. */
             {
                 std::unique_lock<std::mutex> lk(mu_);
                 start_cv_.wait(lk, [this] {
-                    return started_ || stop_flag_.load(std::memory_order_acquire);
+                    return (wired_ && downstream_ready_ >= n_downstream_)
+                        || stop_flag_.load(std::memory_order_acquire);
                 });
             }
             if (!stop_flag_.load(std::memory_order_acquire)) {
@@ -1119,6 +1179,15 @@ private:
                     elaborated_ = true;
                 }
                 elaborated_cv_.notify_all();
+
+                /* Elaborated + drivers armed, downstream already running: announce
+                 * "running" UP the chain (to our upstream time-peer, or to the
+                 * orchestrator if we are the head).  Our upstream starts only on
+                 * this, so it never sends us a window/poll before we are in
+                 * sc_start() below — the guarantee that makes fss/time
+                 * fire-and-forget.  Done before sc_start() (which blocks here). */
+                send_sim_up(SIM_ELABORATED);
+
                 sc_core::sc_start();                        /* run until sc_stop */
 
                 /* Kernel stopped.  RELEASE every timing peer: fan out an
@@ -1213,6 +1282,13 @@ private:
     int                         n_time_ports_ = 0;
     bool                        time_port_ready_ = false;
 
+    /* Chain role (START BARRIER), classified from time-peer names once wired. */
+    bool                        chain_classified_ = false;
+    int                         upstream_idx_   = -1;   /* "fss/time" peer, or -1 = head */
+    int                         n_downstream_   = 0;    /* "fss/time/<tag>" peers */
+    bool                        wired_            = false;   /* sim::event{Bound} seen */
+    int                         downstream_ready_ = 0;       /* downstream Elaborated count */
+
     /* Max clock gap observed to ANY timing peer (under mu_; see send_peer_window),
      * with the sim-time + peer at which it occurred (to locate transients). */
     sc_core::sc_time            max_skew_{};
@@ -1223,7 +1299,6 @@ private:
     std::mutex                  mu_;
     std::condition_variable     construct_cv_;
     bool                        constructed_ = false;
-    bool                        started_     = false;
     bool                        elaborated_  = false;
     std::condition_variable     start_cv_;
     std::condition_variable     elaborated_cv_;

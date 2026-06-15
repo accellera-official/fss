@@ -59,6 +59,8 @@
 
 #define DEFAULT_FRAMES 16
 #define DEFAULT_PERIOD_US 0   /* 0 => model keeps its own baked-in period */
+#define SIM_BOUND      0u     /* "you are wired" — arms a node's start barrier */
+#define SIM_ELABORATED 1u     /* "I am running" — flows UP the readiness wave   */
 #define SIM_STARTED    2u
 #define SIM_STOPPED    5u
 #define CONFIG_OP_SET  1u
@@ -219,6 +221,46 @@ static void local_sim(fss_endpoint_t *sim, uint32_t code)
     sim->receive(sim->self, &c);
 }
 
+/* Federation status latch.  The HEAD (initiator — always hosted in THIS process)
+ * announces its lifecycle UP to the orchestrator on its fss/sim SEND, which we
+ * install as this receiver.  Elaborated => the whole upward readiness wave
+ * completed (every node is running, transports matched) => federation running.
+ * Stopped => federation done.  The orchestrator waits on these, NOT on probing
+ * the data plane, so the time window is never used as a readiness signal. */
+typedef struct { volatile int ready; volatile int done; } fed_status;
+static int fed_status_receive(void *self, fss_carrier_t *c)
+{
+    fed_status *f = (fed_status *)self;
+    if (!f || !c || c->id != FSS_SIM_ID || !c->data_ptr) return FSS_SEND_NO_RECEIVER;
+    uint32_t code = 0; memcpy(&code, c->data_ptr, sizeof(code) <= c->data_size ? sizeof(code) : c->data_size);
+    if      (code == SIM_ELABORATED) f->ready = 1;
+    else if (code == SIM_STOPPED)    f->done  = 1;
+    return FSS_SEND_OK;
+}
+
+/* Wait for a volatile flag the head sets from its kernel thread (federation
+ * ready/done), bounded.  Returns 1 if observed within timeout_ms. */
+static int wait_for_flag(volatile int *flag, int timeout_ms)
+{
+    for (int waited = 0; waited < timeout_ms; waited += 5) {
+        if (*flag) return 1;
+        msleep(5);
+    }
+    return *flag;
+}
+
+/* Inproc fss/time links deliver via a direct send=receive bind, which would NOT
+ * demultiplex a sim::event riding the same endpoint.  After binding such a link,
+ * upgrade its SEND to the dispatching shim so time windows AND the readiness wave
+ * both flow, split by carrier id — exactly as a cross link's transport sink does.
+ * `d` must outlive the run (function-scope in the caller). */
+static void inproc_link_shim(fss_endpoint_t *from, dispatch_ctx *d,
+                             fss_endpoint_t *time_ep, fss_endpoint_t *sim_ep)
+{
+    d->time_ep = time_ep; d->sim_ep = sim_ep; d->data_ep = NULL; d->count = NULL;
+    from->send = dispatch_receive; from->send_ctx = d;
+}
+
 /* Build the run's config JSON (the orchestrator IS the configurator).  Carries
  * the keys every CAN model understands; a model ignores keys it doesn't.  Kept
  * within the 40-byte config::ParamValue slot. */
@@ -310,7 +352,10 @@ static int run_device_child(int hop2_kind, const char *hop2_plugin, const char *
         fprintf(stderr, "[FAIL] dev child: bind dev/fss/time -> %s\n", blt); _exit(1);
     }
 
-    local_sim(sim, SIM_STARTED);
+    /* Sink: no downstream peers, so on "wired" it runs at once and announces
+     * Elaborated UP to the controller over its fss/time channel (demuxed there).
+     * That is the foot of the readiness wave. */
+    local_sim(sim, SIM_BOUND);
     int ok = wait_for_count(&count, frames, 10000);
     /* give teardown windows a moment to propagate before tearing transports */
     msleep(200);
@@ -405,22 +450,27 @@ static int run_controller_child(int hop1_kind, const char *hop1_plugin,
         if (!dev) { fprintf(stderr, "[FAIL] ctrl child: open dev\n"); _exit(1); }
         fss_endpoint_t *dev_can_rx = t2->get_endpoint(t2->self, dev, "can_rx");
         fss_endpoint_t *dev_time   = t2->get_endpoint(t2->self, dev, "fss/time");
+        fss_endpoint_t *dev_sim    = t2->get_endpoint(t2->self, dev, "fss/sim");
         if (!dev_can_rx || !dev_time) { fprintf(stderr, "[FAIL] ctrl child: dev eps\n"); _exit(1); }
         { char j[64]; build_config_json(frames, period_us, j, sizeof(j));
           local_config(t2->get_endpoint(t2->self, dev, "fss/config"), j); }
-        local_sim(t2->get_endpoint(t2->self, dev, "fss/sim"), SIM_STARTED);
         if (t2->bind(t2->self, can_tx, "dev/can_rx") != FSS_SEND_OK) {
             fprintf(stderr, "[FAIL] ctrl child: bind can_tx -> dev/can_rx\n"); _exit(1);
         }
         /* inproc fss/time both directions (free symmetric).  ctrl_t1 → dev via
          * t2 (knows dev).  For dev → ctrl, ctrl lives on t1 (the cross hop1
          * transport) which has no local inproc delivery, so wire the identity
-         * channel by hand: dev/fss/time.send = ctrl/fss/time/dev.receive. */
+         * channel by hand.  Both directions then carry the readiness wave's
+         * sim::event demuxed via the shim (static: outlive the block; child runs once). */
         if (t2->bind(t2->self, ctrl_t1, "dev/fss/time") != FSS_SEND_OK) {
             fprintf(stderr, "[FAIL] ctrl child: bind ctrl/fss/time/dev -> dev\n"); _exit(1);
         }
-        dev_time->send     = ctrl_t1->receive;
-        dev_time->send_ctx = ctrl_t1->self;
+        static dispatch_ctx ctrl_dn_ip, dev_up_ip;
+        inproc_link_shim(ctrl_t1, &ctrl_dn_ip, dev_time, dev_sim);  /* ctrl -> dev */
+        inproc_link_shim(dev_time, &dev_up_ip, ctrl_t1, ctrl_sim);  /* dev  -> ctrl */
+        /* dev is the sink: "wired" runs it now; it announces Elaborated UP via the
+         * dev->ctrl shim, the foot of the wave inside this child. */
+        local_sim(dev_sim, SIM_BOUND);
     } else {
         /* Cross hop2: data one-way client + two time channels. */
         if (load_transport(hop2_plugin, &l2)) _exit(1);
@@ -458,7 +508,10 @@ static int run_controller_child(int hop1_kind, const char *hop1_plugin,
         }
     }
 
-    local_sim(ctrl_sim, SIM_STARTED);
+    /* Relay: "wired" arms it, but it runs only once its downstream (the device)
+     * reports Elaborated; it then announces Elaborated UP to the initiator over
+     * the cross hop1 fss/time channel (demuxed at the parent's sink). */
+    local_sim(ctrl_sim, SIM_BOUND);
     int ok = wait_for_count(&count, frames, 10000);
     msleep(200);
     local_sim(ctrl_sim, SIM_STOPPED);
@@ -564,12 +617,18 @@ int main(int argc, char *argv[])
     volatile int dev_count = 0;
     counting_ctx dev_cs = { NULL, NULL };
     /* Dispatching sinks for the cross-process time links (sim rides them, demuxed).
-     * Declared at function scope so they outlive the run; sim routes dormant in
-     * Stage A.  init is the chain head: ctrl's ready/done arrive on init/fss/sim. */
+     * Declared at function scope so they outlive the run.  init is the chain head:
+     * ctrl's Elaborated (ready) arrives on init/fss/sim, and init announces the
+     * federation's status to the orchestrator on init/fss/sim's SEND (fed). */
     dispatch_ctx init_disp = { NULL, NULL, NULL, NULL };
     fss_endpoint_t init_disp_ep; memset(&init_disp_ep, 0, sizeof(init_disp_ep));
     dispatch_ctx ctrl_dn_disp_p = { NULL, NULL, NULL, NULL };
     fss_endpoint_t ctrl_dn_ep_p; memset(&ctrl_dn_ep_p, 0, sizeof(ctrl_dn_ep_p));
+    /* Inproc fss/time shims (one per directed edge of the co-hosted chain) and the
+     * federation latch the head writes.  Function-scope: referenced by send_ctx
+     * for the whole run. */
+    dispatch_ctx ip_h1_dn = {0}, ip_h1_up = {0}, ip_h2_dn = {0}, ip_h2_up = {0};
+    fed_status fed = { 0, 0 };
 
     if (load_transport(hop1_plugin, &up)) goto pdone;
     if (!cross1) {
@@ -588,9 +647,15 @@ int main(int argc, char *argv[])
     if (!init_node) { fprintf(stderr, "[FAIL] principle: open initiator\n"); goto pdone; }
 
     fss_endpoint_t *init_socket = tu->get_endpoint(tu->self, init_node, "socket");
-    fss_endpoint_t *init_time   = tu->get_endpoint(tu->self, init_node, "fss/time");
+    /* The initiator is the chain HEAD: its single timing peer (the controller) is
+     * DOWNSTREAM, so its port is named "fss/time/down" — by the naming convention
+     * a node with no plain "fss/time" port is the head, whose upstream is us. */
+    fss_endpoint_t *init_time   = tu->get_endpoint(tu->self, init_node, "fss/time/down");
     init_sim = tu->get_endpoint(tu->self, init_node, "fss/sim");
     if (!init_socket || !init_time) { fprintf(stderr, "[FAIL] principle: init eps\n"); goto pdone; }
+    /* Install the head's UPSTREAM (to-orchestrator) sim send: the initiator
+     * announces Elaborated (federation running) and Stopped (done) here. */
+    if (init_sim) { init_sim->send = fed_status_receive; init_sim->send_ctx = &fed; }
     /* The orchestrator is the configurator: push the run config to every node it
      * hosts in-process (init always; ctrl/dev when co-hosted inproc).  Cross-hop
      * nodes are configured by their own child (build_config_json there). */
@@ -626,12 +691,18 @@ int main(int argc, char *argv[])
             dev_cs.inner = dev_can_rx; dev_cs.count = &dev_count;
             can_tx->send = counting_receive; can_tx->send_ctx = &dev_cs;
             /* hop2 inproc fss/time both ways.  A bind resolves its TARGET on the
-             * transport that OPENED the target: dev is on td, ctrl is on tu. */
+             * transport that OPENED the target: dev is on td, ctrl is on tu.  Then
+             * upgrade both sends to demuxing shims so the readiness wave's
+             * sim::event rides alongside the time window. */
             if (td->bind(td->self, ctrl_t1, "dev/fss/time") != FSS_SEND_OK ||
                 tu->bind(tu->self, dev_time, "ctrl/fss/time/dev") != FSS_SEND_OK) {
                 fprintf(stderr, "[FAIL] principle: bind inproc hop2 fss/time\n"); goto pdone;
             }
-            local_sim(dev_sim, SIM_STARTED);
+            inproc_link_shim(ctrl_t1, &ip_h2_dn, dev_time, dev_sim);   /* ctrl -> dev */
+            inproc_link_shim(dev_time, &ip_h2_up, ctrl_t1, ctrl_sim);  /* dev  -> ctrl */
+            /* Sink: "wired" runs the device now; it announces Elaborated UP to the
+             * controller via the dev->ctrl shim — the foot of the wave. */
+            local_sim(dev_sim, SIM_BOUND);
         } else {
             /* device across hop2 (its child): data one-way + two time channels. */
             if (load_transport(hop2_plugin, &down)) goto pdone;
@@ -670,11 +741,14 @@ int main(int argc, char *argv[])
         if (tu->bind(tu->self, init_socket, "ctrl/tx") != FSS_SEND_OK) {
             fprintf(stderr, "[FAIL] principle: bind init/socket -> ctrl/tx\n"); goto pdone;
         }
-        /* hop1 inproc fss/time both ways. */
+        /* hop1 inproc fss/time both ways (init's downstream port is fss/time/down),
+         * then upgrade both sends to demuxing shims for the readiness wave. */
         if (tu->bind(tu->self, init_time, "ctrl/fss/time") != FSS_SEND_OK ||
-            tu->bind(tu->self, ctrl_t0, "init/fss/time") != FSS_SEND_OK) {
+            tu->bind(tu->self, ctrl_t0, "init/fss/time/down") != FSS_SEND_OK) {
             fprintf(stderr, "[FAIL] principle: bind inproc hop1 fss/time\n"); goto pdone;
         }
+        inproc_link_shim(init_time, &ip_h1_dn, ctrl_t0, ctrl_sim);  /* init -> ctrl */
+        inproc_link_shim(ctrl_t0, &ip_h1_up, init_time, init_sim);  /* ctrl -> init */
     } else {
         /* hop1 cross: controller in its child.  Bind init/socket -> remote tx. */
         char bl[128]; bind_locator(hop1_kind, nm.shm_d1, nm.zkey_d1, "tx", bl, sizeof(bl));
@@ -711,13 +785,25 @@ int main(int argc, char *argv[])
     else if (hop1_kind == K_ZENOH || hop2_kind == K_ZENOH) msleep(3000);
     else if (cross1 || cross2)                             msleep(300);
 
-    local_sim(ctrl_sim, SIM_STARTED);
-    /* Stopwatch: bracket the delivery window.  Sim-time and wall-clock are
-     * decoupled — this only measures how long the transport takes to move N
-     * frames end-to-end (see header). */
+    /* Arm the upward readiness wave: tell every co-hosted node it is wired
+     * (SIM_BOUND).  Cross-hop children wired+armed their own nodes already; the
+     * sink (device) was armed during wiring above.  Each node runs only once its
+     * downstream peers report Elaborated, so the wave flows sink → source no
+     * matter the order we arm in. */
+    if (ctrl_sim) local_sim(ctrl_sim, SIM_BOUND);
+    local_sim(init_sim, SIM_BOUND);
+
+    /* Wait for the head (initiator) to announce Elaborated — the whole wave has
+     * completed and the federation is running (every transport matched).  THIS,
+     * not a data-plane probe, is the start barrier. */
+    if (!wait_for_flag(&fed.ready, 30000))
+        fprintf(stderr, "[WARN] federation did not report ready within timeout\n");
+
+    /* Stopwatch: bracket the delivery window from federation-running.  Sim-time
+     * and wall-clock are decoupled — this only measures how long the transport
+     * takes to move N frames end-to-end (see header). */
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    local_sim(init_sim, SIM_STARTED);
 
     {
         int delivered;
