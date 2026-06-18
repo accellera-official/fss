@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * harness_fmi_can — a minimal FMI 3.0 co-simulation importer that runs the
  * can_initiator and can_target FMUs as a trivial CAN bus.  No FSS.
  *

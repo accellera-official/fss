@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * languages/fmi/fmi.h — FMI 3.0 Co-Simulation binding for FSS.
  *
  * SCOPE: imports and drives ONE Co-Simulation FMU (plays the importer /

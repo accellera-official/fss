@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * inproc.cpp — in-process FSS transport, built as a loadable PLUGIN.
  *
  * Exports the well-known transport factory symbols fss_transport_create /

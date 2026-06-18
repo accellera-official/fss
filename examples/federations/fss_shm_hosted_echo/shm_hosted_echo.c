@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * shm_hosted_echo.c — Phase-1 smoke test for the universal open() on SHM.
  *
  * Proves shm's open("<node>=<path>@<ep>") dlopens + fss_create's an artefact in

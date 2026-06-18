@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * sc_main.cpp — standalone SystemC harness for the CAN target/initiator.
  *
  * No FSS.  Builds a can_initiator and a can_target, binds the initiator's

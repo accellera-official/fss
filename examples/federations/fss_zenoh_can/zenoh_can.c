@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * zenoh_can.c — zenoh PUB/SUB one-way test (the fan-out / immutable-carrier
  * shape).  Counterpart to fss_shm_can but over zenoh z_put → subscriber: no
  * reply, no write-back — exactly what's appropriate for can::frame.

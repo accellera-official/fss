@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * target_paced.cpp — fss_can_target_paced_systemc: the time-sync bench's CAN
  * device — the clean can_target plus a free-running heartbeat so it has its OWN
  * clock and can PARTICIPATE in time-sync, AND a completion-stop so it drives

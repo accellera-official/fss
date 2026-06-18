@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * can_controller — a clean FMI 3.0 / FMI-LS-BUS CAN *controller* Network FMU.
  *
  * No FSS.  An ordinary FMI 3.0 Co-Simulation FMU modelling the transmit path of

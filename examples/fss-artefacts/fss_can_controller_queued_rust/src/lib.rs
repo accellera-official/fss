@@ -1,3 +1,11 @@
+/*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
 //! fss_can_controller_queued_rust — time-synced CAN controller with a bounded TX FIFO (cdylib).
 //!
 //! Rust port of fss_can_controller_queued_systemc.  Accepts flat/live tlm::transaction

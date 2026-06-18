@@ -1,3 +1,11 @@
+/*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
 /* spi_initiator_systemc.cpp — benchmark process: phases A–G covering b_transport and DMI. */
 
 #include "spi_initiator_systemc.h"

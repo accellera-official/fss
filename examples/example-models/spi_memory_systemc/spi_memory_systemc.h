@@ -1,3 +1,11 @@
+/*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
 /* spi_memory_systemc.h — SPI-like TLM target with a backing byte array and DMI support. */
 
 #pragma once

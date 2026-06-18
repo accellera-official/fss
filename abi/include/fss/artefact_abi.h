@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * fss/artefact_abi.h — C entry points an FSS-deployable artefact
  * (.dylib/.so/.dll, any source language) exports.
  *

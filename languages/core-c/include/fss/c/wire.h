@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * fss/c/wire.h — generic carrier serializer for cross-address-space transports.
  *
  * An in-process carrier's data region may contain `fss:local-ptr` fields: 8

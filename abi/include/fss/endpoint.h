@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * fss/endpoint.h — one of the two main FSS objects.
  *
  *   endpoint    a carrier sink (inbound `receive`) plus, once bound, a

@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * languages/fmi/fmi.c — generic FMI-3.0 Co-Simulation binding for FSS.
  *
  * Protocol- and carrier-agnostic FMI mechanics: open/close an FMU,

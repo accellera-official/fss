@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * controller_queued.cpp — fss_can_controller_queued_systemc: a kernel-bearing
  * SystemC CAN controller with a bounded TX FIFO, drained on its OWN clock.
  *

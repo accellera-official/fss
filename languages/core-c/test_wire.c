@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * test_wire.c — round-trip test for the generic carrier serializer (fss/c/wire.h).
  *
  * Builds a TLM carrier (FSS_TLM_META) whose data region holds a txn::Data

@@ -1,3 +1,11 @@
+/*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
 /* spi_controller_systemc.h — SPI-like bridge: routes by address to registers or downstream memory. */
 
 #pragma once

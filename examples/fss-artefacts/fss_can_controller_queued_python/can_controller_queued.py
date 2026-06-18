@@ -1,3 +1,9 @@
+# This file is part of fss
+# Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+# Author: Mark Burton
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
 """can_controller_queued.py — TIME-SYNCED queued CAN relay (python-loader artefact).
 
 The Python counterpart of fss_can_controller_queued_systemc: a bounded TX FIFO

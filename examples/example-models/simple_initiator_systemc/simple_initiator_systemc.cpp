@@ -1,3 +1,11 @@
+/*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
 /* simple_initiator_systemc.cpp — the write/read/compare process (see header). */
 
 #include "simple_initiator_systemc.h"

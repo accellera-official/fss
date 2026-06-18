@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * shm.c — cross-process shared-memory FSS transport, built as a loadable
  * PLUGIN (fss/transport_abi.h).  See shm.h for the public contract and
  * docs/design/shm-transport.md for the design.

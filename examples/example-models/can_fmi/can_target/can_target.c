@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * can_target — a clean FMI 3.0 / FMI-LS-BUS CAN *receiver* Network FMU.
  *
  * No FSS.  This is an ordinary FMI 3.0 Co-Simulation FMU implementing the

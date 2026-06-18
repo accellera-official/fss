@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * fss/carrier.h — the FSS carrier: data envelope passed between
  * endpoints (fss/endpoint.h) by a transport (fss/transport_abi.h).
  *

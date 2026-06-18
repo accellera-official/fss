@@ -1,3 +1,11 @@
+/*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
 //! fss_can_target_paced_rust — a TIME-SYNCED Rust CAN device (cdylib artefact).
 //!
 //! The Rust counterpart of fss_can_target_paced_systemc: the plain Rust CAN rx

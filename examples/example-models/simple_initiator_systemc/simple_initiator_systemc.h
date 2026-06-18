@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * simple_initiator_systemc.h — a MINIMAL, FSS-independent SystemC TLM-2.0 initiator.
  *
  * One initiator socket and an SC_THREAD that, when the kernel runs, writes

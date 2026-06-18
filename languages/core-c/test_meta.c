@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * test_meta.c — unit test for the carrier-agnostic meta resolver (fss/c/meta.h).
  *
  * Uses the build-time-generated FSS_TLM_META (the canonical CBOR meta of the

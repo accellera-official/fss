@@ -1,3 +1,11 @@
+/*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
 //! fss_can_initiator_paced_rust — time-synced, flow-controlled CAN initiator (cdylib).
 //!
 //! Rust port of fss_can_initiator_paced_systemc.  Produces 16 frames (CAN id 0x100,

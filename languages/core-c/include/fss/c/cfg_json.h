@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * fss/c/cfg_json.h — minimal JSON-scalar reader for fss/config ParamValue.
  *
  * The config::param_request ParamValue (40 bytes) carries a flat JSON object of

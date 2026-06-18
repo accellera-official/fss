@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * echo.c — minimal FSS artefact plugin in plain C.
  *
  * Exports fss_create / fss_destroy / fss_get_endpoint (fss/artefact_abi.h).

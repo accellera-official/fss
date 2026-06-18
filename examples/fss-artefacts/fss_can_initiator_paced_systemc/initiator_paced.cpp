@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * initiator_paced.cpp — fss_can_initiator_paced_systemc: a kernel-bearing
  * SystemC CAN initiator that PACES itself against the controller's TX FIFO.
  *

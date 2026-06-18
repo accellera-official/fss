@@ -1,4 +1,10 @@
 #!/usr/bin/env python3
+# This file is part of fss
+# Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+# Author: Mark Burton
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
 """
 test_meta_hash_equality.py — assert the runtime C hash + flatten (fss/c/meta_hash.h,
 fss_meta_flatten via the compiled test_meta_hash) agree bit-for-bit with the

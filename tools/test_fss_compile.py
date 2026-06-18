@@ -1,4 +1,10 @@
 #!/usr/bin/env python3
+# This file is part of fss
+# Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+# Author: Mark Burton
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
 """
 test_fss_compile.py — tests for fss_compile.py.
 

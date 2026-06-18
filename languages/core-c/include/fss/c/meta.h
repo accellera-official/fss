@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * fss/c/meta.h — carrier-agnostic meta resolver for the C language.
  *
  * Path B of the consumption model (docs/spec/05-abi-conventions.md §"Consuming

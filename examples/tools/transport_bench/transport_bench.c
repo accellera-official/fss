@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * transport_bench.c — hot-path send latency micro-benchmark for FSS transports.
  *
  * Measures ns/send for a 16-byte flat carrier over two transports:

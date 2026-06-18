@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * fss/c/meta_hash.h — runtime carrier-id hashing (FNV-1a-64 over canonical CBOR).
  *
  * The carrier id is hash(canonical-CBOR meta).  tools/fss_compile.py computes it

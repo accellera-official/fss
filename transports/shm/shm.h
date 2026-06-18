@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * shm.h — cross-process shared-memory FSS transport plugin (v0.1).
  *
  * A loadable transport PLUGIN: exports the well-known factory symbols

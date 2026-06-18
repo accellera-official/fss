@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * fss_spi_controller_systemc — FSS-binding wrap of example-models/spi_controller.
  *
  * A BRIDGE artefact: it exposes BOTH socket directions of one model.

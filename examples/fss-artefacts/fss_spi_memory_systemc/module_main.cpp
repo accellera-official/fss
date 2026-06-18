@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * fss_spi_memory_systemc — FSS-binding wrap of the spi_memory_systemc model.
  *
  * The model is wrapped directly — it IS the artefact's top module, no

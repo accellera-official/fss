@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * fss_simple_initiator_systemc — FSS-binding wrap of example-models/simple_initiator_systemc.
  *
  * The mirror of fss_spi_memory_systemc: that wraps a TLM *target* socket (an

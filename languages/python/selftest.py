@@ -1,4 +1,10 @@
 #!/usr/bin/env python3
+# This file is part of fss
+# Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+# Author: Mark Burton
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
 """Self-test for the Python FSS binding.
 
 Two checks:

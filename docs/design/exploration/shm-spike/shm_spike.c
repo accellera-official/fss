@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * shm_spike.c — throwaway platform spike: prove shm_open + named semaphores
  * work on THIS machine (macOS/darwin) for an SPSC cross-process ring handshake.
  *

@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * roundtrip.c — transport-agnostic 2-process REQUEST/REPLY test.
  *
  * Proves the cross-process return-path contract (transport_abi.h): a bound

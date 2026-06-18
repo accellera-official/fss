@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * shm_can.c — 2-process CAN test for the SHM transport plugin.
  *
  * Forks a SENDER (parent) and a RECEIVER (child) that share ONLY the SHM

@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * can_target.h — clean, FSS-independent SystemC CAN target, on standard TLM-2.0.
  *
  * An ordinary TLM-2.0 target: a simple_target_socket with a b_transport
