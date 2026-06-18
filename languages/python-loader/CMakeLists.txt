@@ -17,6 +17,16 @@ find_package(Threads REQUIRED)
 add_library(fss-python-loader INTERFACE)
 target_link_libraries(fss-python-loader INTERFACE fss-abi Python3::Python Threads::Threads)
 
+# The loader walks every control carrier's meta via fss_meta_resolve (the
+# carrier-agnostic resolver) — compile its source into each python artefact.
+target_link_libraries(fss-python-loader INTERFACE fss-lang-c-meta)
+
+# The loader runs the time::window protocol on fss/time — it needs the generated
+# fss/core_protocols/time_sync.h (FSS_TIME_ID/META) to attach on its window sends.
+if(TARGET fss-time-id)
+    target_link_libraries(fss-python-loader INTERFACE fss-time-id)
+endif()
+
 # The loader applies config::param_request on fss/config — it needs the generated
 # fss/core_protocols/config.h (FSS_CONFIG_ID).  Propagate the include dir +
 # generation dependency to every python artefact that compiles the loader source.

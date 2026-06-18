@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * fss_load_probe — in-proc receive-path smoke test for a SystemC FSS artefact.
  *
  * Opens an artefact .dylib via the in-proc transport and exercises bind +
@@ -268,6 +276,7 @@ int sc_main(int argc, char *argv[])
     std::memcpy(sim_buf, &started_code, sizeof(started_code));
     fss_carrier_t started_carrier {};
     started_carrier.id = FSS_SIM_ID; started_carrier.data_ptr = sim_buf; started_carrier.data_size = sizeof(sim_buf);
+    started_carrier.meta_ptr = (void *)FSS_SIM_META; started_carrier.meta_size = FSS_SIM_META_LEN;
     if (t->send_to(t->self, "spi/fss/sim", &started_carrier) != FSS_SEND_OK) {
         std::fprintf(stderr, "send_to(spi/fss/sim, Started) failed\n");
         t->close(t->self, node);
@@ -287,6 +296,7 @@ int sc_main(int argc, char *argv[])
     std::memcpy(stop_buf, &stopped_code, sizeof(stopped_code));
     fss_carrier_t stopped_carrier {};
     stopped_carrier.id = FSS_SIM_ID; stopped_carrier.data_ptr = stop_buf; stopped_carrier.data_size = sizeof(stop_buf);
+    stopped_carrier.meta_ptr = (void *)FSS_SIM_META; stopped_carrier.meta_size = FSS_SIM_META_LEN;
     t->send_to(t->self, "spi/fss/sim", &stopped_carrier);
 
     t->close(t->self, node);

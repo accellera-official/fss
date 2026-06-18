@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * wire.c — implementation of the generic carrier serializer (fss/c/wire.h).
  *
  * Driven by the carrier meta (fss/c/meta.h field iteration): walk the fields,
@@ -81,12 +89,25 @@ long fss_carrier_serialize(const void *meta, uint64_t meta_size,
         if (!is_local_ptr(&f)) continue;
         if ((size_t)f.byte_offset + f.byte_size > region_size) return -1;
 
-        long len = ptr_length(meta, meta_size, &f, region, region_size);
-        if (len < 0) return -1;
-
         const uint8_t *pp = NULL;
         memcpy(&pp, region + f.byte_offset, sizeof(pp));   /* the pointer value */
-        if (len > 0 && !pp) return -1;
+
+        /* A NULL local-ptr carries nothing — inline length 0 (e.g. config's
+         * ParamName when the request names no parameter).  Otherwise the length is
+         * the companion length_at field, or — for a -nul string with no length_at —
+         * strlen()+1 of the pointed-to bytes. */
+        long len;
+        if (!pp) {
+            len = 0;
+        } else {
+            len = ptr_length(meta, meta_size, &f, region, region_size);
+            if (len < 0) {
+                if (strcmp(f.layout, "fss:local-ptr-nul") == 0)
+                    len = (long)strlen((const char *)pp) + 1;
+                else
+                    return -1;
+            }
+        }
 
         if (!put_u32(out, &off, out_cap, (uint32_t)len)) return -1;
         if (len > 0 && !put(out, &off, out_cap, pp, (size_t)len)) return -1;

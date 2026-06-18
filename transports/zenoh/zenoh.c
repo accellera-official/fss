@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * zenoh.c — network / cross-host FSS transport plugin (fss/transport_abi.h),
  * built on eclipse-zenoh/zenoh-c.  See fss_zenoh.h for the public contract and
  * docs/design/zenoh-transport.md for the design.
@@ -23,12 +31,28 @@
 #include "fss/c/meta.h"      /* fss_meta_flatten: drop non_serializable atoms + re-hash */
 
 #include <dlfcn.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include <zenoh.h>
+
+/* ── one zenoh session per PROCESS ────────────────────────────────────────────
+ * zenoh wedges past a handful of concurrent z_open()s, so all the per-channel
+ * transports in a process SHARE ONE session.  zenoh already multiplexes by
+ * key-expression — each transport declares its own queryable/subscriber with its
+ * own key + callback context — so N keyed views over one session route
+ * independently with no extra code.  The first fss_transport_create() in the
+ * process opens the session (with its config's listen/connect); the rest reuse it
+ * (every channel in a process carries the SAME rendezvous connectivity, so the
+ * open is order-insensitive).  Refcounted: the session closes on the last destroy.
+ * Artefacts never see any of this — they only touch endpoints. */
+static z_owned_session_t g_session;
+static int               g_refcount     = 0;
+static int               g_session_open = 0;
+static pthread_mutex_t   g_session_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* ── artefact ABI (fss/artefact_abi.h) ────────────────────────────────────── */
 /* open("<node>=<path>[@<inbound-endpoint>]") brings an artefact to life on THIS
@@ -125,8 +149,7 @@ static long build_frame(const fss_carrier_t *c, uint8_t *buf, size_t cap) {
 typedef struct {
     fss_transport_t   transport;
 
-    z_owned_session_t session;
-    int               session_open;
+    /* The zenoh session is process-global (g_session); a view never owns one. */
     int               pubsub;            /* 1 = one-way pub/sub; 0 = request/reply */
 
     char              key_prefix[256];   /* this node's key expression */
@@ -196,7 +219,7 @@ static int zenoh_query_send(void *send_ctx, fss_carrier_t *carrier)
      * peer and the clock never confirms → federation stalls.  The default is long
      * enough for a loaded live reply and short enough to bound teardown. */
 
-    if (z_get(z_loan(s->session), z_loan(ke), "", z_move(closure), &opts) < 0) {
+    if (z_get(z_loan(g_session), z_loan(ke), "", z_move(closure), &opts) < 0) {
         z_drop(z_move(handler));
         return FSS_SEND_UNBOUND;
     }
@@ -260,7 +283,7 @@ static int zenoh_put_send(void *send_ctx, fss_carrier_t *carrier)
 
     z_put_options_t opts;
     z_put_options_default(&opts);
-    if (z_put(z_loan(s->session), z_loan(ke), z_move(payload), &opts) < 0)
+    if (z_put(z_loan(g_session), z_loan(ke), z_move(payload), &opts) < 0)
         return FSS_SEND_UNBOUND;
     return FSS_SEND_OK;   /* fire-and-forget: no peer status */
 }
@@ -382,7 +405,7 @@ static void sample_handler(z_loaned_sample_t *sample, void *context)
 static void zenoh_install_sink(zenoh_state *s, fss_endpoint_t *sink)
 {
     s->sink = sink;
-    if (!sink || !s->session_open || s->recv_declared) return;
+    if (!sink || !g_session_open || s->recv_declared) return;
 
     z_view_keyexpr_t ke;
     if (z_view_keyexpr_from_str(&ke, s->key_prefix) < 0) {
@@ -393,7 +416,7 @@ static void zenoh_install_sink(zenoh_state *s, fss_endpoint_t *sink)
     if (s->pubsub) {
         z_owned_closure_sample_t closure;
         z_closure(&closure, sample_handler, NULL, s);
-        if (z_declare_subscriber(z_loan(s->session), &s->subscriber,
+        if (z_declare_subscriber(z_loan(g_session), &s->subscriber,
                                  z_loan(ke), z_move(closure), NULL) < 0) {
             fprintf(stderr, "fss_zenoh: declare_subscriber failed\n");
             return;
@@ -401,7 +424,7 @@ static void zenoh_install_sink(zenoh_state *s, fss_endpoint_t *sink)
     } else {
         z_owned_closure_query_t closure;
         z_closure(&closure, query_handler, NULL, s);
-        if (z_declare_queryable(z_loan(s->session), &s->queryable,
+        if (z_declare_queryable(z_loan(g_session), &s->queryable,
                                 z_loan(ke), z_move(closure), NULL) < 0) {
             fprintf(stderr, "fss_zenoh: declare_queryable failed\n");
             return;
@@ -523,7 +546,7 @@ static int zenoh_bind_vt(void *self, fss_endpoint_t *local, const char *peer_loc
 {
     zenoh_state *s = (zenoh_state *)self;
     if (!local || !peer_locator) return FSS_SEND_UNBOUND;
-    if (!s->session_open) return FSS_SEND_UNBOUND;
+    if (!g_session_open) return FSS_SEND_UNBOUND;
 
     query_channel *ch = (query_channel *)calloc(1, sizeof(query_channel));
     if (!ch) return FSS_SEND_UNBOUND;
@@ -609,15 +632,26 @@ FSS_EXPORT fss_transport_t *fss_transport_create(const char *config)
     if (!s) return NULL;
 
     z_owned_config_t zc;
-    parse_config(s, config, &zc);
+    parse_config(s, config, &zc);   /* fills s->key_prefix / s->pubsub (per view); zc is session-level */
 
-    z_result_t zr = z_open(&s->session, z_move(zc), NULL);
-    if (zr < 0) {
-        fprintf(stderr, "fss_zenoh: z_open failed (z_result=%d)\n", (int)zr);
-        free(s);
-        return NULL;
+    /* Open the process session ONCE (first create wins); every later create in the
+     * process reuses it and discards its own config — all channels in a process
+     * carry the SAME rendezvous connectivity, so this is order-insensitive. */
+    pthread_mutex_lock(&g_session_lock);
+    if (g_refcount == 0) {
+        z_result_t zr = z_open(&g_session, z_move(zc), NULL);
+        if (zr < 0) {
+            fprintf(stderr, "fss_zenoh: z_open failed (z_result=%d)\n", (int)zr);
+            pthread_mutex_unlock(&g_session_lock);
+            free(s);
+            return NULL;
+        }
+        g_session_open = 1;
+    } else {
+        z_drop(z_move(zc));   /* session already open — this view just adds keyed entities */
     }
-    s->session_open = 1;
+    g_refcount++;
+    pthread_mutex_unlock(&g_session_lock);
 
     s->transport.self         = s;
     s->transport.open         = zenoh_open_vt;
@@ -643,6 +677,13 @@ FSS_EXPORT void fss_transport_destroy(fss_transport_t *transport)
         if (s->art_destroy) s->art_destroy(s->art_node);
         if (s->art_dl)      dlclose(s->art_dl);
     }
-    if (s->session_open) z_drop(z_move(s->session));
+    /* This view's recv side is dropped (joining its handlers); close the shared
+     * process session only when the LAST view goes away. */
+    pthread_mutex_lock(&g_session_lock);
+    if (g_refcount > 0 && --g_refcount == 0 && g_session_open) {
+        z_drop(z_move(g_session));
+        g_session_open = 0;
+    }
+    pthread_mutex_unlock(&g_session_lock);
     free(s);
 }

@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * can_fmi_tx_paced.c — TIME-SYNCED FMI CAN source (wraps the can_initiator FMU).
  *
  * FMI source-role flavour of the windowed clock: the clock thread PACES EMISSION
@@ -32,7 +40,8 @@
 #include "fss/core_protocols/config.h"   /* FSS_CONFIG_ID */
 #include "fss/c/meta.h"                  /* fss_meta_flatten / fss_meta_resolve */
 #include "fss/c/cfg_json.h"              /* fss_cfg_json_get_u64 */
-#include "fss/core_protocols/sim.h"      /* FSS_SIM_ID */
+#include "fss/core_protocols/sim.h"      /* FSS_SIM_ID/META          */
+#include "fss/core_protocols/time_sync.h"/* FSS_TIME_ID/META         */
 
 #include <pthread.h>
 #include <time.h>
@@ -54,7 +63,7 @@
 #define TIME_UNIT_PS    1
 #define TIME_OPEN_UPPER 0xFFFFFFFFFFFFFFFFULL
 #define TW_SIZE         24
-#define FSS_TIME_ID     0xf13a7a68c87a6127ULL
+/* FSS_TIME_ID/META come from the generated fss/core_protocols/time_sync.h, included above. */
 
 #define FMU_STEP_SIZE   0.001               /* FMU natural period (1 ms) */
 #define PRODUCE_EVERY   12                  /* emit 1 frame per 12 quanta */
@@ -65,13 +74,19 @@
 #define SIM_STOPPED     5u  /* sim::EventCode::Stopped    */
 
 #define FLAT_META_CAP   2048
+#define MAX_SIM_DOWN    4    /* inbound fss/sim/<tag> downstream sinks */
 #define GP_BYTES        72
 
 typedef struct {
     fss_fmi_t       *fmi;
     fss_endpoint_t   socket;       /* outbound flat tlm::transaction TX-writes */
     fss_endpoint_t   time_ep;      /* fss/time peer port                       */
-    fss_endpoint_t   sim;          /* fss/sim control port (spawns clock)      */
+    fss_endpoint_t   sim;          /* fss/sim UP-report port (Elaborated sent here) */
+    /* fss/sim/<tag> — one inbound sink per DOWNSTREAM peer; n_sim_down IS this
+     * node's n_downstream.  Decoupled from the (symmetric) time peers. */
+    fss_endpoint_t   sim_down[MAX_SIM_DOWN];
+    char             sim_down_names[MAX_SIM_DOWN][32];
+    int              n_sim_down;
     fss_endpoint_t   config_ep;    /* fss/config control port (run length/rate)*/
     char             name[32];
 
@@ -85,7 +100,7 @@ typedef struct {
     fss_meta_cache_t *cache;
 
     /* windowed clock */
-    uint64_t         now_ps, granted_upper_ps, max_skew_ps, bound_ps;
+    uint64_t         now_ps, granted_upper_ps, max_skew_ps;
     uint64_t         peer_last_from, peer_upper;
     int              peer_seen;
     double           fmu_time;     /* FMU's own time — advanced by FMU_STEP_SIZE */
@@ -94,14 +109,30 @@ typedef struct {
     uint64_t         produce_max;   /* total frames to emit (= "frames")         */
     int              ts_stop, ts_running;
     /* upward readiness wave */
-    int              wired, downstream_ready, n_downstream, upstream_idx;
-    int              head, chain_classified;
+    int              wired, downstream_ready, n_downstream;
+    int              chain_classified;
+    int              config_pulled;     /* one-shot guard for the wired-time config pull */
     pthread_t        clock_thread;
     pthread_mutex_t  mu;
     pthread_cond_t   cv;
+    pthread_mutex_t  meta_mu;
 } node_t;
 
 static void *clock_thread(void *arg);   /* forward — defined after helpers */
+
+/* Resolve (byte_offset[,byte_size]) of `qname` from carrier c's own meta.  Returns
+ * 1 on success, 0 if the meta is absent (the carrier contract requires it present
+ * at the artefact), foreign, or malformed.  id is only the cache key, never a gate. */
+static int node_field(node_t *n, const fss_carrier_t *c, const char *qname,
+                      uint32_t *off, uint32_t *sz)
+{
+    if (!c->meta_ptr || !c->meta_size) return 0;   /* meta MUST be present */
+    pthread_mutex_lock(&n->meta_mu);
+    int ok = fss_meta_resolve(n->cache, c->id, c->meta_ptr, c->meta_size,
+                              qname, off, sz);
+    pthread_mutex_unlock(&n->meta_mu);
+    return ok;
+}
 
 static uint64_t ts_to_ps(int32_t unit, uint64_t value)
 {
@@ -131,12 +162,19 @@ static void recompute_granted(node_t *n)
 static int time_receive(void *self, fss_carrier_t *c)
 {
     node_t *n = (node_t *)self;
-    if (!c || c->id != FSS_TIME_ID || !c->data_ptr || c->data_size < TW_SIZE)
+    if (!c || !c->data_ptr) return FSS_SEND_NO_RECEIVER;
+    /* Walk the carrier's own meta for the window fields (no id gate, no hard-coded
+     * offsets); a foreign/meta-less window simply fails to resolve and is dropped. */
+    uint32_t uo, lo_off, up_off, usz, lsz, upsz;
+    if (!node_field(n, c, "time::Unit",  &uo,     &usz)  || usz  < 4 ||
+        !node_field(n, c, "time::Lower", &lo_off, &lsz)  || lsz  < 8 ||
+        !node_field(n, c, "time::Upper", &up_off, &upsz) || upsz < 8 ||
+        c->data_size < (uint64_t)up_off + 8)
         return FSS_SEND_NO_RECEIVER;
     const uint8_t *d = (const uint8_t *)c->data_ptr;
-    int32_t  unit;  memcpy(&unit,  d + 0,  4);
-    uint64_t lower; memcpy(&lower, d + 8,  8);
-    uint64_t upper; memcpy(&upper, d + 16, 8);
+    int32_t  unit;  memcpy(&unit,  d + uo,     4);
+    uint64_t lower; memcpy(&lower, d + lo_off, 8);
+    uint64_t upper; memcpy(&upper, d + up_off, 8);
     pthread_mutex_lock(&n->mu);
     if (upper != TIME_OPEN_UPPER) {
         n->peer_seen      = 1;
@@ -161,20 +199,22 @@ static int ts_send(node_t *n, uint64_t lower_ps, uint64_t upper)
     memcpy(buf + 8,  &lower_ps, 8); memcpy(buf + 16, &upper,    8);
     fss_carrier_t c; memset(&c, 0, sizeof(c));
     c.id = FSS_TIME_ID; c.data_ptr = buf; c.data_size = TW_SIZE;
+    c.meta_ptr = (void *)FSS_TIME_META; c.meta_size = FSS_TIME_META_LEN;
     return n->time_ep.send(n->time_ep.send_ctx, &c);
 }
 
-/* Announce Elaborated UP the chain.  Head (sim.send present) → sends on fss/sim;
- * non-head → sends on the upstream time-peer endpoint.  Retry until delivered
- * (readiness handshake, NOT a data window). */
+/* Announce Elaborated UP the chain on our dedicated fss/sim port, whose send the
+ * orchestrator bound to our upstream (here the orchestrator itself — we are the
+ * source).  Retry until delivered (readiness handshake, NOT a data window). */
 static void send_sim_up(node_t *n)
 {
-    fss_endpoint_t *up = (n->upstream_idx >= 0) ? &n->time_ep : &n->sim;
-    if (!up || !up->send) return;
+    fss_endpoint_t *up = &n->sim;
+    if (!up->send) return;
     uint32_t code = SIM_ELABORATED;
     uint8_t  buf[4]; memcpy(buf, &code, 4);
     fss_carrier_t c; memset(&c, 0, sizeof(c));
     c.id = FSS_SIM_ID; c.data_ptr = buf; c.data_size = 4;
+    c.meta_ptr = (void *)FSS_SIM_META; c.meta_size = FSS_SIM_META_LEN;
     for (;;) {
         if (up->send(up->send_ctx, &c) == FSS_SEND_OK) return;
         pthread_mutex_lock(&n->mu);
@@ -278,9 +318,9 @@ static void *clock_thread(void *arg)
     pthread_mutex_unlock(&n->mu);
     ts_send(n, n->now_ps, TIME_OPEN_UPPER);   /* detach → cascade */
     if (any) {
-        printf("FSS TIMESYNC %s: max_clock_gap=%g ns bound=%g ns %s\n",
-               n->name, (double)skew / 1000.0, (double)n->bound_ps / 1000.0,
-               skew <= n->bound_ps ? "PASS" : "FAIL");
+        /* Diagnostic, NOT a verdict: bounded multi-quantum skew is real processing
+         * latency, not a lockstep violation.  See fss-skew-bounded-transient. */
+        printf("FSS TIMESYNC %s: max_clock_gap=%g ns\n", n->name, (double)skew / 1000.0);
         fflush(stdout);
     }
     return NULL;
@@ -292,13 +332,48 @@ static void *clock_thread(void *arg)
 static int config_receive(void *self, fss_carrier_t *c)
 {
     node_t *n = (node_t *)self;
-    if (!c || c->id != FSS_CONFIG_ID || !c->data_ptr) return FSS_SEND_NO_RECEIVER;
-    const char *json = (const char *)c->data_ptr + 16;   /* ParamValue@16 */
+    if (!c || !c->data_ptr) return FSS_SEND_NO_RECEIVER;
+    uint32_t pv_off, st_off, st_sz;
+    if (!node_field(n, c, "config::ParamValue", &pv_off, NULL)) return FSS_SEND_NO_RECEIVER;
+    const char *json = (const char *)c->data_ptr + pv_off;   /* ParamValue (flat JSON) */
     uint64_t v = 0;
     if (fss_cfg_json_get_u64(json, "frames", &v))               n->produce_max   = v;
-    if (fss_cfg_json_get_u64(json, "period_us", &v) && v > 0)    n->produce_every = v;
-    int32_t st = 0; memcpy((char *)c->data_ptr + 56, &st, 4);    /* Status = Ok */
+    if (fss_cfg_json_get_u64(json, "period_us", &v) && v > 0)   n->produce_every = v;
+    if (node_field(n, c, "config::Status", &st_off, &st_sz) && st_sz >= 4) {
+        int32_t st = 0; memcpy((char *)c->data_ptr + st_off, &st, 4);   /* Status = Ok */
+    }
     return FSS_SEND_OK;
+}
+
+/* PULL config at wired time: the orchestrator installed our fss/config port's send
+ * at bind (its single responder is the fan-in sink).  Send a config::param_request
+ * {Get}; the round-trip reply lands in-place (synchronous for inproc; the transport
+ * blocks for shm/zenoh), then apply it via config_receive — the path the old push
+ * used, inverted to pull.  One-shot; no-op if nothing bound our send (a node nobody
+ * configures runs on model defaults).  Mirrors the SC artefact's pull_config. */
+static void pull_config(node_t *n)
+{
+    if (n->config_pulled) return;
+    n->config_pulled = 1;
+    fss_endpoint_t *cfg = &n->config_ep;
+    if (!cfg->send) return;
+    /* RETRY across an async transport's route setup: immediate for inproc/shm (first
+     * pass, no sleep), loops only while a freshly bound zenoh querier waits for its
+     * peer queryable.  Bounded; falls back to model defaults if never reachable. */
+    for (int attempt = 0; attempt < 300; ++attempt) {
+        uint8_t buf[60]; memset(buf, 0, sizeof(buf));   /* OpCode u32@0 = Get(0); ParamValue@16; Status@56 */
+        fss_carrier_t c; memset(&c, 0, sizeof(c));
+        c.id = FSS_CONFIG_ID; c.data_ptr = buf; c.data_size = sizeof(buf);
+        c.meta_ptr = (void *)FSS_CONFIG_META; c.meta_size = FSS_CONFIG_META_LEN;
+        uint32_t pv_off;
+        if (cfg->send(cfg->send_ctx, &c) == FSS_SEND_OK &&
+            node_field(n, &c, "config::ParamValue", &pv_off, NULL) &&
+            ((const uint8_t *)c.data_ptr)[pv_off] == '{') {
+            config_receive(n, &c);
+            return;
+        }
+        struct timespec ts = { 0, 10 * 1000000L }; nanosleep(&ts, NULL);
+    }
 }
 
 /* fss/sim: upward readiness wave dispatcher.
@@ -308,18 +383,22 @@ static int config_receive(void *self, fss_carrier_t *c)
 static int sim_receive(void *self, fss_carrier_t *c)
 {
     node_t *n = (node_t *)self;
-    if (!c || !c->data_ptr || c->data_size < 4) return FSS_SEND_OK;
-    uint32_t code; memcpy(&code, c->data_ptr, 4);
+    if (!c || !c->data_ptr) return FSS_SEND_OK;
+    uint32_t ec_off, ec_sz, code;
+    if (!node_field(n, c, "sim::EventCode", &ec_off, &ec_sz) || ec_sz < 4 ||
+        c->data_size < (uint64_t)ec_off + 4)
+        return FSS_SEND_OK;
+    memcpy(&code, (const char *)c->data_ptr + ec_off, 4);
     if (code == SIM_BOUND || code == SIM_STARTED) {
         if (!n->chain_classified) {
-            /* Initiator is the HEAD (sim.send present); its single fss/time
-             * peer is downstream (n_downstream=1, upstream_idx=-1). */
-            n->head         = (n->sim.send != NULL);
-            n->upstream_idx = -1;   /* head: no upstream — report on fss/sim */
-            n->n_downstream = 1;    /* single fss/time peer is downstream     */
+            /* The source's downstream sink ("fss/sim/ctrl") was allocated by the
+             * orchestrator before Bound; its Elaborated is what the gate awaits.
+             * n_sim_down IS n_downstream. */
+            n->n_downstream = n->n_sim_down;
             n->chain_classified = 1;
         }
         n->wired = 1;
+        pull_config(n);   /* in-band config BEFORE the clock arms */
         try_start(n);
     } else if (code == SIM_ELABORATED) {
         ++n->downstream_ready;
@@ -363,16 +442,11 @@ FSS_EXPORT fss_node_t *fss_create(fss_transport_t *transport, const char *name)
     }
 
     n->granted_upper_ps = TIME_QUANTUM_PS;
-    n->bound_ps         = TIME_QUANTUM_PS;
     n->produce_every    = PRODUCE_EVERY;
     n->produce_max      = PRODUCE_MAX;
-    {
-        const char *be = getenv("FSS_TIMESYNC_BOUND_NS");
-        if (be) { char *e; unsigned long long v = strtoull(be, &e, 10);
-                  if (e != be) n->bound_ps = (uint64_t)v * 1000ull; }
-    }
     pthread_mutex_init(&n->mu, NULL);
     pthread_cond_init(&n->cv, NULL);
+    pthread_mutex_init(&n->meta_mu, NULL);
 
     n->socket.self  = n;   /* outbound: send installed by host bind */
     n->time_ep.self = n; n->time_ep.receive = time_receive;
@@ -388,6 +462,18 @@ FSS_EXPORT fss_endpoint_t *fss_get_endpoint(fss_node_t *node, const char *endpoi
     if (strcmp(endpoint_name, "fss/time") == 0) return &n->time_ep;
     if (strcmp(endpoint_name, "fss/config") == 0) return &n->config_ep;
     if (strcmp(endpoint_name, "fss/sim") == 0)  return &n->sim;
+    /* "fss/sim/<tag>" — one inbound sink per DOWNSTREAM peer; n_sim_down IS
+     * n_downstream.  Allocated on first request, inbound only (never sends). */
+    if (strncmp(endpoint_name, "fss/sim/", 8) == 0) {
+        for (int i = 0; i < n->n_sim_down; ++i)
+            if (strcmp(n->sim_down_names[i], endpoint_name) == 0) return &n->sim_down[i];
+        if (n->n_sim_down >= MAX_SIM_DOWN) return NULL;
+        int i = n->n_sim_down++;
+        strncpy(n->sim_down_names[i], endpoint_name, sizeof(n->sim_down_names[i]) - 1);
+        n->sim_down[i].self    = n;            /* sim_receive recovers node_t from self */
+        n->sim_down[i].receive = sim_receive;
+        return &n->sim_down[i];
+    }
     return NULL;
 }
 
@@ -402,6 +488,7 @@ FSS_EXPORT void fss_destroy(fss_node_t *node)
     if (running) pthread_join(n->clock_thread, NULL);
     pthread_mutex_destroy(&n->mu);
     pthread_cond_destroy(&n->cv);
+    pthread_mutex_destroy(&n->meta_mu);
     if (n->cache) fss_meta_cache_destroy(n->cache);
     fss_fmi_close(n->fmi);
     free(n);

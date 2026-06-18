@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * tlm_over_shm.c — a real TLM b_transport crossing a process boundary over SHM,
  * with the pointer payload (txn::Data) inlined by the generic carrier serializer
  * (fss/c/wire.h).  The SHM counterpart of fss_tlm_over_wire (zenoh): the proof
@@ -71,6 +79,7 @@ static void start_artefact(fss_transport_t *t, const char *sim_locator) {
     uint8_t buf[4]; uint32_t code = 2; memcpy(buf, &code, 4);   /* Started */
     fss_carrier_t c; memset(&c, 0, sizeof(c));
     c.id = FSS_SIM_ID; c.data_ptr = buf; c.data_size = 4;
+    c.meta_ptr = (void *)FSS_SIM_META; c.meta_size = FSS_SIM_META_LEN;
     t->send_to(t->self, sim_locator, &c);
 }
 

@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * federation.c — SystemC ↔ SystemC federation host (pure C).
  *
  * Two independent SystemC artefacts, each a separate dlopen'd module with its
@@ -60,6 +68,7 @@ static int send_sim_event(fss_transport_t *t, const char *locator, uint32_t code
     c.id        = FSS_SIM_ID;
     c.data_ptr  = buf;
     c.data_size = sizeof(buf);
+    c.meta_ptr  = (void *)FSS_SIM_META; c.meta_size = FSS_SIM_META_LEN;
     return t->send_to(t->self, locator, &c);
 }
 

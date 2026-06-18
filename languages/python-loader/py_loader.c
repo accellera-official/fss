@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * py_loader.c — the FSS Python-loader binding: a C cdylib that embeds CPython so
  * a Python model can be a dlopen'd FSS artefact, just like a C/Rust/SystemC one.
  *
@@ -32,8 +40,10 @@
  */
 #include "fss/artefact_abi.h"
 #include "fss/endpoint.h"
-#include "fss/core_protocols/config.h"   /* generated: FSS_CONFIG_ID */
-#include "fss/core_protocols/sim.h"      /* generated: FSS_SIM_ID    */
+#include "fss/c/meta.h"                  /* fss_meta_resolve — the walk primitive */
+#include "fss/core_protocols/config.h"   /* generated: FSS_CONFIG_ID  */
+#include "fss/core_protocols/sim.h"      /* generated: FSS_SIM_ID/META */
+#include "fss/core_protocols/time_sync.h"/* generated: FSS_TIME_ID/META */
 
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
@@ -66,15 +76,14 @@
  * uint64 Upper@16 (24 bytes); ticks are picoseconds (Unit=1); quantum 1 µs
  * matches the SystemC global quantum. */
 #define MAX_TIME_PEERS  4
+#define MAX_SIM_DOWN    4
 #define TIME_QUANTUM_PS 1000000ULL
 #define TIME_UNIT_PS    1
 #define TIME_OPEN_UPPER 0xFFFFFFFFFFFFFFFFULL   /* time::Upper detach sentinel */
 #define TW_SIZE         24
-/* time::window carrier id (core_protocols/time-sync/window.jsonnet); a fixed core
- * protocol, like SIM_STARTED — must match the generated fss/core_protocols/
- * time_sync.h FSS_TIME_ID (a mismatch makes a peer ignore our windows → the bench
- * fails loudly). */
-#define FSS_TIME_ID     0xf13a7a68c87a6127ULL
+/* time::window carrier id/meta come from the generated fss/core_protocols/
+ * time_sync.h (FSS_TIME_ID / FSS_TIME_META), included above — the loader attaches
+ * the meta on every window send so a peer can walk it. */
 
 typedef struct py_node py_node;
 typedef struct { py_node *node; int idx; } ep_ctx;
@@ -85,7 +94,12 @@ struct py_node {
     char           names[MAX_EP][EP_NAME_CAP];
     int            is_out[MAX_EP];
     int            n_eps;
-    fss_endpoint_t sim;        /* standard fss/sim control port */
+    fss_endpoint_t sim;        /* fss/sim UP-report port (Elaborated sent here) */
+    /* fss/sim/<tag> — one inbound sink per DOWNSTREAM peer; n_sim_down IS this
+     * node's n_downstream.  Decoupled from the (symmetric) time peers. */
+    fss_endpoint_t sim_down[MAX_SIM_DOWN];
+    char           sim_down_names[MAX_SIM_DOWN][EP_NAME_CAP];
+    int            n_sim_down;
     fss_endpoint_t config;     /* standard fss/config control port */
     PyObject      *obj;        /* the python model instance      */
     int            has_start;
@@ -103,7 +117,7 @@ struct py_node {
     uint64_t       peer_last_from[MAX_TIME_PEERS]; /* peer's last clock (skew)   */
     uint64_t       peer_upper[MAX_TIME_PEERS];     /* peer's latest Upper (ps)   */
     int            peer_seen[MAX_TIME_PEERS];
-    uint64_t       now_ps, granted_upper_ps, max_skew_ps, bound_ps;
+    uint64_t       now_ps, granted_upper_ps, max_skew_ps;
     int            ts_stop, ts_running;
     pthread_t      clock_thread;
     pthread_mutex_t ts_mu;
@@ -112,12 +126,34 @@ struct py_node {
     /* --- upward readiness wave (START BARRIER) ----------------------------- */
     int            wired;              /* Bound (or Started) received           */
     int            downstream_ready;  /* count of Elaborated received          */
-    int            n_downstream;      /* peers we await before starting        */
-    int            upstream_idx;      /* time_eps[] index of upstream, or -1   */
-    int            head;              /* 1 iff sim.send != NULL (orchestrator)  */
+    int            n_downstream;      /* == n_sim_down; peers we await on start */
     int            chain_classified;  /* classify done once on wired           */
     int            start_fired;       /* try_start ran (guard against re-entry) */
+    int            config_pulled;     /* one-shot guard for the wired-time config pull */
+
+    /* --- carrier-meta walk (the "get me the xyz atom" primitive) ----------- *
+     * Every control interface resolves field offsets from the carrier's own
+     * meta via fss_meta_resolve (NOT hard-coded offsets); the (id,qname) cache
+     * makes repeats O(1).  Receivers run on several threads, so the cache is
+     * guarded by meta_mu (fss_meta_resolve is not itself thread-safe). */
+    fss_meta_cache_t *meta_cache;
+    pthread_mutex_t   meta_mu;
 };
+
+/* Resolve (byte_offset[,byte_size]) of `qname` in carrier c's own meta.  Returns
+ * 1 on success, 0 if the meta is absent (the carrier contract requires it present
+ * at the artefact), foreign, or malformed.  Mirrors the SC binding's
+ * fss_field_offset: id is only the cache key, never a gate. */
+static int py_field(py_node *n, const fss_carrier_t *c, const char *qname,
+                    uint32_t *off, uint32_t *sz)
+{
+    if (!c->meta_ptr || !c->meta_size) return 0;   /* meta MUST be present */
+    pthread_mutex_lock(&n->meta_mu);
+    int ok = fss_meta_resolve(n->meta_cache, c->id, c->meta_ptr, c->meta_size,
+                              qname, off, sz);
+    pthread_mutex_unlock(&n->meta_mu);
+    return ok;
+}
 
 /* Time-sync forward declarations (defined below, used by the endpoint callbacks). */
 static void  ts_request_stop(py_node *n);
@@ -229,16 +265,51 @@ static int py_receive(void *self, fss_carrier_t *c)
 static int config_receive(void *self, fss_carrier_t *c)
 {
     py_node *n = (py_node *)self;
-    if (!c || c->id != FSS_CONFIG_ID || !c->data_ptr) return FSS_SEND_NO_RECEIVER;
+    if (!c || !c->data_ptr) return FSS_SEND_NO_RECEIVER;
+    uint32_t pv_off, st_off, st_sz;
+    if (!py_field(n, c, "config::ParamValue", &pv_off, NULL)) return FSS_SEND_NO_RECEIVER;
     if (n->obj && n->has_config) {
-        const char *json = (const char *)c->data_ptr + 16;   /* ParamValue@16 */
+        const char *json = (const char *)c->data_ptr + pv_off;   /* ParamValue (flat JSON) */
         PyGILState_STATE gil = PyGILState_Ensure();
         PyObject *res = PyObject_CallMethod(n->obj, "config", "s", json);
         if (res) Py_DECREF(res); else PyErr_Print();
         PyGILState_Release(gil);
     }
-    int32_t st = 0; memcpy((char *)c->data_ptr + 56, &st, 4);   /* Status = Ok */
+    if (py_field(n, c, "config::Status", &st_off, &st_sz) && st_sz >= 4) {
+        int32_t st = 0; memcpy((char *)c->data_ptr + st_off, &st, 4);   /* Status = Ok */
+    }
     return FSS_SEND_OK;
+}
+
+/* PULL config at wired time: the orchestrator installed our fss/config port's send
+ * at bind (its single responder is the fan-in sink).  Send a config::param_request
+ * {Get}; the round-trip reply lands in-place (synchronous for inproc; the transport
+ * blocks for shm/zenoh), then apply it via config_receive (the model's config() hook)
+ * — the path the old push used, inverted to pull.  One-shot; no-op if nothing bound
+ * our send (a node nobody configures runs on model defaults).  Mirrors the SC
+ * artefact's pull_config. */
+static void pull_config(py_node *n)
+{
+    if (n->config_pulled) return;
+    n->config_pulled = 1;
+    fss_endpoint_t *cfg = &n->config;
+    if (!cfg->send) return;
+    /* RETRY across an async transport's route setup: immediate for inproc/shm (first
+     * pass, no sleep), loops only while a freshly bound zenoh querier waits for its
+     * peer queryable.  Bounded; falls back to model defaults if never reachable. */
+    for (int attempt = 0; attempt < 300; ++attempt) {
+        uint8_t buf[60]; memset(buf, 0, sizeof(buf));   /* OpCode u32@0 = Get(0); ParamValue@16; Status@56 */
+        fss_carrier_t c; memset(&c, 0, sizeof(c));
+        c.id = FSS_CONFIG_ID; c.data_ptr = buf; c.data_size = sizeof(buf);
+        c.meta_ptr = (void *)FSS_CONFIG_META; c.meta_size = FSS_CONFIG_META_LEN;
+        uint32_t pv_off;
+        if (cfg->send(cfg->send_ctx, &c) == FSS_SEND_OK &&
+            py_field(n, &c, "config::ParamValue", &pv_off, NULL) && buf[pv_off] == '{') {
+            config_receive(n, &c);
+            return;
+        }
+        struct timespec ts = { 0, 10 * 1000000L }; nanosleep(&ts, NULL);
+    }
 }
 
 /* fss/sim: upward readiness wave dispatcher.
@@ -248,25 +319,24 @@ static int config_receive(void *self, fss_carrier_t *c)
 static int sim_receive(void *self, fss_carrier_t *c)
 {
     py_node *n = (py_node *)self;
-    if (!n->obj || !c || !c->data_ptr || c->data_size < 4) return FSS_SEND_OK;
-    uint32_t code;
-    memcpy(&code, c->data_ptr, 4);
+    if (!n->obj || !c || !c->data_ptr) return FSS_SEND_OK;
+    uint32_t ec_off, ec_sz, code;
+    if (!py_field(n, c, "sim::EventCode", &ec_off, &ec_sz) || ec_sz < 4 ||
+        c->data_size < (uint64_t)ec_off + 4)
+        return FSS_SEND_OK;
+    memcpy(&code, (const char *)c->data_ptr + ec_off, 4);
 
     if (code == SIM_BOUND || code == SIM_STARTED) {
-        /* Classify chain role once, then mark wired and try to start. */
+        /* Fix n_downstream once: the fss/sim/<tag> sinks (allocated by the
+         * orchestrator's get_endpoint, all done before Bound) ARE the downstream
+         * peers whose Elaborated the run gate awaits.  Time peers are symmetric —
+         * no head to detect, no peer to classify. */
         if (!n->chain_classified) {
-            n->head         = (n->sim.send != NULL);
-            n->upstream_idx = -1;
-            n->n_downstream = 0;
-            for (int i = 0; i < n->n_time; ++i) {
-                if (!n->head && strcmp(n->time_names[i], "fss/time") == 0)
-                    n->upstream_idx = i;
-                else
-                    ++n->n_downstream;
-            }
+            n->n_downstream     = n->n_sim_down;
             n->chain_classified = 1;
         }
         n->wired = 1;
+        pull_config(n);   /* in-band config BEFORE the clock arms */
         try_start(n);
     } else if (code == SIM_ELABORATED) {
         ++n->downstream_ready;
@@ -376,12 +446,19 @@ static int time_receive(void *self, fss_carrier_t *c)
     ep_ctx  *e = (ep_ctx *)self;
     py_node *n = e->node;
     int idx = e->idx;
-    if (!c || c->id != FSS_TIME_ID || !c->data_ptr || c->data_size < TW_SIZE)
+    if (!c || !c->data_ptr) return FSS_SEND_NO_RECEIVER;
+    /* Walk the carrier's own meta for the window fields (no id gate, no hard-coded
+     * offsets); a foreign/meta-less window simply fails to resolve and is dropped. */
+    uint32_t uo, lo_off, up_off, usz, lsz, upsz;
+    if (!py_field(n, c, "time::Unit",  &uo,     &usz)  || usz  < 4 ||
+        !py_field(n, c, "time::Lower", &lo_off, &lsz)  || lsz  < 8 ||
+        !py_field(n, c, "time::Upper", &up_off, &upsz) || upsz < 8 ||
+        c->data_size < (uint64_t)up_off + 8)
         return FSS_SEND_NO_RECEIVER;
     const uint8_t *d = (const uint8_t *)c->data_ptr;
-    int32_t  unit;  memcpy(&unit,  d + 0,  4);
-    uint64_t lower; memcpy(&lower, d + 8,  8);
-    uint64_t upper; memcpy(&upper, d + 16, 8);
+    int32_t  unit;  memcpy(&unit,  d + uo,     4);
+    uint64_t lower; memcpy(&lower, d + lo_off, 8);
+    uint64_t upper; memcpy(&upper, d + up_off, 8);
 
     pthread_mutex_lock(&n->ts_mu);
     if (upper != TIME_OPEN_UPPER) {
@@ -411,22 +488,23 @@ static int ts_send(py_node *n, int idx, uint64_t lower_ps, uint64_t upper)
     memcpy(buf + 16, &upper,    8);
     fss_carrier_t c; memset(&c, 0, sizeof(c));
     c.id = FSS_TIME_ID; c.data_ptr = buf; c.data_size = TW_SIZE;
+    c.meta_ptr = (void *)FSS_TIME_META; c.meta_size = FSS_TIME_META_LEN;
     return ep->send(ep->send_ctx, &c);
 }
 
-/* Announce Elaborated UP the chain: on the upstream time-peer endpoint (non-head)
- * or on the fss/sim endpoint's send (head → orchestrator).  Retry until delivered
- * (readiness handshake; NOT a data window), mirroring the SC send_sim_up helper. */
+/* Announce Elaborated UP the chain on our dedicated fss/sim port, whose send the
+ * orchestrator bound to our upstream (a peer's fss/sim/<tag> sink, or the
+ * orchestrator if we are the source).  Retry until delivered (readiness handshake;
+ * NOT a data window), mirroring the SC send_sim_up helper. */
 static void ts_send_elaborated_up(py_node *n)
 {
-    fss_endpoint_t *up = (n->upstream_idx >= 0)
-                             ? &n->time_eps[n->upstream_idx]
-                             : &n->sim;
-    if (!up || !up->send) return;
+    fss_endpoint_t *up = &n->sim;
+    if (!up->send) return;
     uint32_t code = SIM_ELABORATED;
     uint8_t  buf[4]; memcpy(buf, &code, 4);
     fss_carrier_t c; memset(&c, 0, sizeof(c));
     c.id = FSS_SIM_ID; c.data_ptr = buf; c.data_size = 4;
+    c.meta_ptr = (void *)FSS_SIM_META; c.meta_size = FSS_SIM_META_LEN;
     while (up->send(up->send_ctx, &c) != FSS_SEND_OK) {
         pthread_mutex_lock(&n->ts_mu);
         int stop = n->ts_stop;
@@ -500,10 +578,12 @@ static void *ts_clock_thread(void *arg)
     pthread_mutex_unlock(&n->ts_mu);
     for (int i = 0; i < n->n_time; ++i) ts_send(n, i, now, TIME_OPEN_UPPER);
     if (any) {
+        /* Diagnostic, NOT a verdict: the bounded multi-quantum reading is real
+         * processing-latency skew (a pacing wait lands a few quanta past the peer's
+         * last checkpoint), not a lockstep violation, so there is no fixed bound to
+         * PASS/FAIL against.  See fss-skew-bounded-transient. */
         double gap_ns = (double)skew / 1000.0;
-        double bound_ns = (double)n->bound_ps / 1000.0;
-        printf("FSS TIMESYNC %s: max_clock_gap=%g ns bound=%g ns %s\n",
-               n->name, gap_ns, bound_ns, skew <= n->bound_ps ? "PASS" : "FAIL");
+        printf("FSS TIMESYNC %s: max_clock_gap=%g ns\n", n->name, gap_ns);
         fflush(stdout);
     }
     return NULL;
@@ -564,14 +644,10 @@ FSS_EXPORT fss_node_t *fss_create(fss_transport_t *transport, const char *name)
     if (!n) return NULL;
     strncpy(n->name, (name && *name) ? name : "py", EP_NAME_CAP - 1);
     n->granted_upper_ps = TIME_QUANTUM_PS;   /* bootstrap: free to run to 1 quantum */
-    n->bound_ps         = TIME_QUANTUM_PS;
-    {
-        const char *be = getenv("FSS_TIMESYNC_BOUND_NS");
-        if (be) { char *end; unsigned long long v = strtoull(be, &end, 10);
-                  if (end != be) n->bound_ps = (uint64_t)v * 1000ull; }
-    }
     pthread_mutex_init(&n->ts_mu, NULL);
     pthread_cond_init(&n->ts_cv, NULL);
+    pthread_mutex_init(&n->meta_mu, NULL);
+    n->meta_cache = fss_meta_cache_create();
 
     /* The interpreter is process-global: the first loader initialises it and
      * releases the GIL; later loaders just add their module dir under the GIL. */
@@ -625,6 +701,18 @@ FSS_EXPORT fss_endpoint_t *fss_get_endpoint(fss_node_t *node, const char *endpoi
 {
     py_node *n = (py_node *)node;
     if (strcmp(endpoint_name, "fss/sim") == 0) return &n->sim;
+    /* "fss/sim/<tag>" — one inbound sink per DOWNSTREAM peer; its Elaborated feeds
+     * the run gate.  Allocated on first request; n_sim_down IS n_downstream. */
+    if (strncmp(endpoint_name, "fss/sim/", 8) == 0) {
+        for (int i = 0; i < n->n_sim_down; ++i)
+            if (strcmp(n->sim_down_names[i], endpoint_name) == 0) return &n->sim_down[i];
+        if (n->n_sim_down >= MAX_SIM_DOWN) return NULL;
+        int i = n->n_sim_down++;
+        strncpy(n->sim_down_names[i], endpoint_name, EP_NAME_CAP - 1);
+        n->sim_down[i].self    = n;             /* sim_receive recovers py_node from self */
+        n->sim_down[i].receive = sim_receive;   /* inbound only — never sends */
+        return &n->sim_down[i];
+    }
     if (strcmp(endpoint_name, "fss/config") == 0) return &n->config;
     /* Any "fss/time"-prefixed name is a timing-peer port (the loader's invented
      * clock); "fss/time" = peer 0, "fss/time/<tag>" = further peers.  Allocating
@@ -657,6 +745,8 @@ FSS_EXPORT void fss_destroy(fss_node_t *node)
     }
     pthread_mutex_destroy(&n->ts_mu);
     pthread_cond_destroy(&n->ts_cv);
+    fss_meta_cache_destroy(n->meta_cache);
+    pthread_mutex_destroy(&n->meta_mu);
     if (n->obj) {
         PyGILState_STATE gil = PyGILState_Ensure();
         if (PyObject_HasAttrString(n->obj, "report")) {

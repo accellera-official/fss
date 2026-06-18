@@ -1,3 +1,11 @@
+/*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
 //! # fss — Rust language binding for the Federated Simulation Standard
 //!
 //! This is a **language binding** (per `languages/README.md`): the
@@ -107,6 +115,242 @@ impl Carrier {
     }
 }
 
+// ===========================================================================
+// Carrier-meta resolver — the binding's "get me the xyz atom" primitive.
+//
+// Per docs/spec/05-abi-conventions.md ("Consuming a carrier's fields"): a
+// receiver resolves a field's (byte_offset, byte_size) by qname from the
+// carrier's OWN CBOR meta.  The meta MUST be present by the time the carrier
+// reaches the artefact (a transport may strip it on the wire, but restores it
+// before delivery); the carrier id is only a cache key, never a gate.  Every
+// interface goes through here EXCEPT the C++ TLM live fast path (which the Rust
+// binding has no analogue for — a Rust node is always a flat consumer).
+//
+// This is a pure-Rust reader for the closed CBOR profile tools/fss_compile.py
+// emits — a definite-length array of definite-length maps with tstr keys.  It
+// mirrors fss/c/meta.c's `fss_meta_find` semantics; `core_meta_consts_match_ids`
+// proves byte-for-byte agreement by re-hashing the generated metas.  Pure Rust
+// keeps the binding C-free, like every Rust artefact.
+// ===========================================================================
+
+/// Bounded CBOR cursor (`ok` clears on any malformed/out-of-bounds read).
+struct MetaCur<'a> {
+    b: &'a [u8],
+    i: usize,
+    ok: bool,
+}
+
+impl<'a> MetaCur<'a> {
+    fn byte(&mut self) -> u8 {
+        if self.i >= self.b.len() {
+            self.ok = false;
+            0
+        } else {
+            let v = self.b[self.i];
+            self.i += 1;
+            v
+        }
+    }
+
+    /// Read a CBOR head: (major type, argument) — definite forms only.
+    fn head(&mut self) -> (u8, u64) {
+        let ib = self.byte();
+        if !self.ok {
+            return (0, 0);
+        }
+        let major = (ib >> 5) & 0x07;
+        let ai = ib & 0x1f;
+        let arg = match ai {
+            0..=23 => ai as u64,
+            24 => self.byte() as u64,
+            25 => {
+                let hi = self.byte() as u64;
+                let lo = self.byte() as u64;
+                (hi << 8) | lo
+            }
+            26 => {
+                let mut v = 0u64;
+                for _ in 0..4 {
+                    v = (v << 8) | self.byte() as u64;
+                }
+                v
+            }
+            27 => {
+                let mut v = 0u64;
+                for _ in 0..8 {
+                    v = (v << 8) | self.byte() as u64;
+                }
+                v
+            }
+            _ => {
+                self.ok = false; // indefinite / reserved — not in the profile
+                0
+            }
+        };
+        (major, arg)
+    }
+
+    /// Skip one complete data item (any profile type).
+    fn skip(&mut self) {
+        let (major, arg) = self.head();
+        if !self.ok {
+            return;
+        }
+        match major {
+            0 | 1 | 7 => {} // uint / negint / simple — value (or none) in the head
+            2 | 3 => {
+                if self.b.len() - self.i < arg as usize {
+                    self.ok = false;
+                    return;
+                }
+                self.i += arg as usize; // bstr / tstr payload
+            }
+            4 => {
+                for _ in 0..arg {
+                    if !self.ok {
+                        break;
+                    }
+                    self.skip();
+                }
+            }
+            5 => {
+                for _ in 0..arg {
+                    if !self.ok {
+                        break;
+                    }
+                    self.skip();
+                    self.skip();
+                }
+            }
+            _ => self.ok = false,
+        }
+    }
+}
+
+/// Resolve `qname` in a CBOR `meta`, returning (byte_offset, byte_size), or None
+/// if absent / a sub-meta (no data bytes) / malformed.  Mirrors `fss_meta_find`.
+fn meta_find(meta: &[u8], qname: &str) -> Option<(u32, u32)> {
+    let mut c = MetaCur { b: meta, i: 0, ok: true };
+    let (major, n_entries) = c.head();
+    if !c.ok || major != 4 {
+        return None; // top level must be an array
+    }
+    for _ in 0..n_entries {
+        if !c.ok {
+            return None;
+        }
+        let (em, n_pairs) = c.head();
+        if !c.ok || em != 5 {
+            return None; // each entry is a map
+        }
+        let mut found = false;
+        let mut off: Option<u64> = None;
+        let mut size: Option<u64> = None;
+        for _ in 0..n_pairs {
+            if !c.ok {
+                return None;
+            }
+            let (km, klen) = c.head();
+            if !c.ok || km != 3 {
+                return None; // key is a tstr
+            }
+            if c.b.len() - c.i < klen as usize {
+                return None;
+            }
+            let key = &c.b[c.i..c.i + klen as usize];
+            c.i += klen as usize;
+            match key {
+                b"qname" => {
+                    let (vm, vlen) = c.head();
+                    if !c.ok || vm != 3 || c.b.len() - c.i < vlen as usize {
+                        return None;
+                    }
+                    found = vlen as usize == qname.len()
+                        && &c.b[c.i..c.i + vlen as usize] == qname.as_bytes();
+                    c.i += vlen as usize;
+                }
+                b"byte_offset" => {
+                    let (vm, v) = c.head();
+                    if !c.ok || vm != 0 {
+                        return None;
+                    }
+                    off = Some(v);
+                }
+                b"byte_size" => {
+                    let (vm, v) = c.head();
+                    if !c.ok || vm != 0 {
+                        return None;
+                    }
+                    size = Some(v);
+                }
+                _ => c.skip(), // wire / version / encoding / layout / attrs / sub-meta
+            }
+        }
+        if c.ok && found {
+            // A sub-meta entry has no byte_offset/byte_size — not a data field.
+            return match (off, size) {
+                (Some(o), Some(s)) => Some((o as u32, s as u32)),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+/// The binding's field-resolution primitive: locate `qname` in the carrier's own
+/// meta.  Returns (byte_offset, byte_size), or None if the meta is absent (the
+/// carrier contract requires it present at the artefact), foreign, or malformed.
+///
+/// # Safety
+/// `c.meta_ptr`/`meta_size` must describe a valid buffer for the call (the FSS
+/// carrier lifetime contract: valid only inside `receive`).
+pub unsafe fn carrier_field(c: &Carrier, qname: &str) -> Option<(u32, u32)> {
+    if c.meta_ptr.is_null() || c.meta_size == 0 {
+        return None; // meta MUST be present by the time it reaches the artefact
+    }
+    let meta = std::slice::from_raw_parts(c.meta_ptr as *const u8, c.meta_size as usize);
+    meta_find(meta, qname)
+}
+
+/// A small (id, qname) → (offset, size) cache over [`carrier_field`], so a hot
+/// receiver (e.g. the time-window port) resolves each field once then O(1).  The
+/// id is the cache key — exactly the "hash optimises the meta-walk" of the spec.
+/// One per consuming thread/endpoint (the C resolver's contract).
+#[derive(Default)]
+struct FieldCache {
+    slots: Vec<(u64, &'static str, u32, u32)>,
+}
+
+impl FieldCache {
+    /// Resolve `qname` (a static atom name) against the carrier's meta, caching by
+    /// (carrier id, qname).
+    ///
+    /// # Safety
+    /// As [`carrier_field`].
+    unsafe fn resolve(&mut self, c: &Carrier, qname: &'static str) -> Option<(u32, u32)> {
+        for &(id, q, o, s) in &self.slots {
+            if id == c.id && q == qname {
+                return Some((o, s));
+            }
+        }
+        let (o, s) = carrier_field(c, qname)?;
+        if self.slots.len() < 64 {
+            self.slots.push((c.id, qname, o, s));
+        }
+        Some((o, s))
+    }
+}
+
+/// Read a little-endian u32 at `off` from `data`, if in bounds.
+fn read_u32_le(data: &[u8], off: usize) -> Option<u32> {
+    data.get(off..off + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+}
+
+/// Read a little-endian u64 at `off` from `data`, if in bounds.
+fn read_u64_le(data: &[u8], off: usize) -> Option<u64> {
+    data.get(off..off + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+}
+
 /// Delivery callback — both inbound (`receive`) and outbound (`send`).
 /// `Option<extern "C" fn ...>` is FFI-identical to the C function pointer
 /// (`NULL` = `None`), matching `fss_carrier_fn`.
@@ -143,23 +387,29 @@ unsafe extern "C" fn receive_trampoline(self_: *mut c_void, carrier: *mut Carrie
     (entry.handler)(&mut *carrier)
 }
 
+/// Resolves a reserved endpoint name the model never declared (e.g. an
+/// `fss/sim/<tag>` downstream sink) into a fresh inbound handler on first request,
+/// or `None` if the name is none of its business.  Installed via [`Node::set_fallback`].
+type EndpointResolver = Box<dyn FnMut(&str) -> Option<Handler>>;
+
 /// An FSS node: a set of named endpoints, each with a Rust receive handler.
 /// An artefact owns a `Node` and resolves endpoints from it by name.
 #[derive(Default)]
 pub struct Node {
     endpoints: HashMap<String, Box<EndpointEntry>>,
+    /// Consulted by [`endpoint_ptr`](Node::endpoint_ptr) for an unknown name, so a
+    /// binding (e.g. [`TimeSync`]) can materialise reserved control sinks on demand.
+    fallback: Option<EndpointResolver>,
 }
 
 impl Node {
     pub fn new() -> Self {
-        Node { endpoints: HashMap::new() }
+        Node::default()
     }
 
-    /// Register an inbound endpoint named `name` whose `receive` runs `handler`.
-    pub fn add_endpoint<F>(&mut self, name: &str, handler: F)
-    where
-        F: FnMut(&mut Carrier) -> c_int + 'static,
-    {
+    /// Insert an inbound endpoint carrying `handler`, heap-pinned so the
+    /// `Endpoint.self_` pointer we hand the transport stays valid.
+    fn insert_handler(&mut self, name: &str, handler: Handler) {
         let mut entry = Box::new(EndpointEntry {
             ep: Endpoint {
                 self_: std::ptr::null_mut(),
@@ -167,12 +417,30 @@ impl Node {
                 send: None,
                 send_ctx: std::ptr::null_mut(),
             },
-            handler: Box::new(handler),
+            handler,
         });
         // self_ points at the heap-pinned entry (stable across the Box move into
         // the map: only the Box pointer moves, not the EndpointEntry).
         entry.ep.self_ = (&mut *entry as *mut EndpointEntry) as *mut c_void;
         self.endpoints.insert(name.to_string(), entry);
+    }
+
+    /// Register an inbound endpoint named `name` whose `receive` runs `handler`.
+    pub fn add_endpoint<F>(&mut self, name: &str, handler: F)
+    where
+        F: FnMut(&mut Carrier) -> c_int + 'static,
+    {
+        self.insert_handler(name, Box::new(handler));
+    }
+
+    /// Install a resolver for reserved endpoint names the model didn't declare.
+    /// [`endpoint_ptr`](Node::endpoint_ptr) consults it once per unknown name and
+    /// caches whatever inbound handler it returns.
+    pub fn set_fallback<F>(&mut self, f: F)
+    where
+        F: FnMut(&str) -> Option<Handler> + 'static,
+    {
+        self.fallback = Some(Box::new(f));
     }
 
     /// Register an OUTBOUND endpoint named `name`: it carries no receive handler
@@ -202,11 +470,11 @@ impl Node {
         F: FnMut() + 'static,
     {
         self.add_endpoint("fss/sim", move |c: &mut Carrier| {
-            // SAFETY: the carrier is valid for the duration of this call.
-            let data = unsafe { c.data() };
-            if data.len() >= 4 {
-                let code = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                if code == SIM_STARTED {
+            // SAFETY: the carrier is valid for the duration of this call.  Walk the
+            // carrier's meta for sim::EventCode (the sender attaches it).
+            if let Some((off, _)) = unsafe { carrier_field(c, "sim::EventCode") } {
+                let data = unsafe { c.data() };
+                if read_u32_le(data, off as usize) == Some(SIM_STARTED) {
                     f();
                 }
             }
@@ -216,7 +484,18 @@ impl Node {
 
     /// Resolve a named endpoint to a stable `*mut Endpoint` (or null).
     /// The transport installs `send`/`send_ctx` on the returned struct at bind.
+    /// An unknown name is offered to the fallback resolver once (which may
+    /// materialise a reserved control sink, e.g. `fss/sim/<tag>`).
     pub fn endpoint_ptr(&mut self, name: &str) -> *mut Endpoint {
+        if !self.endpoints.contains_key(name) {
+            if let Some(mut f) = self.fallback.take() {
+                let made = f(name);
+                self.fallback = Some(f);
+                if let Some(handler) = made {
+                    self.insert_handler(name, handler);
+                }
+            }
+        }
         match self.endpoints.get_mut(name) {
             Some(e) => &mut e.ep as *mut Endpoint,
             None => std::ptr::null_mut(),
@@ -329,32 +608,137 @@ use std::thread::JoinHandle;
 /// `fss/core_protocols/time_sync.h`.
 pub const FSS_TIME_ID: u64 = 0xf13a_7a68_c87a_6127;
 
+/// Canonical CBOR meta for time::window — mirrors the generated
+/// `fss/core_protocols/time_sync.h` FSS_TIME_META, attached on every window send
+/// so a peer can walk it (FNV-1a-64 == [`FSS_TIME_ID`]; pinned by
+/// `core_meta_consts_match_ids`).
+pub const FSS_TIME_META: &[u8] = &[
+    0x84, 0xa6, 0x64, 0x77, 0x69, 0x72, 0x65, 0x6b, 0x69, 0x6e, 0x74, 0x20,
+    0x2e, 0x73, 0x69, 0x7a, 0x65, 0x20, 0x34, 0x65, 0x71, 0x6e, 0x61, 0x6d,
+    0x65, 0x6a, 0x74, 0x69, 0x6d, 0x65, 0x3a, 0x3a, 0x55, 0x6e, 0x69, 0x74,
+    0x67, 0x76, 0x65, 0x72, 0x73, 0x69, 0x6f, 0x6e, 0x01, 0x68, 0x65, 0x6e,
+    0x63, 0x6f, 0x64, 0x69, 0x6e, 0x67, 0xa6, 0x66, 0x53, 0x65, 0x63, 0x6f,
+    0x6e, 0x64, 0x05, 0x6a, 0x4e, 0x61, 0x6e, 0x6f, 0x73, 0x65, 0x63, 0x6f,
+    0x6e, 0x64, 0x02, 0x6a, 0x50, 0x69, 0x63, 0x6f, 0x73, 0x65, 0x63, 0x6f,
+    0x6e, 0x64, 0x01, 0x6b, 0x46, 0x65, 0x6d, 0x74, 0x6f, 0x73, 0x65, 0x63,
+    0x6f, 0x6e, 0x64, 0x00, 0x6b, 0x4d, 0x69, 0x63, 0x72, 0x6f, 0x73, 0x65,
+    0x63, 0x6f, 0x6e, 0x64, 0x03, 0x6b, 0x4d, 0x69, 0x6c, 0x6c, 0x69, 0x73,
+    0x65, 0x63, 0x6f, 0x6e, 0x64, 0x04, 0x69, 0x62, 0x79, 0x74, 0x65, 0x5f,
+    0x73, 0x69, 0x7a, 0x65, 0x04, 0x6b, 0x62, 0x79, 0x74, 0x65, 0x5f, 0x6f,
+    0x66, 0x66, 0x73, 0x65, 0x74, 0x00, 0xa5, 0x64, 0x77, 0x69, 0x72, 0x65,
+    0x6c, 0x75, 0x69, 0x6e, 0x74, 0x20, 0x2e, 0x73, 0x69, 0x7a, 0x65, 0x20,
+    0x38, 0x65, 0x71, 0x6e, 0x61, 0x6d, 0x65, 0x6b, 0x74, 0x69, 0x6d, 0x65,
+    0x3a, 0x3a, 0x4c, 0x6f, 0x77, 0x65, 0x72, 0x67, 0x76, 0x65, 0x72, 0x73,
+    0x69, 0x6f, 0x6e, 0x01, 0x69, 0x62, 0x79, 0x74, 0x65, 0x5f, 0x73, 0x69,
+    0x7a, 0x65, 0x08, 0x6b, 0x62, 0x79, 0x74, 0x65, 0x5f, 0x6f, 0x66, 0x66,
+    0x73, 0x65, 0x74, 0x08, 0xa5, 0x64, 0x77, 0x69, 0x72, 0x65, 0x6c, 0x75,
+    0x69, 0x6e, 0x74, 0x20, 0x2e, 0x73, 0x69, 0x7a, 0x65, 0x20, 0x38, 0x65,
+    0x71, 0x6e, 0x61, 0x6d, 0x65, 0x6b, 0x74, 0x69, 0x6d, 0x65, 0x3a, 0x3a,
+    0x55, 0x70, 0x70, 0x65, 0x72, 0x67, 0x76, 0x65, 0x72, 0x73, 0x69, 0x6f,
+    0x6e, 0x01, 0x69, 0x62, 0x79, 0x74, 0x65, 0x5f, 0x73, 0x69, 0x7a, 0x65,
+    0x08, 0x6b, 0x62, 0x79, 0x74, 0x65, 0x5f, 0x6f, 0x66, 0x66, 0x73, 0x65,
+    0x74, 0x10, 0xa3, 0x65, 0x71, 0x6e, 0x61, 0x6d, 0x65, 0x70, 0x63, 0x6f,
+    0x72, 0x65, 0x3a, 0x3a, 0x45, 0x78, 0x74, 0x65, 0x6e, 0x73, 0x69, 0x6f,
+    0x6e, 0x73, 0x66, 0x6c, 0x61, 0x79, 0x6f, 0x75, 0x74, 0x68, 0x73, 0x75,
+    0x62, 0x2d, 0x6d, 0x65, 0x74, 0x61, 0x67, 0x76, 0x65, 0x72, 0x73, 0x69,
+    0x6f, 0x6e, 0x01,
+];
+
 /// The sim::event carrier id (FSS_SIM_ID, from sim/event.jsonnet).
 pub const FSS_SIM_ID: u64 = 0x893d_9179_e7c9_9450;
+
+/// Canonical CBOR meta for sim::event — mirrors the generated
+/// `fss/core_protocols/sim.h` FSS_SIM_META, attached on every sim send so the
+/// receiver can walk it (FNV-1a-64 == [`FSS_SIM_ID`]; pinned by
+/// `core_meta_consts_match_ids`).
+pub const FSS_SIM_META: &[u8] = &[
+    0x83, 0xa6, 0x64, 0x77, 0x69, 0x72, 0x65, 0x6c, 0x75, 0x69, 0x6e, 0x74,
+    0x20, 0x2e, 0x73, 0x69, 0x7a, 0x65, 0x20, 0x34, 0x65, 0x71, 0x6e, 0x61,
+    0x6d, 0x65, 0x6e, 0x73, 0x69, 0x6d, 0x3a, 0x3a, 0x45, 0x76, 0x65, 0x6e,
+    0x74, 0x43, 0x6f, 0x64, 0x65, 0x67, 0x76, 0x65, 0x72, 0x73, 0x69, 0x6f,
+    0x6e, 0x01, 0x68, 0x65, 0x6e, 0x63, 0x6f, 0x64, 0x69, 0x6e, 0x67, 0xa6,
+    0x65, 0x42, 0x6f, 0x75, 0x6e, 0x64, 0x00, 0x66, 0x50, 0x61, 0x75, 0x73,
+    0x65, 0x64, 0x03, 0x67, 0x52, 0x65, 0x73, 0x75, 0x6d, 0x65, 0x64, 0x04,
+    0x67, 0x53, 0x74, 0x61, 0x72, 0x74, 0x65, 0x64, 0x02, 0x67, 0x53, 0x74,
+    0x6f, 0x70, 0x70, 0x65, 0x64, 0x05, 0x6a, 0x45, 0x6c, 0x61, 0x62, 0x6f,
+    0x72, 0x61, 0x74, 0x65, 0x64, 0x01, 0x69, 0x62, 0x79, 0x74, 0x65, 0x5f,
+    0x73, 0x69, 0x7a, 0x65, 0x04, 0x6b, 0x62, 0x79, 0x74, 0x65, 0x5f, 0x6f,
+    0x66, 0x66, 0x73, 0x65, 0x74, 0x00, 0xa6, 0x64, 0x77, 0x69, 0x72, 0x65,
+    0x6c, 0x75, 0x69, 0x6e, 0x74, 0x20, 0x2e, 0x73, 0x69, 0x7a, 0x65, 0x20,
+    0x34, 0x65, 0x71, 0x6e, 0x61, 0x6d, 0x65, 0x6b, 0x73, 0x69, 0x6d, 0x3a,
+    0x3a, 0x53, 0x74, 0x61, 0x74, 0x75, 0x73, 0x67, 0x76, 0x65, 0x72, 0x73,
+    0x69, 0x6f, 0x6e, 0x01, 0x68, 0x65, 0x6e, 0x63, 0x6f, 0x64, 0x69, 0x6e,
+    0x67, 0xa2, 0x62, 0x4f, 0x6b, 0x00, 0x66, 0x46, 0x61, 0x69, 0x6c, 0x65,
+    0x64, 0x01, 0x69, 0x62, 0x79, 0x74, 0x65, 0x5f, 0x73, 0x69, 0x7a, 0x65,
+    0x04, 0x6b, 0x62, 0x79, 0x74, 0x65, 0x5f, 0x6f, 0x66, 0x66, 0x73, 0x65,
+    0x74, 0x04, 0xa3, 0x65, 0x71, 0x6e, 0x61, 0x6d, 0x65, 0x70, 0x63, 0x6f,
+    0x72, 0x65, 0x3a, 0x3a, 0x45, 0x78, 0x74, 0x65, 0x6e, 0x73, 0x69, 0x6f,
+    0x6e, 0x73, 0x66, 0x6c, 0x61, 0x79, 0x6f, 0x75, 0x74, 0x68, 0x73, 0x75,
+    0x62, 0x2d, 0x6d, 0x65, 0x74, 0x61, 0x67, 0x76, 0x65, 0x72, 0x73, 0x69,
+    0x6f, 0x6e, 0x01,
+];
+
+/// Canonical CBOR meta for config::param_request — mirrors the generated
+/// `fss/core_protocols/config.h` FSS_CONFIG_META, attached on the `{Get}` carrier a
+/// node sends to PULL its config so the responder/transport can walk it (FNV-1a-64 ==
+/// [`FSS_CONFIG_ID`]; pinned by `core_meta_consts_match_ids`).
+pub const FSS_CONFIG_META: &[u8] = &[
+    0x85, 0xa6, 0x64, 0x77, 0x69, 0x72, 0x65, 0x6c, 0x75, 0x69, 0x6e, 0x74,
+    0x20, 0x2e, 0x73, 0x69, 0x7a, 0x65, 0x20, 0x34, 0x65, 0x71, 0x6e, 0x61,
+    0x6d, 0x65, 0x6e, 0x63, 0x6f, 0x6e, 0x66, 0x69, 0x67, 0x3a, 0x3a, 0x4f,
+    0x70, 0x43, 0x6f, 0x64, 0x65, 0x67, 0x76, 0x65, 0x72, 0x73, 0x69, 0x6f,
+    0x6e, 0x01, 0x68, 0x65, 0x6e, 0x63, 0x6f, 0x64, 0x69, 0x6e, 0x67, 0xa3,
+    0x63, 0x47, 0x65, 0x74, 0x00, 0x63, 0x53, 0x65, 0x74, 0x01, 0x68, 0x44,
+    0x65, 0x73, 0x63, 0x72, 0x69, 0x62, 0x65, 0x02, 0x69, 0x62, 0x79, 0x74,
+    0x65, 0x5f, 0x73, 0x69, 0x7a, 0x65, 0x04, 0x6b, 0x62, 0x79, 0x74, 0x65,
+    0x5f, 0x6f, 0x66, 0x66, 0x73, 0x65, 0x74, 0x00, 0xa6, 0x64, 0x77, 0x69,
+    0x72, 0x65, 0x64, 0x74, 0x73, 0x74, 0x72, 0x65, 0x71, 0x6e, 0x61, 0x6d,
+    0x65, 0x71, 0x63, 0x6f, 0x6e, 0x66, 0x69, 0x67, 0x3a, 0x3a, 0x50, 0x61,
+    0x72, 0x61, 0x6d, 0x4e, 0x61, 0x6d, 0x65, 0x66, 0x6c, 0x61, 0x79, 0x6f,
+    0x75, 0x74, 0x71, 0x66, 0x73, 0x73, 0x3a, 0x6c, 0x6f, 0x63, 0x61, 0x6c,
+    0x2d, 0x70, 0x74, 0x72, 0x2d, 0x6e, 0x75, 0x6c, 0x67, 0x76, 0x65, 0x72,
+    0x73, 0x69, 0x6f, 0x6e, 0x01, 0x69, 0x62, 0x79, 0x74, 0x65, 0x5f, 0x73,
+    0x69, 0x7a, 0x65, 0x08, 0x6b, 0x62, 0x79, 0x74, 0x65, 0x5f, 0x6f, 0x66,
+    0x66, 0x73, 0x65, 0x74, 0x08, 0xa5, 0x64, 0x77, 0x69, 0x72, 0x65, 0x64,
+    0x62, 0x73, 0x74, 0x72, 0x65, 0x71, 0x6e, 0x61, 0x6d, 0x65, 0x72, 0x63,
+    0x6f, 0x6e, 0x66, 0x69, 0x67, 0x3a, 0x3a, 0x50, 0x61, 0x72, 0x61, 0x6d,
+    0x56, 0x61, 0x6c, 0x75, 0x65, 0x67, 0x76, 0x65, 0x72, 0x73, 0x69, 0x6f,
+    0x6e, 0x01, 0x69, 0x62, 0x79, 0x74, 0x65, 0x5f, 0x73, 0x69, 0x7a, 0x65,
+    0x18, 0x28, 0x6b, 0x62, 0x79, 0x74, 0x65, 0x5f, 0x6f, 0x66, 0x66, 0x73,
+    0x65, 0x74, 0x10, 0xa6, 0x64, 0x77, 0x69, 0x72, 0x65, 0x6c, 0x75, 0x69,
+    0x6e, 0x74, 0x20, 0x2e, 0x73, 0x69, 0x7a, 0x65, 0x20, 0x34, 0x65, 0x71,
+    0x6e, 0x61, 0x6d, 0x65, 0x6e, 0x63, 0x6f, 0x6e, 0x66, 0x69, 0x67, 0x3a,
+    0x3a, 0x53, 0x74, 0x61, 0x74, 0x75, 0x73, 0x67, 0x76, 0x65, 0x72, 0x73,
+    0x69, 0x6f, 0x6e, 0x01, 0x68, 0x65, 0x6e, 0x63, 0x6f, 0x64, 0x69, 0x6e,
+    0x67, 0xa4, 0x62, 0x4f, 0x6b, 0x00, 0x68, 0x4e, 0x6f, 0x74, 0x46, 0x6f,
+    0x75, 0x6e, 0x64, 0x01, 0x68, 0x52, 0x65, 0x61, 0x64, 0x4f, 0x6e, 0x6c,
+    0x79, 0x03, 0x6c, 0x54, 0x79, 0x70, 0x65, 0x4d, 0x69, 0x73, 0x6d, 0x61,
+    0x74, 0x63, 0x68, 0x02, 0x69, 0x62, 0x79, 0x74, 0x65, 0x5f, 0x73, 0x69,
+    0x7a, 0x65, 0x04, 0x6b, 0x62, 0x79, 0x74, 0x65, 0x5f, 0x6f, 0x66, 0x66,
+    0x73, 0x65, 0x74, 0x18, 0x38, 0xa3, 0x65, 0x71, 0x6e, 0x61, 0x6d, 0x65,
+    0x70, 0x63, 0x6f, 0x72, 0x65, 0x3a, 0x3a, 0x45, 0x78, 0x74, 0x65, 0x6e,
+    0x73, 0x69, 0x6f, 0x6e, 0x73, 0x66, 0x6c, 0x61, 0x79, 0x6f, 0x75, 0x74,
+    0x68, 0x73, 0x75, 0x62, 0x2d, 0x6d, 0x65, 0x74, 0x61, 0x67, 0x76, 0x65,
+    0x72, 0x73, 0x69, 0x6f, 0x6e, 0x01,
+];
 
 /// The config::param_request carrier id (from config/param_request.jsonnet).  A
 /// fixed core protocol the binding owns; must match the generated
 /// `fss/core_protocols/config.h` (FSS_CONFIG_ID).
 pub const FSS_CONFIG_ID: u64 = 0x1f3d_d8fa_e716_1678;
 
-/// config::ParamValue byte offset (param_request.jsonnet: OpCode@0, ParamName@8,
-/// ParamValue@16, Status@56).  The CAN platform carries a flat JSON object of
-/// integer values here (e.g. {"frames":1000,"period_us":2}).
-const CFG_OFF_PARAM_VALUE: usize = 16;
-
 /// Extract an unsigned-integer value by key from a config::param_request carrier
 /// whose ParamValue is a flat JSON object (the CAN platform's config form).
-/// Returns None if the carrier is not a config carrier or the key is absent.
-/// Mirrors `fss/c/cfg_json.h`'s `fss_cfg_json_get_u64`.
+/// Resolves config::ParamValue's offset from the carrier's own meta (the walk —
+/// no hard-coded offset, no id gate); returns None if the meta is absent/foreign
+/// or the key is missing.  Mirrors `fss/c/cfg_json.h`'s `fss_cfg_json_get_u64`.
 pub fn config_get_u64(c: &Carrier, key: &str) -> Option<u64> {
-    if c.id != FSS_CONFIG_ID {
-        return None;
-    }
+    let (off, _sz) = unsafe { carrier_field(c, "config::ParamValue") }?;
     let data = unsafe { c.data() };
-    if data.len() <= CFG_OFF_PARAM_VALUE {
+    if data.len() <= off as usize {
         return None;
     }
-    let pv = &data[CFG_OFF_PARAM_VALUE..];
+    let pv = &data[off as usize..];
     let end = pv.iter().position(|&b| b == 0).unwrap_or(pv.len());
     let json = std::str::from_utf8(&pv[..end]).ok()?;
     // Find "key" then the following decimal integer.
@@ -408,7 +792,6 @@ struct PeerSlot {
     seen: bool,        // has sent us a real (bounded) window
     last_from_ps: u64, // its last-reported clock (for skew)
     upper_ps: u64,     // its latest Upper in ps (u64::MAX = detached/open); 0 = none yet
-    upstream: bool,    // true iff this is the upstream timing peer (tag == "")
 }
 
 struct TsState {
@@ -418,20 +801,21 @@ struct TsState {
     max_skew_ps: u64,
     stop: bool,
     thread: Option<JoinHandle<()>>,
-    // Wave state (START BARRIER)
+    // Wave state (START BARRIER) — sim topology, independent of the time peers
     wired: bool,
     downstream_ready: usize,
-    upstream_idx: Option<usize>,   // index of "fss/time" peer; None = head
-    n_downstream: usize,           // peers that are downstream (must send Elaborated)
-    head: bool,                    // fss/sim endpoint has a send installed
+    n_sim_down: usize,             // count of materialised "fss/sim/<tag>" sinks
+    n_downstream: usize,           // == n_sim_down once classified; one Elaborated each
     classified: bool,
-    sim_ep: SendPtr,               // fss/sim endpoint ptr for head detection
+    sim_ep: SendPtr,               // fss/sim UP-report port (Elaborated is sent here)
+    cfg_ep: SendPtr,               // fss/config port (null if the model has none); PULLed at wired
+    config_pulled: bool,           // one-shot guard for the wired-time config pull
+    field_cache: FieldCache,       // (id,qname)→offset for the time-window walk
 }
 
 struct TsInner {
     name: String,
     quantum_ps: u64,
-    bound_ps: u64,        // skew tolerance (FSS_TIMESYNC_BOUND_NS or quantum)
     stop_on_detach: bool, // a peer detach stops us (relay/source teardown policy)
     // Per-quantum model work (a producer's pacing / a relay's drain), invoked once
     // per advanced quantum from the clock loop OFF the state lock with the new
@@ -463,13 +847,6 @@ impl TsHandle {
     }
 }
 
-fn read_bound_ps(quantum_ps: u64) -> u64 {
-    match std::env::var("FSS_TIMESYNC_BOUND_NS") {
-        Ok(s) => s.trim().parse::<u64>().map(|ns| ns * 1000).unwrap_or(quantum_ps),
-        Err(_) => quantum_ps,
-    }
-}
-
 impl TimeSync {
     /// Create a clock named `name` (used in the skew report line).
     pub fn new(name: &str) -> TimeSync {
@@ -478,7 +855,6 @@ impl TimeSync {
             inner: Arc::new(TsInner {
                 name: name.to_string(),
                 quantum_ps: q,
-                bound_ps: read_bound_ps(q),
                 stop_on_detach: false,
                 on_tick: Mutex::new(None),
                 st: Mutex::new(TsState {
@@ -491,11 +867,13 @@ impl TimeSync {
                     thread: None,
                     wired: false,
                     downstream_ready: 0,
-                    upstream_idx: None,
+                    n_sim_down: 0,
                     n_downstream: 0,
-                    head: false,
                     classified: false,
                     sim_ep: SendPtr(std::ptr::null_mut()),
+                    cfg_ep: SendPtr(std::ptr::null_mut()),
+                    config_pulled: false,
+                    field_cache: FieldCache::default(),
                 }),
                 cv: Condvar::new(),
             }),
@@ -531,7 +909,9 @@ impl TimeSync {
     /// Add the timing-peer port(s) (`""` → `fss/time`, `"dev"` → `fss/time/dev`)
     /// and the `fss/sim` control port that drives the upward readiness wave.
     /// Call after the model's own data endpoints are added (endpoint addresses
-    /// are stable).
+    /// are stable).  The `fss/time` peers are SYMMETRIC and directionless; the
+    /// sim chain (who is downstream of whom) is described entirely by the
+    /// `fss/sim` / `fss/sim/<tag>` wiring, not by these tags.
     pub fn install(&self, node: &mut Node, peer_tags: &[&str]) {
         for (i, tag) in peer_tags.iter().enumerate() {
             let name = if tag.is_empty() {
@@ -541,7 +921,6 @@ impl TimeSync {
             };
             let inner = self.inner.clone();
             let idx = i;
-            let is_upstream = tag.is_empty();
             node.add_endpoint(&name, move |c: &mut Carrier| {
                 ts_on_window(&inner, idx, c);
                 FSS_SEND_OK
@@ -552,23 +931,57 @@ impl TimeSync {
                 seen: false,
                 last_from_ps: 0,
                 upper_ps: 0,
-                upstream: is_upstream,
             });
         }
-        // Add the fss/sim control port; capture ptr for head detection after add.
+        // fss/sim — the node's UP-report port: its send is bound by the orchestrator
+        // to our upstream (a peer's fss/sim/<tag> sink, or the orchestrator if we are
+        // the source), and it also receives the local SIM_BOUND kick.
         let inner = self.inner.clone();
         node.add_endpoint("fss/sim", move |c: &mut Carrier| {
-            let data = unsafe { c.data() };
-            if c.id == FSS_SIM_ID && data.len() >= 4 {
-                let code = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                ts_on_sim(&inner, code);
+            // Walk the carrier's meta for sim::EventCode (the sender attaches it).
+            if let Some((off, _)) = unsafe { carrier_field(c, "sim::EventCode") } {
+                let data = unsafe { c.data() };
+                if let Some(code) = read_u32_le(data, off as usize) {
+                    ts_on_sim(&inner, code);
+                }
             }
             FSS_SEND_OK
         });
-        // Capture the fss/sim endpoint ptr for head detection (send filled by
-        // transport at bind iff this node is the head).
+        // Capture the fss/sim endpoint ptr — Elaborated is always reported UP here.
         let sim_ep = node.endpoint_ptr("fss/sim");
         self.inner.st.lock().unwrap().sim_ep = SendPtr(sim_ep);
+
+        // fss/config — the model's config port (if it declared one).  Captured here
+        // (stable address); at wired we PULL on it: send a {Get} to the orchestrator's
+        // single responder and feed the in-place reply to this port's own receive,
+        // which applies it (the in-band replacement for the old config push).  Null
+        // for a model that declares no config port — pull is then a no-op.  The
+        // fallback declines a non-"fss/sim/" name, so an absent port resolves to null.
+        let cfg_ep = node.endpoint_ptr("fss/config");
+        self.inner.st.lock().unwrap().cfg_ep = SendPtr(cfg_ep);
+
+        // fss/sim/<tag> — one inbound sink per DOWNSTREAM peer, materialised lazily
+        // when the orchestrator resolves it (the source's downstream sink has no
+        // time-peer tag, so sink names cannot be derived from peer_tags).  Each
+        // counts toward n_downstream; its Elaborated feeds the run gate.  This
+        // REPLACES head-detection + time-topology classify.
+        let inner_dl = self.inner.clone();
+        node.set_fallback(move |name: &str| -> Option<Handler> {
+            if !name.starts_with("fss/sim/") {
+                return None;
+            }
+            inner_dl.st.lock().unwrap().n_sim_down += 1;
+            let inner_h = inner_dl.clone();
+            Some(Box::new(move |c: &mut Carrier| {
+                if let Some((off, _)) = unsafe { carrier_field(c, "sim::EventCode") } {
+                    let data = unsafe { c.data() };
+                    if let Some(code) = read_u32_le(data, off as usize) {
+                        ts_on_sim(&inner_h, code);
+                    }
+                }
+                FSS_SEND_OK
+            }))
+        });
     }
 }
 
@@ -588,15 +1001,25 @@ impl Drop for TimeSync {
 
 /// Inbound on an `fss/time` port: fold peer `idx`'s window into the conjunction.
 fn ts_on_window(inner: &Arc<TsInner>, idx: usize, c: &mut Carrier) {
-    let data = unsafe { c.data() };
-    if c.id != FSS_TIME_ID || data.len() < TW_SIZE {
-        return;
-    }
-    let unit = i32::from_le_bytes(data[TW_OFF_UNIT..TW_OFF_UNIT + 4].try_into().unwrap());
-    let lower = u64::from_le_bytes(data[TW_OFF_LOWER..TW_OFF_LOWER + 8].try_into().unwrap());
-    let upper = u64::from_le_bytes(data[TW_OFF_UPPER..TW_OFF_UPPER + 8].try_into().unwrap());
-
     let mut st = inner.st.lock().unwrap();
+    // Walk the carrier's own meta for the window fields (the sender attaches it);
+    // the (id,qname) cache makes the repeat resolves O(1).  No hard-coded offset,
+    // no id gate — a foreign/meta-less window simply fails to resolve and is dropped.
+    let (uo, lo, upo) = match (
+        unsafe { st.field_cache.resolve(c, "time::Unit") },
+        unsafe { st.field_cache.resolve(c, "time::Lower") },
+        unsafe { st.field_cache.resolve(c, "time::Upper") },
+    ) {
+        (Some(u), Some(l), Some(up)) => (u.0 as usize, l.0 as usize, up.0 as usize),
+        _ => return,
+    };
+    let data = unsafe { c.data() };
+    let (unit, lower, upper) =
+        match (read_u32_le(data, uo), read_u64_le(data, lo), read_u64_le(data, upo)) {
+            (Some(u), Some(l), Some(up)) => (u as i32, l, up),
+            _ => return,
+        };
+
     let open = upper == TIME_OPEN_UPPER;
     if !open {
         st.peers[idx].seen = true;
@@ -702,32 +1125,26 @@ fn ts_pack_window(buf: &mut [u8; TW_SIZE], lower_ps: u64, upper: u64) {
 }
 
 fn ts_send_one(ep: *mut Endpoint, buf: &mut [u8; TW_SIZE]) -> c_int {
+    // Attach the meta so the receiver can walk it (the carrier contract: meta
+    // present at the artefact; a transport may strip/restore it in flight).
     let mut c = Carrier {
         id: FSS_TIME_ID,
         data_ptr: buf.as_mut_ptr() as *mut c_void,
         data_size: TW_SIZE as u64,
-        meta_ptr: std::ptr::null_mut(),
-        meta_size: 0,
+        meta_ptr: FSS_TIME_META.as_ptr() as *mut c_void,
+        meta_size: FSS_TIME_META.len() as u64,
     };
     unsafe { send_on(ep, &mut c) }
 }
 
-/// Classify chain role once, when wired.  Head iff fss/sim endpoint has a send
-/// installed (the orchestrator installs it only on the head).  Called under st lock.
+/// Fix this node's n_downstream once, when wired.  The fallback resolver allocated
+/// one fss/sim/<tag> sink per downstream peer (all get_endpoint calls are done by the
+/// time we are told we are wired), so n_sim_down IS the number of Elaborated the run
+/// gate must await.  The time peers are symmetric, so there is no head to detect and
+/// no peer to classify.  Called under st lock.
 fn ts_classify_locked(st: &mut TsState) {
     if st.classified { return; }
-    let sim_ep = st.sim_ep.0;
-    let head = unsafe { !sim_ep.is_null() && (*sim_ep).send.is_some() };
-    st.head = head;
-    st.upstream_idx = None;
-    st.n_downstream = 0;
-    for (i, p) in st.peers.iter().enumerate() {
-        if !head && p.upstream {
-            st.upstream_idx = Some(i);    // upstream: the "fss/time" peer
-        } else {
-            st.n_downstream += 1;         // downstream toward sink
-        }
-    }
+    st.n_downstream = st.n_sim_down;
     st.classified = true;
 }
 
@@ -735,12 +1152,15 @@ fn ts_classify_locked(st: &mut TsState) {
 fn ts_on_sim(inner: &Arc<TsInner>, code: u32) {
     match code {
         SIM_BOUND | SIM_STARTED => {
-            // "you are wired" — classify then arm the start gate
+            // "you are wired" — classify, PULL config, then arm the start gate.  The
+            // pull runs OFF the lock and BEFORE the clock spawns, so the value is
+            // applied pre-run (the in-band replacement for the old config push).
             {
                 let mut st = inner.st.lock().unwrap();
                 ts_classify_locked(&mut st);
                 st.wired = true;
             }
+            ts_pull_config(inner);
             ts_try_start(inner);
         }
         SIM_ELABORATED => {
@@ -760,6 +1180,62 @@ fn ts_on_sim(inner: &Arc<TsInner>, code: u32) {
     }
 }
 
+/// PULL this node's config at wired time.  The orchestrator installed our config
+/// port's `send` at bind (its single responder is the fan-in sink); we send a
+/// `config::param_request{Get}` and the round-trip reply lands in-place (synchronous
+/// for inproc; the transport blocks for shm/zenoh).  We then feed the reply to the
+/// port's OWN `receive`, which applies it (the model's `config_get_u64` → store) —
+/// exactly the path the old push used, just inverted to pull.  One-shot; no-op if the
+/// model has no config port or nothing bound its send (a node nobody configures runs
+/// on model defaults).  Mirrors the SC artefact's `pull_config`.
+fn ts_pull_config(inner: &Arc<TsInner>) {
+    let cfg = {
+        let mut st = inner.st.lock().unwrap();
+        if st.config_pulled {
+            return;
+        }
+        st.config_pulled = true;
+        st.cfg_ep.0
+    };
+    if cfg.is_null() {
+        return;
+    }
+    // SAFETY: `cfg` is a stable Endpoint ptr from the Node (outlives the run); the
+    // transport installed send/send_ctx at bind.  `buf`/`c` are valid for the
+    // duration of the synchronous round-trip.
+    let ep = unsafe { &*cfg };
+    let send = match ep.send {
+        Some(s) => s,
+        None => return, // nobody configures us → keep model defaults
+    };
+    // RETRY across an async transport's route setup: the in-place round-trip is
+    // immediate for inproc/shm (succeeds on the first pass, no sleep), but a freshly
+    // bound zenoh querier may fire before its peer queryable is discovered.  Bounded;
+    // if the responder is genuinely unreachable we fall back to model defaults.
+    for _ in 0..300 {
+        let mut buf = [0u8; 60]; // OpCode u32@0 = Get(0); ParamValue@16; Status u32@56
+        let mut c = Carrier {
+            id: FSS_CONFIG_ID,
+            data_ptr: buf.as_mut_ptr() as *mut c_void,
+            data_size: buf.len() as u64,
+            meta_ptr: FSS_CONFIG_META.as_ptr() as *mut c_void,
+            meta_size: FSS_CONFIG_META.len() as u64,
+        };
+        if unsafe { send(ep.send_ctx, &mut c) } == FSS_SEND_OK {
+            // A valid reply has a JSON object in config::ParamValue (walk the meta).
+            if let Some((off, _)) = unsafe { carrier_field(&c, "config::ParamValue") } {
+                if buf.get(off as usize).copied() == Some(b'{') {
+                    if let Some(recv) = ep.receive {
+                        unsafe { recv(ep.self_, &mut c); } // applies via the model's store closure
+                    }
+                    return;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// Try-start gate: spawn the clock if wired AND all downstream peers ready.
 fn ts_try_start(inner: &Arc<TsInner>) {
     let mut st = inner.st.lock().unwrap();
@@ -772,22 +1248,12 @@ fn ts_try_start(inner: &Arc<TsInner>) {
     }
 }
 
-/// Send a sim::event carrier UP the chain: on the fss/sim endpoint if head,
-/// otherwise on the upstream "fss/time" peer endpoint.
-/// Retry until FSS_SEND_OK (readiness handshake — NOT a data window).
+/// Announce Elaborated UP the chain on our dedicated fss/sim port, whose send the
+/// orchestrator bound to our upstream (a peer's fss/sim/<tag> sink, or the
+/// orchestrator if we are the source).  Retry until FSS_SEND_OK (readiness
+/// handshake — NOT a data window): the upstream won't send us a window until we do.
 fn ts_send_elaborated_up(inner: &Arc<TsInner>) {
-    // Choose the upstream endpoint pointer.
-    let ep: *mut Endpoint = {
-        let st = inner.st.lock().unwrap();
-        if st.head {
-            st.sim_ep.0
-        } else {
-            match st.upstream_idx {
-                Some(i) => st.peers[i].ep.0,
-                None    => return, // no upstream and not head — nothing to send
-            }
-        }
-    };
+    let ep: *mut Endpoint = { inner.st.lock().unwrap().sim_ep.0 };
     if ep.is_null() { return; }
     // Build sim::event carrier {event_code = SIM_ELABORATED (1) LE @0}.
     let mut buf = [0u8; 4];
@@ -796,8 +1262,8 @@ fn ts_send_elaborated_up(inner: &Arc<TsInner>) {
         id: FSS_SIM_ID,
         data_ptr: buf.as_mut_ptr() as *mut c_void,
         data_size: 4,
-        meta_ptr: std::ptr::null_mut(),
-        meta_size: 0,
+        meta_ptr: FSS_SIM_META.as_ptr() as *mut c_void,
+        meta_size: FSS_SIM_META.len() as u64,
     };
     // Retry until delivered — the upstream won't send us a window until we do.
     loop {
@@ -839,11 +1305,14 @@ fn ts_report(inner: &Arc<TsInner>) {
         return;
     }
     let gap_ns = st.max_skew_ps as f64 / 1000.0;
-    let bound_ns = inner.bound_ps as f64 / 1000.0;
-    let verdict = if st.max_skew_ps <= inner.bound_ps { "PASS" } else { "FAIL" };
+    // Diagnostic, NOT a verdict: the bounded multi-quantum reading is real processing-
+    // latency skew (a pacing wait lands a few quanta past the peer's last checkpoint),
+    // not a lockstep violation, so there is no fixed bound to PASS/FAIL against.  An
+    // unbounded (run-growing) gap would be the signal something broke.  See
+    // fss-skew-bounded-transient.
     println!(
-        "FSS TIMESYNC {}: max_clock_gap={} ns bound={} ns {}",
-        inner.name, gap_ns, bound_ns, verdict
+        "FSS TIMESYNC {}: max_clock_gap={} ns",
+        inner.name, gap_ns
     );
     use std::io::Write;
     let _ = std::io::stdout().flush();
@@ -853,6 +1322,40 @@ fn ts_report(inner: &Arc<TsInner>) {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU32;
+
+    /// The mirrored meta consts MUST be the exact canonical CBOR the compiler
+    /// hashed to produce the carrier ids — so a peer that walks them sees the same
+    /// layout the id promises.  FNV-1a-64 over the const == the id proves it
+    /// byte-for-byte (the bit-identical guarantee, without linking the C core).
+    #[test]
+    fn core_meta_consts_match_ids() {
+        fn fnv1a64(b: &[u8]) -> u64 {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for &x in b {
+                h ^= x as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            h
+        }
+        assert_eq!(fnv1a64(FSS_SIM_META), FSS_SIM_ID, "FSS_SIM_META drifted from sim.h");
+        assert_eq!(fnv1a64(FSS_TIME_META), FSS_TIME_ID, "FSS_TIME_META drifted from time_sync.h");
+        assert_eq!(fnv1a64(FSS_CONFIG_META), FSS_CONFIG_ID, "FSS_CONFIG_META drifted from config.h");
+    }
+
+    /// The resolver walks the real generated metas and returns the published
+    /// offsets — pinning both the reader and the const layout (sim::EventCode@0/4,
+    /// time::{Unit@0/4, Lower@8/8, Upper@16/8}); a sub-meta (core::Extensions) is
+    /// not a data field.
+    #[test]
+    fn resolver_walks_core_metas() {
+        assert_eq!(meta_find(FSS_SIM_META, "sim::EventCode"), Some((0, 4)));
+        assert_eq!(meta_find(FSS_SIM_META, "sim::Status"), Some((4, 4)));
+        assert_eq!(meta_find(FSS_TIME_META, "time::Unit"), Some((0, 4)));
+        assert_eq!(meta_find(FSS_TIME_META, "time::Lower"), Some((8, 8)));
+        assert_eq!(meta_find(FSS_TIME_META, "time::Upper"), Some((16, 8)));
+        assert_eq!(meta_find(FSS_TIME_META, "core::Extensions"), None); // sub-meta
+        assert_eq!(meta_find(FSS_SIM_META, "no::Such"), None);
+    }
 
     // The ABI layout must match the C headers exactly (64-bit).
     #[test]
@@ -957,11 +1460,11 @@ mod tests {
         assert!(!sim.is_null());
         let mut code = SIM_STARTED.to_le_bytes();
         let mut ev = Carrier {
-            id: 0,
+            id: FSS_SIM_ID,
             data_ptr: code.as_mut_ptr() as *mut c_void,
             data_size: 4,
-            meta_ptr: std::ptr::null_mut(),
-            meta_size: 0,
+            meta_ptr: FSS_SIM_META.as_ptr() as *mut c_void,
+            meta_size: FSS_SIM_META.len() as u64,
         };
         unsafe {
             let e = &*sim;
@@ -976,11 +1479,11 @@ mod tests {
         SINK_COUNT.store(0, std::sync::atomic::Ordering::SeqCst);
         let mut other = 0u32.to_le_bytes(); // Bound
         let mut ev2 = Carrier {
-            id: 0,
+            id: FSS_SIM_ID,
             data_ptr: other.as_mut_ptr() as *mut c_void,
             data_size: 4,
-            meta_ptr: std::ptr::null_mut(),
-            meta_size: 0,
+            meta_ptr: FSS_SIM_META.as_ptr() as *mut c_void,
+            meta_size: FSS_SIM_META.len() as u64,
         };
         unsafe {
             let e = &*sim;

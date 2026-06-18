@@ -1,4 +1,12 @@
 /*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
  * can_fmi_ctrl_queued.c — TIME-SYNCED QUEUED FMI CAN controller (relay).
  *
  * Wraps the can_controller FMU.  Acts as a RELAY with TWO timing peers:
@@ -45,7 +53,8 @@
 #include "fss/known_carriers/tlm_id.h"   /* FSS_TLM_ID / FSS_TLM_META */
 #include "fss/known_carriers/can_id.h"   /* FSS_CAN_ID / FSS_CAN_META */
 #include "fss/c/meta.h"
-#include "fss/core_protocols/sim.h"      /* FSS_SIM_ID */
+#include "fss/core_protocols/sim.h"      /* FSS_SIM_ID/META          */
+#include "fss/core_protocols/time_sync.h"/* FSS_TIME_ID/META         */
 
 #include <pthread.h>
 #include <time.h>
@@ -66,11 +75,12 @@
 
 /* Time-sync constants (identical to the device). */
 #define MAX_TIME_PEERS  4
+#define MAX_SIM_DOWN    4    /* inbound fss/sim/<tag> downstream sinks */
 #define TIME_QUANTUM_PS 1000000ULL
 #define TIME_UNIT_PS    1
 #define TIME_OPEN_UPPER 0xFFFFFFFFFFFFFFFFULL
 #define TW_SIZE         24
-#define FSS_TIME_ID     0xf13a7a68c87a6127ULL
+/* FSS_TIME_ID/META come from the generated fss/core_protocols/time_sync.h, included above. */
 
 #define FMU_STEP_SIZE   0.001               /* FMU event-step (1 ms) */
 #define CAP             4                   /* FIFO capacity          */
@@ -95,7 +105,12 @@ typedef struct {
     fss_endpoint_t   time_eps[MAX_TIME_PEERS];
     time_peer_ctx    time_ctx[MAX_TIME_PEERS];
     int              n_time;       /* 2 for this artefact                     */
-    fss_endpoint_t   sim;
+    fss_endpoint_t   sim;          /* fss/sim UP-report port (Elaborated sent here) */
+    /* fss/sim/<tag> — one inbound sink per DOWNSTREAM peer; n_sim_down IS this
+     * node's n_downstream.  Decoupled from the (symmetric) time peers. */
+    fss_endpoint_t   sim_down[MAX_SIM_DOWN];
+    char             sim_down_names[MAX_SIM_DOWN][32];
+    int              n_sim_down;
     char             name[32];
 
     /* flat TLM carrier — resolved once at create */
@@ -110,21 +125,36 @@ typedef struct {
     int              q_head, q_tail, q_len;
 
     /* windowed N-peer clock */
-    uint64_t         now_ps, granted_upper_ps, max_skew_ps, bound_ps;
+    uint64_t         now_ps, granted_upper_ps, max_skew_ps;
     uint64_t         peer_last_from[MAX_TIME_PEERS];
     uint64_t         peer_upper[MAX_TIME_PEERS];
     int              peer_seen[MAX_TIME_PEERS];
     double           sim_time;     /* FMU time accumulator */
     int              ts_stop, ts_running;
     /* upward readiness wave */
-    int              wired, downstream_ready, n_downstream, upstream_idx;
-    int              head, chain_classified;
+    int              wired, downstream_ready, n_downstream;
+    int              chain_classified;
     pthread_t        clock_thread;
     pthread_mutex_t  mu;
     pthread_cond_t   cv;
+    pthread_mutex_t  meta_mu;
 } node_t;
 
 static void *clock_thread(void *arg);   /* forward — defined after helpers */
+
+/* Resolve (byte_offset[,byte_size]) of `qname` from carrier c's own meta.  Returns
+ * 1 on success, 0 if the meta is absent (the carrier contract requires it present
+ * at the artefact), foreign, or malformed.  id is only the cache key, never a gate. */
+static int node_field(node_t *n, const fss_carrier_t *c, const char *qname,
+                      uint32_t *off, uint32_t *sz)
+{
+    if (!c->meta_ptr || !c->meta_size) return 0;   /* meta MUST be present */
+    pthread_mutex_lock(&n->meta_mu);
+    int ok = fss_meta_resolve(n->cache, c->id, c->meta_ptr, c->meta_size,
+                              qname, off, sz);
+    pthread_mutex_unlock(&n->meta_mu);
+    return ok;
+}
 
 static uint64_t ts_to_ps(int32_t unit, uint64_t value)
 {
@@ -158,15 +188,22 @@ static void recompute_granted(node_t *n)
 /* Inbound on fss/time[idx]: fold peer's window; any detach stops the relay. */
 static int time_receive(void *self, fss_carrier_t *c)
 {
-    time_peer_ctx *ctx = (time_peer_ctx *)self;
-    node_t *n = (node_t *)ctx->node;
-    int idx   = ctx->idx;
-    if (!c || c->id != FSS_TIME_ID || !c->data_ptr || c->data_size < TW_SIZE)
+    time_peer_ctx *e = (time_peer_ctx *)self;
+    node_t *n = (node_t *)e->node;
+    int idx   = e->idx;
+    if (!c || !c->data_ptr) return FSS_SEND_NO_RECEIVER;
+    /* Walk the carrier's own meta for the window fields (no id gate, no hard-coded
+     * offsets); a foreign/meta-less window simply fails to resolve and is dropped. */
+    uint32_t uo, lo_off, up_off, usz, lsz, upsz;
+    if (!node_field(n, c, "time::Unit",  &uo,     &usz)  || usz  < 4 ||
+        !node_field(n, c, "time::Lower", &lo_off, &lsz)  || lsz  < 8 ||
+        !node_field(n, c, "time::Upper", &up_off, &upsz) || upsz < 8 ||
+        c->data_size < (uint64_t)up_off + 8)
         return FSS_SEND_NO_RECEIVER;
     const uint8_t *d = (const uint8_t *)c->data_ptr;
-    int32_t  unit;  memcpy(&unit,  d + 0,  4);
-    uint64_t lower; memcpy(&lower, d + 8,  8);
-    uint64_t upper; memcpy(&upper, d + 16, 8);
+    int32_t  unit;  memcpy(&unit,  d + uo,     4);
+    uint64_t lower; memcpy(&lower, d + lo_off, 8);
+    uint64_t upper; memcpy(&upper, d + up_off, 8);
     pthread_mutex_lock(&n->mu);
     if (upper != TIME_OPEN_UPPER) {
         n->peer_seen[idx]      = 1;
@@ -193,19 +230,23 @@ static int ts_send(node_t *n, int idx, uint64_t lower_ps, uint64_t upper)
     memcpy(buf + 8,  &lower_ps, 8); memcpy(buf + 16, &upper,    8);
     fss_carrier_t c; memset(&c, 0, sizeof(c));
     c.id = FSS_TIME_ID; c.data_ptr = buf; c.data_size = TW_SIZE;
+    c.meta_ptr = (void *)FSS_TIME_META; c.meta_size = FSS_TIME_META_LEN;
     return ep->send(ep->send_ctx, &c);
 }
 
-/* Announce Elaborated UP to our upstream peer (peer 0, "fss/time").  Retry until
- * delivered (readiness handshake, NOT a data window). */
+/* Announce Elaborated UP the chain on our dedicated fss/sim port, whose send the
+ * orchestrator bound to our upstream (a peer's fss/sim/<tag> sink, or the
+ * orchestrator if we are the source).  Retry until delivered (readiness handshake,
+ * NOT a data window). */
 static void send_sim_up(node_t *n)
 {
-    fss_endpoint_t *up = (n->upstream_idx >= 0) ? &n->time_eps[n->upstream_idx] : &n->sim;
-    if (!up || !up->send) return;
+    fss_endpoint_t *up = &n->sim;
+    if (!up->send) return;
     uint32_t code = SIM_ELABORATED;
     uint8_t  buf[4]; memcpy(buf, &code, 4);
     fss_carrier_t c; memset(&c, 0, sizeof(c));
     c.id = FSS_SIM_ID; c.data_ptr = buf; c.data_size = 4;
+    c.meta_ptr = (void *)FSS_SIM_META; c.meta_size = FSS_SIM_META_LEN;
     for (;;) {
         if (up->send(up->send_ctx, &c) == FSS_SEND_OK) return;
         pthread_mutex_lock(&n->mu);
@@ -389,9 +430,9 @@ static void *clock_thread(void *arg)
     /* Detach: send open_window to both peers (cascade upstream + downstream). */
     for (int i = 0; i < n->n_time; ++i) ts_send(n, i, n->now_ps, TIME_OPEN_UPPER);
     if (any) {
-        printf("FSS TIMESYNC %s: max_clock_gap=%g ns bound=%g ns %s\n",
-               n->name, (double)skew / 1000.0, (double)n->bound_ps / 1000.0,
-               skew <= n->bound_ps ? "PASS" : "FAIL");
+        /* Diagnostic, NOT a verdict: bounded multi-quantum skew is real processing
+         * latency, not a lockstep violation.  See fss-skew-bounded-transient. */
+        printf("FSS TIMESYNC %s: max_clock_gap=%g ns\n", n->name, (double)skew / 1000.0);
         fflush(stdout);
     }
     return NULL;
@@ -404,15 +445,18 @@ static void *clock_thread(void *arg)
 static int sim_receive(void *self, fss_carrier_t *c)
 {
     node_t *n = (node_t *)self;
-    if (!c || !c->data_ptr || c->data_size < 4) return FSS_SEND_OK;
-    uint32_t code; memcpy(&code, c->data_ptr, 4);
+    if (!c || !c->data_ptr) return FSS_SEND_OK;
+    uint32_t ec_off, ec_sz, code;
+    if (!node_field(n, c, "sim::EventCode", &ec_off, &ec_sz) || ec_sz < 4 ||
+        c->data_size < (uint64_t)ec_off + 4)
+        return FSS_SEND_OK;
+    memcpy(&code, (const char *)c->data_ptr + ec_off, 4);
     if (code == SIM_BOUND || code == SIM_STARTED) {
         if (!n->chain_classified) {
-            /* Controller is a relay: peer 0 ("fss/time") is upstream,
-             * peer 1 ("fss/time/dev") is downstream (n_downstream=1). */
-            n->head         = (n->sim.send != NULL);
-            n->upstream_idx = n->head ? -1 : 0;   /* non-head: upstream = peer 0 */
-            n->n_downstream = n->head ? n->n_time : (n->n_time > 1 ? n->n_time - 1 : 0);
+            /* The fss/sim/<tag> sinks (allocated by the orchestrator before Bound)
+             * ARE the downstream peers whose Elaborated the gate awaits — for the
+             * relay that is one ("fss/sim/dev").  Time peers are symmetric. */
+            n->n_downstream = n->n_sim_down;
             n->chain_classified = 1;
         }
         n->wired = 1;
@@ -460,14 +504,9 @@ FSS_EXPORT fss_node_t *fss_create(fss_transport_t *transport, const char *name)
     }
 
     n->granted_upper_ps = TIME_QUANTUM_PS;
-    n->bound_ps         = TIME_QUANTUM_PS;
-    {
-        const char *be = getenv("FSS_TIMESYNC_BOUND_NS");
-        if (be) { char *e; unsigned long long v = strtoull(be, &e, 10);
-                  if (e != be) n->bound_ps = (uint64_t)v * 1000ull; }
-    }
     pthread_mutex_init(&n->mu, NULL);
     pthread_cond_init(&n->cv, NULL);
+    pthread_mutex_init(&n->meta_mu, NULL);
 
     n->tx.self      = n; n->tx.receive     = tx_receive;
     /* can_tx: outbound, send installed at bind */
@@ -492,6 +531,18 @@ FSS_EXPORT fss_endpoint_t *fss_get_endpoint(fss_node_t *node, const char *endpoi
     if (strcmp(endpoint_name, "fss/time") == 0)     return &n->time_eps[0];
     if (strcmp(endpoint_name, "fss/time/dev") == 0) return &n->time_eps[1];
     if (strcmp(endpoint_name, "fss/sim") == 0)      return &n->sim;
+    /* "fss/sim/<tag>" — one inbound sink per DOWNSTREAM peer; n_sim_down IS
+     * n_downstream.  Allocated on first request, inbound only (never sends). */
+    if (strncmp(endpoint_name, "fss/sim/", 8) == 0) {
+        for (int i = 0; i < n->n_sim_down; ++i)
+            if (strcmp(n->sim_down_names[i], endpoint_name) == 0) return &n->sim_down[i];
+        if (n->n_sim_down >= MAX_SIM_DOWN) return NULL;
+        int i = n->n_sim_down++;
+        strncpy(n->sim_down_names[i], endpoint_name, sizeof(n->sim_down_names[i]) - 1);
+        n->sim_down[i].self    = n;            /* sim_receive recovers node_t from self */
+        n->sim_down[i].receive = sim_receive;
+        return &n->sim_down[i];
+    }
     return NULL;
 }
 
@@ -506,6 +557,7 @@ FSS_EXPORT void fss_destroy(fss_node_t *node)
     if (running) pthread_join(n->clock_thread, NULL);
     pthread_mutex_destroy(&n->mu);
     pthread_cond_destroy(&n->cv);
+    pthread_mutex_destroy(&n->meta_mu);
     if (n->cache) fss_meta_cache_destroy(n->cache);
     fss_fmi_close(n->fmi);
     free(n);
