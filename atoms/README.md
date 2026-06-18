@@ -30,7 +30,8 @@ The atom mechanism is normatively specified in
 | `core::`   | FSS format primitives (Extensions, the sub-meta marker).      |
 | `txn::`    | Transactional interaction: locator + operation + payload + result (TLM read/write is one instantiation). |
 | `config::` | Configuration parameter exchange (generic; SystemC-CCI is one binding mapping). |
-| `sim::`    | Simulation lifecycle and time-advance.                        |
+| `sim::`    | Simulation lifecycle: phase transitions and the readiness wave. |
+| `time::`   | Simulation-time windows (`Lower`/`Upper` bound at a `Unit` resolution) for federation time-sync. |
 
 Anticipated future namespaces (added when concrete consumers appear):
 `debug::`, `routing::`, `tlm-events::`.

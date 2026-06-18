@@ -91,9 +91,9 @@ name (via `fss_get_endpoint`) in the bind window — after construction
 but before the `sim::event{Started}` carrier that closes the window.
 
 An artefact wraps a **model** (see below) and optionally provides
-standard control ports (`fss/sim`, `fss/config`) on the model's
-behalf.  The artefact does not choose its transport; the transport
-loaded it.  See [05-abi-conventions.md](05-abi-conventions.md)
+standard control ports (`fss/sim`, `fss/config`, `fss/time`) on the
+model's behalf.  The artefact does not choose its transport; the
+transport loaded it.  See [05-abi-conventions.md](05-abi-conventions.md)
 §Artefact and §Standard ports.
 
 ### Model
@@ -112,13 +112,59 @@ that turns a model into an artefact.  It is responsible for:
 - Translating between the language's native carrier representation
   (e.g. a `tlm_generic_payload` in SystemC-TLM) and the FSS flat
   carrier.
-- Providing the standard control ports (`fss/sim`, `fss/config`) so
-  the model does not need to implement lifecycle or configuration
-  explicitly.
+- Providing the standard control ports (`fss/sim`, `fss/config`,
+  `fss/time`) so the model does not need to implement lifecycle,
+  configuration, or time-sync explicitly.
 
 A binding is not a spec-normative object — its interface to the model
 is language-defined.  It is normative only at the carrier boundary it
 presents to the transport.
+
+## Roles: node and orchestrator
+
+The six kinds above are *things*; a running federation also has two
+**roles** — how those things are deployed and driven.
+
+- A **node** is a live instance of an artefact in the topology,
+  addressable by the `<node-path>` portion of a locator (see Locators
+  below).  An artefact is the deployable unit on disk; a node is its
+  instantiation.  The reference ABI's opaque per-instance handle is
+  `fss_node_t`.
+- An **orchestrator** is the host role that creates the transport(s),
+  loads artefacts as nodes, resolves and `bind`s their endpoints into a
+  topology, and drives lifecycle (`fss/sim`) and configuration
+  (`fss/config`).  It is the **sole configurator**: there is one
+  orchestrator `fss/config` endpoint that every node pulls from (see
+  Fan-in below).  "Orchestrator" is a role, not an object kind — any
+  process that drives binds and lifecycle is acting as one (the
+  reference orchestrator is `examples/platforms/can_bus/platform_host`).
+
+## Fan-in and fan-out
+
+A `bind` wires one local endpoint to one named peer.  Two
+multiplicities build on that primitive:
+
+- **Fan-in** (many → one): several source endpoints, each over its own
+  transport instance, deliver into one target endpoint's `receive`.  The
+  single outbound `send` slot lives on each *source*, so it never
+  constrains the shared target — fan-in needs no special support and
+  works today across heterogeneous transports.  The config pull (every
+  node queries the one orchestrator `fss/config` responder) and the
+  readiness latch are fan-in.
+- **Fan-out** (one → many): one source endpoint delivers to several
+  targets.  This is a **declared capability, not yet implemented**: an
+  endpoint has a single `send` slot and a second `bind` overwrites the
+  first.  The intended design is an append-only leg-list on the endpoint
+  with an all-legs send.
+
+**RULE (normative): fan-out MUST NOT carry a write-back protocol** — one
+whose carrier has a `mutable_by:'target'` atom (e.g. `txn::Status`,
+`config::Status`, `sim::Status`).  Each receiver would stamp its result
+into a distinct copy and there would be no single carrier to return.
+Write-back protocols are therefore round-trip (and MAY fan *in*), never
+broadcast; only one-way protocols (a CAN frame, a pure sim broadcast)
+may fan out.  A bind-time safety rail that rejects a fan-out bind of a
+write-back protocol is future work, tied to atom-driven directionality.
 
 ## Composition
 

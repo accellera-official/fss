@@ -25,7 +25,8 @@ behavioural specification.
 | Directory       | Status                                          |
 |-----------------|-------------------------------------------------|
 | `config/`       | Parameter Get/Set/Describe; CDDL skeleton; design-pending bits in README. |
-| `sim-events/`   | Lifecycle + time-advance; CDDL skeleton; multi-message choreography design-pending. |
+| `sim-events/`   | Simulation lifecycle (phase transitions + readiness wave); multi-message choreography design-pending. |
+| `time-sync/`    | Time-advance window `(Lower, Upper)` at a `Unit` resolution; symmetric one-way exchange; binding handlers in progress. |
 
 ## Layout
 

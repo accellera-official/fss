@@ -46,6 +46,13 @@ responsible for knowing what protocols speak between two endpoints;
 mismatched binds surface as runtime failures (the receiver's
 carrier-id filter rejects the unexpected carrier).
 
+The single `send`/`send_ctx` slot is what makes **fan-in** free and
+**fan-out** unbuilt: many sources (each with its own slot, over its own
+transport instance) deliver into one `receive`, but one source cannot
+yet drive many targets — a second `bind` overwrites the first.  See
+[00-object-model.md](00-object-model.md) §Fan-in and fan-out for the
+capability and the normative no-fan-out-of-write-back rule.
+
 ## Transport
 
 A **transport** resolves endpoints and establishes channels between them.
@@ -170,11 +177,15 @@ Defined standard ports:
 |-----------------|-------------------------|------------|
 | `<node>/fss/sim`    | sim — `sim::event`           | MUST       |
 | `<node>/fss/config` | config — `config::param_request` | MAY    |
-| `<node>/fss/time`   | time/sync (protocol TBD)     | reserved   |
+| `<node>/fss/time`   | time/sync — `time::window`   | MAY        |
 
-`fss/time` is **reserved** for the forthcoming time/synchronisation protocol
-(time-grant negotiation, à la HLA TAR/TAG); the name is staked out here so
-implementations do not collide with it.  Its carrier set is design-pending.
+`fss/time` carries the time-synchronisation protocol: a node sends its peer a
+`time::window` `(Lower, Upper)` at a `Unit` resolution ("run at least to
+`Lower`, do not pass `Upper`") and the peer answers with its own window.  The
+exchange is symmetric and one-way (fire-and-forget — no request/grant pair); a
+node that does no time-sync omits the port.  See
+`core_protocols/time-sync/`.  A federation-wide coordinator barrier (HLA-style
+TAR/TAG) remains design-pending.
 
 Lifecycle is a **protocol, not an ABI verb**.  A peer delivers `sim::event`
 carriers (`sim::EventCode`: Started, Stopped, …) to a node's `fss/sim` port,
@@ -184,13 +195,20 @@ or — for an occasional one-shot, the common case for lifecycle — by
 no `fss_start` ABI entry; the binding's `fss/sim` handler drives the kernel
 (`sc_start` / `sc_stop`).
 
-Configuration is likewise a protocol: a peer delivers `config::param_request`
-carriers to `fss/config` to Set/Get a model's named parameters.  Config sent in
-the **bind window** (after construction, before the `sim::event{Started}` that
-elaborates the model) is applied pre-elaboration — the standard, in-band
-replacement for any binding-specific "configure" hook.  (The reference SystemC
-binding maps `config::ParamName`/`ParamValue` onto the model's CCI parameters by
-name.)
+Configuration is likewise a protocol: a `config::param_request` carrier
+Set/Gets a model's named parameters.  A node's own `fss/config` port answers
+requests pushed *to* it.  In the reference orchestration the flow is inverted to
+a **pull**: pushing config to N nodes from one orchestrator endpoint would need
+fan-out of a write-back protocol (forbidden — `config::Status` is
+`mutable_by:'target'`; see [00-object-model.md](00-object-model.md) §Fan-in and
+fan-out), so instead each node, in its **bind window** (after construction,
+before the `sim::event{Started}` that elaborates the model), issues a
+`config::param_request{Get}` to the single orchestrator `fss/config` responder
+and applies the reply pre-elaboration.  Many nodes querying one responder is
+fan-in.  This is the standard, in-band replacement for any binding-specific
+"configure" hook, a constructor argument, or an environment side-channel.  (The
+reference SystemC binding maps `config::ParamName`/`ParamValue` onto the model's
+CCI parameters by name.)
 
 `get_endpoint` and `bind` are the two irreducible primitives: they
 establish the channel a carrier travels over and therefore cannot

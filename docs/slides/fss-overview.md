@@ -394,7 +394,7 @@ FSS_EXPORT fss_endpoint_t *fss_get_endpoint(fss_node_t *node,
 
 **fss_destroy** — tear down.
 
-**fss_get_endpoint** — resolve a named endpoint.  Valid until `fss_destroy`.  Also resolves the standard endpoints with well-known names `fss/sim` and `fss/config`.
+**fss_get_endpoint** — resolve a named endpoint.  Valid until `fss_destroy`.  Also resolves the standard endpoints with well-known names `fss/sim`, `fss/config`, and `fss/time`.
 
 </div>
 <div>
@@ -415,11 +415,11 @@ Three-tier layering: **field types (CDDL) → atoms → protocols** — split in
 <div class="layer-stack" style="margin: 0.4em auto 0.8em">
   <div class="layer layer-domain">
     <strong>Carrier shapes</strong> <em style="color:#94a3b8">(physical layer)</em> — atom compositions with magic ids and behaviour<br/>
-    <small>FSS-owned: <code>core_protocols/</code> (config, sim-events) · externally-defined: <code>known_carriers/</code> (TLM/IEEE 1666.1) — concrete offset, width, effective enum encoding</small>
+    <small>FSS-owned: <code>core_protocols/</code> (config, sim-events, time-sync) · externally-defined: <code>known_carriers/</code> (TLM/IEEE 1666.1) — concrete offset, width, effective enum encoding</small>
   </div>
   <div class="layer layer-standard">
     <strong>Atoms</strong> <em style="color:#94a3b8">(logical layer)</em> — named, versioned semantic roles + meaning vocabulary<br/>
-    <small>registry under <code>atoms/</code>; four namespaces: <code>core::</code> <code>txn::</code> <code>config::</code> <code>sim::</code> — <code>core::</code> holds cross-cutting Extensions (the sub-meta marker); e.g. <code>txn::Operation</code> = Read/Write/Ignore meaning, width-agnostic</small>
+    <small>registry under <code>atoms/</code>; five namespaces: <code>core::</code> <code>txn::</code> <code>config::</code> <code>sim::</code> <code>time::</code> — <code>core::</code> holds cross-cutting Extensions (the sub-meta marker); e.g. <code>txn::Operation</code> = Read/Write/Ignore meaning, width-agnostic</small>
   </div>
   <div class="layer layer-transport">
     <strong>Field types (CDDL profile)</strong> — mechanical byte interpretation<br/>
@@ -629,7 +629,7 @@ No hand-written struct and no hand-written accessor header.  `fss_compile.py --e
 **Generated header** (from `known_carriers/tlm/transaction.jsonnet`):
 ```c
 /* fss/known_carriers/tlm_id.h — generated; do not edit */
-#define FSS_TLM_ID  UINT64_C(0x9679101ecd0f4f06)
+#define FSS_TLM_ID  UINT64_C(0x2d78b3549c3da10d)
 extern const uint8_t FSS_TLM_META[];
 extern const uint32_t FSS_TLM_META_SIZE;
 ```
@@ -921,7 +921,7 @@ Phase 2 round-trip works
 - ✅ Field-type profile — CDDL flat-layout (`docs/spec/02-encodings.md`)
 - ✅ Transport vtable + artefact ABI (normative for dlopen family)
 - ✅ Spec rewrite — 7 flat files (`docs/spec/01-carrier.md` … `06-conformance.md`)
-- ✅ Atom registry rebuild — 4 namespaces (`core::`, `txn::`, `config::`, `sim::`); width-agnostic role atoms (`txn::Locator`, `txn::Operation`, `txn::Length`)
+- ✅ Atom registry rebuild — 5 namespaces (`core::`, `txn::`, `config::`, `sim::`, `time::`); width-agnostic role atoms (`txn::Locator`, `txn::Operation`, `txn::Length`)
 - ✅ TLM carrier — 10-field faithful TLM-2.0 GP (`known_carriers/tlm/transaction.jsonnet`)
 - ✅ CAN carrier — classic CAN frame reusing `txn::` roles + inline `can::Ide` (`known_carriers/can/frame.jsonnet`)
 - ✅ Endpoint ABI: unified `fss_carrier_fn`; `{self, receive, send, send_ctx}` (no `peer`); transport vtable: `open/close/get_endpoint/bind/send_to` (no `transport->send`)

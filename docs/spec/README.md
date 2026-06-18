@@ -16,6 +16,27 @@ offsets, widths, and enum encodings.  One logical role can appear in
 many physical layouts, which is what lets different protocols share a
 vocabulary and be bridged.
 
+## FSS in two minutes
+
+A **carrier** is the only thing FSS standardises: a small header
+(`fss_carrier_t`) wrapping a flat data region plus a CBOR **meta** that
+describes that region's fields.  The carrier's `id` is a hash of the
+meta — both ends build the same meta independently and get the same id,
+so dispatch is one integer compare with no shared registry.
+
+An **endpoint** is a named carrier sink/source owned by an **artefact**
+(a loadable simulation component).  A **transport** — in-process, shared
+memory, or zenoh — resolves endpoints by name and `bind`s them,
+installing a direct `send` callback, after which the transport is off
+the hot path.  An **orchestrator** loads the artefacts as **nodes**,
+binds them into a topology, and drives lifecycle and configuration as
+ordinary carriers over the reserved `fss/` control ports.
+
+That is the whole mechanism: typed data envelopes flowing between named
+endpoints over interchangeable transports.  Everything else — atoms,
+protocols, bindings — is how carriers are *described and composed*, not
+new machinery.
+
 ## Sections
 
 | File                                           | Subject                                                              |

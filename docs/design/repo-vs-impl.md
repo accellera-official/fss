@@ -1,16 +1,16 @@
-# FSS — current state (as of 2026-06-04)
+# FSS — current state (as of 2026-06-17)
 
-**This is the active status pointer for the FSS reference repo.**  Detailed design notes follow in `repo-vs-impl.md`, `open-issues.md`, and the spec at `docs/spec/`.
+**This is the active status pointer for the FSS reference repo.**  Detailed design notes follow in `open-issues.md` and the spec at `docs/spec/`.
 
 ## Where the codebase is
 
 - **Spec**: `docs/spec/` (7 flat files: README + `01-carrier.md` through `06-conformance.md`).  Normative.
-- **Atoms**: `atoms/` (top-level).  4 namespaces: `core::`, `txn::`, `config::`, `sim::`.  Each atom is a Jsonnet data record (`*.libsonnet`).
+- **Atoms**: `atoms/` (top-level).  5 namespaces: `core::`, `txn::`, `config::`, `sim::`, `time::`.  Each atom is a Jsonnet data record (`*.libsonnet`).
 - **Carrier shapes**:
-  - `known_carriers/` — externally-defined protocols where FSS just packages the carrier.  Currently: `tlm/transaction.jsonnet` (IEEE 1666.1).
-  - `core_protocols/` — FSS-defined protocols.  Currently: `config/param_request.jsonnet`, `sim-events/event.jsonnet`.
+  - `known_carriers/` — externally-defined protocols where FSS just packages the carrier.  Currently: `tlm/transaction.jsonnet` (IEEE 1666.1), `can/frame.jsonnet`.
+  - `core_protocols/` — FSS-defined protocols.  Currently: `config/param_request.jsonnet`, `sim-events/event.jsonnet`, `time-sync/window.jsonnet`.
 - **Tooling**: `tools/fss_compile.py` resolves a carrier shape to the canonical CBOR meta and computes the FNV-1a-64 carrier id.  Standalone.
-- **Code**: `abi/` (header-only C ABI: carrier, endpoint, transport_abi, artefact_abi — vtable `open`/`close`/`get_endpoint`/`bind`/`send_to`; endpoint `{self, receive, send, send_ctx}`); `transports/inproc/`, `transports/shm/`, `transports/zenoh/` (in-process, shared-memory, and network transports); `languages/core-c/` (carrier meta resolver + wire serialiser + runtime hash); `languages/systemc-tlm/` (SystemC artefact wrapper).  The ctest suite is green.
+- **Code**: `abi/` (header-only C ABI: carrier, endpoint, transport_abi, artefact_abi — vtable `open`/`close`/`get_endpoint`/`bind`/`send_to`; endpoint `{self, receive, send, send_ctx}`); `transports/inproc/`, `transports/shm/`, `transports/zenoh/` (in-process, shared-memory, and network transports); `languages/core-c/` (carrier meta resolver + wire serialiser + runtime hash); `languages/systemc-tlm/`, `languages/rust/`, `languages/python-loader/`, and the FMI artefacts (the four language bindings).  The full 576-cell cross-language transport matrix is green.
 
 ## Normative carrier ids (working candidate)
 
@@ -18,9 +18,18 @@ Computed by `tools/fss_compile.py`:
 
 | Carrier shape           | Id                  |
 |-------------------------|---------------------|
-| `tlm::transaction`      | `3c2d07254a32e02e`  |
-| `config::param_request` | `67d37ad83d4c4206`  |
-| `sim::event`            | `2b40a044b78453c3`  |
+| `tlm::transaction` (live) | `2d78b3549c3da10d` |
+| `tlm::transaction` (flat/wire) | `a16da8f9ada715fe` |
+| `can::frame`            | `c2bea46f0b9e3d46`  |
+| `config::param_request` | `1f3dd8fae7161678`  |
+| `sim::event`            | `893d9179e7c99450`  |
+| `time::window`          | `f13a7a68c87a6127`  |
+
+`tlm::transaction` has two ids: the **live** composition carries the
+non-serialisable `core::TypeId` (the in-process zero-copy fast path); a wire
+transport drops it and inlines the `fss:local-ptr` payloads, yielding the
+**flat** id that crosses the wire (see [02-encodings.md](../spec/02-encodings.md)
+§`core::TypeId`).  The other shapes carry no `core::TypeId`, so live == flat.
 
 Hash function `FNV-1a-64` is the working candidate; subject to change before standardisation, at which point the ids change with it.
 
@@ -58,8 +67,9 @@ nothing.  That asymmetry is what makes it a standard.
 
 ## Atom registries (semantics, evolve independently)
 
-The atom namespaces beyond `core::` (`txn::`, `config::`, `sim::`, and
-any community namespace) are catalogues of named field shapes.  They use
+The atom namespaces beyond `core::` (`txn::`, `config::`, `sim::`,
+`time::`, and any community namespace) are catalogues of named field
+shapes.  They use
 the normative atom shape but are not themselves frozen — anyone may
 publish a namespace.  This repo curates a few; it is not authoritative
 over all of them.
@@ -76,7 +86,7 @@ via `encoding:{}`; otherwise it inherits it).
 - `known_carriers/<name>/` — externally-defined protocols where FSS only
   packages the carrier shape + magic id (e.g. `tlm/` for IEEE 1666.1).
 - `core_protocols/<name>/` — FSS-defined protocols where FSS owns both the
-  shape and the behavioural spec (`config/`, `sim-events/`).
+  shape and the behavioural spec (`config/`, `sim-events/`, `time-sync/`).
 
 Each is a Jsonnet composition over atoms plus a `README.md` (atom table,
 Mermaid sequence diagrams, prose).  Two ends of a binding compile the
@@ -100,8 +110,8 @@ exchange, no negotiation.
   (carrier, endpoint, transport vtable, artefact entry points).
 - `transports/<name>/` — one per wire (inproc + shm + zenoh built;
   FMI-binary planned).
-- `languages/<lang>/` — one per language binding (SystemC
-  today; Rust, Python, FMI next).
+- `languages/<lang>/` — one per language binding (SystemC, Rust,
+  Python, and FMI artefacts; all four interoperate in the matrix).
 
 Languages and transports never see each other; both are clients of the
 C ABI.  A network transport reaches an artefact via a process runner

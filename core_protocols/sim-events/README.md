@@ -63,13 +63,15 @@ servicing — which is what lets `fss/time` be pure fire-and-forget (no readines
 probe on the data plane). The source's `Elaborated` tells the orchestrator the
 federation is running; its `Stopped`, that the federation is done.
 
-**One link carries time + sim (+ data), demultiplexed by `carrier.id`.** The
-readiness wave needs no dedicated channel: a node sends its `sim::event` on the
-SAME endpoint it uses for the time window to that neighbour, and the receiver's
-sink dispatches on `carrier.id` (`FSS_TIME_ID` → time port, `FSS_SIM_ID` → sim
-port). The HEAD is identified language-agnostically: the orchestrator installs a
-SEND on the head's `fss/sim` port (so the head reports up to the orchestrator
-there); every other node reports up on its upstream timing peer.
+**Each protocol rides its own channel.** `sim::event` travels on the dedicated
+`fss/sim` port; `time::window` on `fss/time`. Lifecycle is delivery-confirmed
+and must not be lost to a busy data plane, so it is kept on its own link rather
+than demultiplexed onto the fire-and-forget time link by `carrier.id`. A node
+reports readiness UP on its own `fss/sim` send, bound to its upstream's
+per-child sink (`fss/sim/<tag>`, e.g. `fss/sim/dev`, `fss/sim/ctrl`); the HEAD
+is identified language-agnostically by the orchestrator installing a SEND on the
+head's `fss/sim` port, so the head reports up to the orchestrator there. Time
+windows flow independently on `fss/time`.
 
 **Native phase → code.** Each binding maps its own lifecycle to these codes in
 one place: SystemC gates `sc_start` on the wave and emits `Elaborated` after
