@@ -114,6 +114,21 @@ and sends a carrier is its initiator; the side that mutates and
 returns it is its target.  Symmetric protocols use `either` and
 `both` and have no role asymmetry.
 
+## Directionality
+
+A protocol is **round-trip** iff its composition contains a
+`mutable_by:'target'` atom — the target writes a value the initiator
+reads back, which is precisely what requires a return path.  Otherwise
+it is **one-way** (send-only).  This is a derived property of the
+carrier, computed from the atom registry, **not** a per-channel
+configuration flag: a transport selects request/reply vs send-only by
+inspecting the protocol, never by hand.  It is the same predicate that
+forbids fan-out of write-back protocols (see
+[00-object-model.md](00-object-model.md) §Fan-in and fan-out).  By this
+rule `tlm::transaction` (`txn::Status`), `config::param_request`
+(`config::Status`), and `sim::event` (`sim::Status`) are round-trip,
+while `can::frame` and `time::window` are one-way.
+
 ## Extensions: `core::Extensions`
 
 `core::Extensions` is the canonical mechanism for hops along an FSS

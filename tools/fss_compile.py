@@ -1,4 +1,10 @@
 #!/usr/bin/env python3
+# This file is part of fss
+# Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+# Author: Mark Burton
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
 """
 fss_compile.py — compile an FSS carrier shape to its canonical
 wire-format meta and compute the carrier id.
@@ -352,9 +358,19 @@ def flat_id(meta_entries: list) -> int:
 # Compile a shape → (name, meta_entries, cbor_bytes, carrier_id)
 # ---------------------------------------------------------------------------
 
+def is_round_trip(atoms_list: list) -> bool:
+    """A protocol is round-trip iff some atom is written by the target
+    (`mutable_by == 'target'`) — that write-back is what requires a return
+    path; otherwise the protocol is one-way (send-only).  Read from the RAW
+    resolved shape: `mutable_by` is intrinsic atom documentation and is
+    dropped from the wire-format meta (build_meta_entry), so it is not on
+    meta_entries.  Invariant under flatten (no target-mutable atom is
+    serializable:false), so the live and flat forms agree."""
+    return any(e.get('atom', {}).get('mutable_by') == 'target' for e in atoms_list)
+
 def compile_shape(shape_path: str):
     """Resolve a shape file and return its name, wire-format meta entries,
-    canonical CBOR meta bytes, and carrier id."""
+    canonical CBOR meta bytes, carrier id, and round-trip flag."""
     shape = resolve_jsonnet(shape_path)
     carrier_name = shape.get('name', '<unnamed>')
     atoms_list   = shape.get('atoms', [])
@@ -362,7 +378,8 @@ def compile_shape(shape_path: str):
     meta_entries = [build_meta_entry(entry, shape_path) for entry in atoms_list]
     cbor_bytes   = build_cbor_meta(meta_entries)
     carrier_id   = fnv1a_64(build_cbor_meta_for_id(meta_entries))
-    return carrier_name, meta_entries, cbor_bytes, carrier_id
+    round_trip   = is_round_trip(atoms_list)
+    return carrier_name, meta_entries, cbor_bytes, carrier_id, round_trip
 
 # ---------------------------------------------------------------------------
 # C-header emitter — the carrier's id + canonical meta bytes as C, for a
@@ -372,9 +389,10 @@ def compile_shape(shape_path: str):
 # ---------------------------------------------------------------------------
 
 def emit_c_header(carrier_name: str, cbor_bytes: bytes, id_cbor_bytes: bytes,
-                  carrier_id: int, prefix: str) -> str:
+                  carrier_id: int, prefix: str, round_trip: bool) -> str:
     """Return C source defining:
        <PREFIX>_ID            the carrier id,
+       <PREFIX>_ROUND_TRIP    1 iff the protocol is round-trip (derived),
        <PREFIX>_META[]/_LEN   the full canonical meta (for transmission),
        <PREFIX>_ID_META[]/_LEN  the exact canonical bytes hashed to get _ID.
     _ID_META is what a runtime starts from to derive a related id without re-
@@ -398,6 +416,10 @@ def emit_c_header(carrier_name: str, cbor_bytes: bytes, id_cbor_bytes: bytes,
         f"#include <stdint.h>\n"
         f"#include <stddef.h>\n\n"
         f"#define {prefix}_ID UINT64_C(0x{carrier_id:016x})\n\n"
+        f"/* 1 iff the composition has a mutable_by:'target' atom (the target writes\n"
+        f" * a value the initiator reads back) — so the channel needs a return path.\n"
+        f" * Derived from the carrier, not configured per channel. */\n"
+        f"#define {prefix}_ROUND_TRIP {1 if round_trip else 0}\n\n"
         f"static const uint8_t {prefix}_META[] = {{\n"
         f"{dump(cbor_bytes)}\n"
         f"}};\n"
@@ -543,10 +565,10 @@ def main(argv=None):
         if not os.path.isfile(shape_path):
             sys.stderr.write(f"fss_compile.py: file not found: {shape_path}\n")
             sys.exit(1)
-        name, _entries, cbor_bytes, carrier_id = compile_shape(shape_path)
+        name, _entries, cbor_bytes, carrier_id, round_trip = compile_shape(shape_path)
         if mode == '--emit-c-header':
             id_cbor = build_cbor_meta_for_id(_entries)
-            text = emit_c_header(name, cbor_bytes, id_cbor, carrier_id, prefix)
+            text = emit_c_header(name, cbor_bytes, id_cbor, carrier_id, prefix, round_trip)
         elif mode == '--emit-rust-flat':
             text = emit_rust_flat(name, _entries, prefix)
         else:
@@ -567,12 +589,13 @@ def main(argv=None):
         sys.stderr.write(f"fss_compile.py: file not found: {shape_path}\n")
         sys.exit(1)
 
-    carrier_name, meta_entries, cbor_bytes, carrier_id = compile_shape(shape_path)
+    carrier_name, meta_entries, cbor_bytes, carrier_id, round_trip = compile_shape(shape_path)
 
     # ----- Output -----
     print(f"name:        {carrier_name}")
     print(f"source:      {shape_path}")
     print(f"carrier id:  {carrier_id:016x}")
+    print(f"round-trip:  {'yes' if round_trip else 'no'}  (round-trip ⇔ a mutable_by:'target' atom)")
     print()
     print("atom layout:")
     for m in meta_entries:

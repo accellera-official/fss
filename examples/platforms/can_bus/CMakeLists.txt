@@ -46,6 +46,14 @@ if(NOT FSS_TIME_ID_HEADER_AVAILABLE)
     message(STATUS "examples/platforms/can_bus skipped — FSS_TIME_ID header not generated (jsonnet/python3)")
     return()
 endif()
+if(NOT FSS_TLM_ID_HEADER_AVAILABLE)
+    message(STATUS "examples/platforms/can_bus skipped — FSS_TLM_ID header not generated (jsonnet/python3)")
+    return()
+endif()
+if(NOT FSS_CAN_ID_HEADER_AVAILABLE)
+    message(STATUS "examples/platforms/can_bus skipped — FSS_CAN_ID header not generated (jsonnet/python3)")
+    return()
+endif()
 
 add_executable(fss_can_platform_host platform_host.c)
 target_link_libraries(fss_can_platform_host PRIVATE
@@ -54,11 +62,13 @@ target_link_libraries(fss_can_platform_host PRIVATE
 target_include_directories(fss_can_platform_host PRIVATE
     $<TARGET_PROPERTY:fss-sim-id,INTERFACE_INCLUDE_DIRECTORIES>
     $<TARGET_PROPERTY:fss-config-id,INTERFACE_INCLUDE_DIRECTORIES>
-    $<TARGET_PROPERTY:fss-time-id,INTERFACE_INCLUDE_DIRECTORIES>)
+    $<TARGET_PROPERTY:fss-time-id,INTERFACE_INCLUDE_DIRECTORIES>
+    $<TARGET_PROPERTY:fss-known-carrier-tlm,INTERFACE_INCLUDE_DIRECTORIES>
+    $<TARGET_PROPERTY:fss-known-carrier-can,INTERFACE_INCLUDE_DIRECTORIES>)
 set_target_properties(fss_can_platform_host PROPERTIES
     C_STANDARD 11
     C_STANDARD_REQUIRED ON)
-add_dependencies(fss_can_platform_host fss_inproc fss-sim-id-gen fss-config-id-gen fss-time-id-gen)
+add_dependencies(fss_can_platform_host fss_inproc fss-sim-id-gen fss-config-id-gen fss-time-id-gen fss-tlm-id-gen fss-can-id-gen)
 
 # Transport (hop) axis: a kind is offered only if its plugin was built; the host
 # forks per cross-process hop (shm/zenoh) via the universal open().
