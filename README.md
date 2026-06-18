@@ -4,6 +4,41 @@ A minimal mechanism for inter-simulator communication: a self-describing
 data **carrier**, a flat-layout profile over CDDL for typing fields, and
 a registry of named semantic **atoms** that compose into protocols.
 
+## Why FSS exists
+
+Every simulator eventually needs to talk to another one — SystemC to
+QEMU, an FMU to Simulink, a Python model to a Rust device. Today each
+pairing is a **bespoke bridge** that re-invents lifecycle, time,
+configuration, and bus traffic. N tools means up to N×M bridges, and
+none of them compose.
+
+FSS replaces that with **one thing every tool speaks: a carrier** — a
+small, self-describing data envelope. A tool that emits and consumes
+carriers talks to *every* other tool that does, over *any* transport
+(in-process, shared memory, or network), with no bridge in between.
+
+```
+   Without FSS                          With FSS
+   N×M bespoke bridges                  each tool speaks "carrier" once
+
+   SystemC ─── QEMU                     SystemC ┐
+      │  ╲   ╱  │                       QEMU    ┤
+      │   ╳     │                       FMU     ├──▶  carrier  ◀── the only
+      │  ╱   ╲  │                       Python  ┤   (self-describing   shared
+   FMU ─────── Simulink                 Simulink┘    data envelope)    contract
+```
+
+**The core idea — bring your own data.** You describe your data layout
+once (in CDDL); FSS turns that description into a carrier whose `id` is a
+hash of the description. Both ends build the same description
+independently and get the same `id`, so a receiver dispatches with a
+single integer compare — no shared registry, no negotiation, no
+code-generation step on the hot path. Your data stays a plain flat
+struct; FSS only standardises how it is *described and carried*.
+
+That is the whole standard. Everything else — atoms, protocols,
+bindings, transports — is convention layered on that one mechanism.
+
 ## Status
 
 Working draft (v0.1).  The carrier mechanism, field-type profile, and

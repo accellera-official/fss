@@ -8,7 +8,8 @@
 ;
 ;   Bag-field descriptors for orchestration of an FSS federation:
 ;   spawning children, distributing configuration, wiring ports,
-;   driving lifecycle.  See ../design/09-hierarchical-orchestration.md
+;   driving lifecycle.  See ../../binding-and-phases.md and the
+;   "node and orchestrator" roles in ../../../spec/00-object-model.md
 ;   for the architectural picture.
 ;
 ;   None of this is in the FSS standard.  An orchestrator that uses

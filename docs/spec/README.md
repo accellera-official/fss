@@ -18,22 +18,27 @@ vocabulary and be bridged.
 
 ## FSS in two minutes
 
-A **carrier** is the only thing FSS standardises: a small header
-(`fss_carrier_t`) wrapping a flat data region plus a CBOR **meta** that
-describes that region's fields.  The carrier's `id` is a hash of the
-meta — both ends build the same meta independently and get the same id,
-so dispatch is one integer compare with no shared registry.
+Simulators need to talk to each other, and today every pairing is a
+custom bridge. FSS removes the bridges by giving every tool **one shared
+thing to speak: a carrier.**
+
+A **carrier** is a small header (`fss_carrier_t`) wrapping a flat data
+region plus a CBOR **meta** that describes that region's fields. You
+describe your data's layout once; the carrier's `id` is a hash of that
+description, so both ends build the same description independently and
+get the same `id` — dispatch is a single integer compare, with no shared
+registry and no negotiation. Your data stays a plain flat struct.
 
 An **endpoint** is a named carrier sink/source owned by an **artefact**
-(a loadable simulation component).  A **transport** — in-process, shared
+(a loadable simulation component). A **transport** — in-process, shared
 memory, or zenoh — resolves endpoints by name and `bind`s them,
 installing a direct `send` callback, after which the transport is off
-the hot path.  An **orchestrator** loads the artefacts as **nodes**,
+the hot path. An **orchestrator** loads the artefacts as **nodes**,
 binds them into a topology, and drives lifecycle and configuration as
 ordinary carriers over the reserved `fss/` control ports.
 
 That is the whole mechanism: typed data envelopes flowing between named
-endpoints over interchangeable transports.  Everything else — atoms,
+endpoints over interchangeable transports. Everything else — atoms,
 protocols, bindings — is how carriers are *described and composed*, not
 new machinery.
 

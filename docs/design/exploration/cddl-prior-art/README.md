@@ -23,8 +23,9 @@ itself.
 - `fss-discovery.cddl` — discovery / manifest descriptors.
 - `fss-orchestration.cddl` — top-down orchestration vocabulary
   (spawn, parent + config-source bootstrap, connect-port, ack).
-  See `../design/09-hierarchical-orchestration.md` for the
-  architectural walkthrough.
+  See `../../binding-and-phases.md` and the "node and orchestrator"
+  roles in `../../../spec/00-object-model.md` for the architectural
+  walkthrough.
 - `fss-kv.cddl` — generic key-value primitive (get / value / set /
   list / watch).  Used for configuration, inspection, control
   surfaces — anywhere a name-keyed lookup is wanted.
