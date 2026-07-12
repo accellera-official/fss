@@ -112,6 +112,50 @@ static int load_inproc(const char *plugin, inproc_lib *lib)
     return 0;
 }
 
+/* ─── the born-with (back-channel) transport: shm for an on-host agent ────────
+ * The agent is spawned with ONE transport to talk back to the orchestrator.  For
+ * a forked on-host agent that transport is shm; the launcher would pick zenoh for
+ * a remote agent, or direct in-proc for a co-hosted one.  Choosing the transport
+ * IS choosing the launch mode. */
+typedef void (*set_sink_fn_t)(fss_transport_t *, fss_endpoint_t *);
+typedef struct { void *dl; create_fn_t create; destroy_fn_t destroy; set_sink_fn_t set_sink; } shm_lib;
+
+static int load_shm(const char *plugin, shm_lib *lib)
+{
+    memset(lib, 0, sizeof(*lib));
+    lib->dl = dlopen(plugin, RTLD_NOW | RTLD_LOCAL);
+    if (!lib->dl) { fprintf(stderr, "[FAIL] dlopen %s: %s\n", plugin, dlerror()); return 1; }
+    lib->create   = (create_fn_t) dlsym(lib->dl, "fss_transport_create");
+    lib->destroy  = (destroy_fn_t)dlsym(lib->dl, "fss_transport_destroy");
+    lib->set_sink = (set_sink_fn_t)dlsym(lib->dl, "fss_shm_set_sink");
+    if (!lib->create || !lib->destroy || !lib->set_sink) {
+        fprintf(stderr, "[FAIL] dlsym shm: %s\n", dlerror()); return 1;
+    }
+    return 0;
+}
+static fss_transport_t *shm_create_retry(shm_lib *lib, const char *cfg)
+{
+    fss_transport_t *t = NULL;
+    for (int i = 0; i < 400 && !t; i++) { t = lib->create(cfg); if (!t) msleep(5); }
+    return t;
+}
+
+/* ─── the control path: the "language" the orchestrator drives the agent with ──
+ * NOT a standardised FSS carrier — the message form is the topology transport's
+ * private business (per the paper).  Here it is a fixed opcode struct ridden in a
+ * carrier's data region over a round-trip shm channel; the agent writes `status`
+ * back in place and the round-trip returns it.  Capped at 256 B (the shm slot):
+ * a long dll path must fit arg1 today (FLAGGED — real deployments need a larger
+ * control MTU or fragmentation). */
+#define CTRL_CARRIER_ID 0xC0FFEE01u
+enum { OP_PING = 0, OP_CONSTRUCT = 1, OP_DONE = 9 };
+typedef struct {
+    uint32_t op;
+    uint32_t status;     /* written back by the agent: 0 = ok */
+    char     arg0[120];  /* CONSTRUCT: node name */
+    char     arg1[128];  /* CONSTRUCT: dll path */
+} ctrl_instr;            /* 8 + 120 + 128 = 256 == SLOT_DATA_CAP */
+
 /* ─── orchestrator scaffolding (NOT artefact endpoints) ───────────────────────
  * The frame-count oracle, the federation-status latch, and the config responder
  * are the LAUNCHER's measurement/config taps, not part of any artefact.  In the
@@ -296,6 +340,122 @@ static int run_agent_inproc(const char *inproc_plugin, const plan_t *plan,
     return rc;
 }
 
+/* ─── the generic agent: connect back, take instructions, execute ────────────
+ * fss_agent_run is THE uniform entry point.  It is born with only its
+ * construction transport (inproc — construct-here is intrinsic to being an agent)
+ * and its back-channel (shm here) + a home locator.  It holds NO topology map: it
+ * creates its control endpoint, then executes whatever instructions arrive over
+ * the back-channel.  The instruction interpreter runs on the shm reader thread and
+ * mutates agent_state; the main thread waits for OP_DONE. */
+typedef struct {
+    fss_transport_t *inproc;             /* construction transport (construct-here) */
+    reg_entry        reg[MAX_NODES];
+    int              nreg;
+    volatile int     done;
+} agent_state;
+
+static int ctrl_interpret(void *self, fss_carrier_t *c)
+{
+    agent_state *A = (agent_state *)self;
+    if (!c || !c->data_ptr || c->data_size < sizeof(ctrl_instr)) return FSS_SEND_NO_RECEIVER;
+    ctrl_instr *in = (ctrl_instr *)c->data_ptr;
+    switch (in->op) {
+    case OP_PING:
+        in->status = 0;
+        break;
+    case OP_CONSTRUCT: {
+        char open[600];
+        snprintf(open, sizeof(open), "%s=%s", in->arg0, in->arg1);
+        fss_node_t *n = A->inproc->open(A->inproc->self, open);
+        if (!n || A->nreg >= MAX_NODES) { in->status = 1; break; }
+        A->reg[A->nreg].name = strdup(in->arg0);
+        A->reg[A->nreg].node = n;
+        A->nreg++;
+        in->status = 0;
+        break;
+    }
+    case OP_DONE:
+        A->done = 1;
+        in->status = 0;
+        break;
+    default:
+        in->status = 255u;
+    }
+    return FSS_SEND_OK;   /* round-trip: shm ships `in` (with status) back */
+}
+
+static int fss_agent_run(const char *inproc_plugin, const char *shm_plugin,
+                         const char *home_locator)
+{
+    agent_state A;
+    memset(&A, 0, sizeof(A));
+
+    inproc_lib ilib;
+    if (load_inproc(inproc_plugin, &ilib)) return 1;
+    A.inproc = ilib.create(NULL);
+    if (!A.inproc) { fprintf(stderr, "[FAIL] agent: inproc create\n"); return 1; }
+
+    /* the back-channel: create the control endpoint as a round-trip shm server so
+     * the orchestrator (the requester) can drive it and read status back. */
+    shm_lib shm;
+    if (load_shm(shm_plugin, &shm)) return 1;
+    char cfg[256];
+    snprintf(cfg, sizeof(cfg), "create-rr:%s", home_locator);
+    fss_transport_t *ctl = shm_create_retry(&shm, cfg);
+    if (!ctl) { fprintf(stderr, "[FAIL] agent: control create(%s)\n", cfg); return 1; }
+    fss_endpoint_t control; memset(&control, 0, sizeof(control));
+    control.self = &A; control.receive = ctrl_interpret;
+    shm.set_sink(ctl, &control);
+
+    /* take instructions until told we are done (bounded). */
+    for (int w = 0; w < 30000 && !A.done; w += 5) msleep(5);
+
+    for (int i = 0; i < A.nreg; i++) A.inproc->close(A.inproc->self, A.reg[i].node);
+    shm.destroy(ctl);
+    ilib.destroy(A.inproc);
+    if (!A.done) { fprintf(stderr, "[FAIL] agent: no DONE within timeout\n"); return 1; }
+    fprintf(stderr, "[agent] ok: constructed %d node(s)\n", A.nreg);
+    return 0;
+}
+
+/* Drive one forked agent over the control channel: CONSTRUCT then DONE.  Returns
+ * 0 if both round-trips succeed and the agent exits cleanly.  This is the bounded
+ * proof of the control path (no data/time/sim wiring yet). */
+static int drive_agent_construct(const char *shm_plugin, const char *ctl_name,
+                                 const char *node, const char *dll)
+{
+    shm_lib shm;
+    if (load_shm(shm_plugin, &shm)) return 1;
+    char cfg[256];
+    snprintf(cfg, sizeof(cfg), "attach-rr:%s", ctl_name);
+    fss_transport_t *ctl = shm_create_retry(&shm, cfg);  /* retries until agent creates */
+    if (!ctl) { fprintf(stderr, "[FAIL] orch: control attach(%s)\n", ctl_name); return 1; }
+    fss_endpoint_t cep; memset(&cep, 0, sizeof(cep));
+    if (ctl->bind(ctl->self, &cep, ctl_name) != FSS_SEND_OK) {
+        fprintf(stderr, "[FAIL] orch: control bind\n"); shm.destroy(ctl); return 1;
+    }
+
+    ctrl_instr in; memset(&in, 0, sizeof(in));
+    fss_carrier_t c; memset(&c, 0, sizeof(c));
+    c.id = CTRL_CARRIER_ID; c.data_ptr = &in; c.data_size = sizeof(in);
+
+    in.op = OP_CONSTRUCT;
+    snprintf(in.arg0, sizeof(in.arg0), "%s", node);
+    snprintf(in.arg1, sizeof(in.arg1), "%s", dll);
+    int rc = cep.send(cep.send_ctx, &c);
+    if (rc != FSS_SEND_OK || in.status != 0) {
+        fprintf(stderr, "[FAIL] orch: CONSTRUCT rc=%d status=%u\n", rc, in.status);
+        shm.destroy(ctl); return 1;
+    }
+
+    memset(&in, 0, sizeof(in)); in.op = OP_DONE;
+    c.data_ptr = &in; c.data_size = sizeof(in);
+    rc = cep.send(cep.send_ctx, &c);
+    shm.destroy(ctl);
+    if (rc != FSS_SEND_OK) { fprintf(stderr, "[FAIL] orch: DONE rc=%d\n", rc); return 1; }
+    return 0;
+}
+
 /* ─── the launcher ────────────────────────────────────────────────────────── */
 int main(int argc, char *argv[])
 {
@@ -318,10 +478,35 @@ int main(int argc, char *argv[])
         return 2;
     }
 
-    /* This first cut handles the all-inproc topology only. */
+    /* BOUNDED CONTROL-PATH PROOF: hop1=inproc, hop2=shm.  Fork a device agent and
+     * drive it over the shm control channel (CONSTRUCT + DONE).  Proves the whole
+     * bootstrap seam; full data/time/sim wiring over the control path is next. */
+    if (hop1_kind == K_INPROC && hop2_kind == K_SHM) {
+        char ctl_name[64];
+        snprintf(ctl_name, sizeof(ctl_name), "actl_%ld", (long)getpid());
+        pid_t pid = fork();
+        if (pid < 0) { perror("fork agent"); return 1; }
+        if (pid == 0) {
+            /* the forked on-host agent: born with inproc (construction) + shm
+             * (back-channel) + the home locator.  Nothing else. */
+            _exit(fss_agent_run(hop1_plugin, hop2_plugin, ctl_name));
+        }
+        int rc = drive_agent_construct(hop2_plugin, ctl_name, "dev", device);
+        int ws = 0;
+        waitpid(pid, &ws, 0);
+        int agent_ok = WIFEXITED(ws) && WEXITSTATUS(ws) == 0;
+        if (rc == 0 && agent_ok) {
+            printf("AGENT CONTROL OK: forked device agent, CONSTRUCT+DONE over shm\n");
+            return 0;
+        }
+        fprintf(stderr, "[FAIL] control-path proof: drive_rc=%d agent_ok=%d\n", rc, agent_ok);
+        return 1;
+    }
+
+    /* Other cross-process topologies: not yet built. */
     if (hop1_kind != K_INPROC || hop2_kind != K_INPROC) {
-        fprintf(stderr, "[SKIP] agent_host: only all-inproc implemented so far "
-                        "(hop1=%d hop2=%d)\n", hop1_kind, hop2_kind);
+        fprintf(stderr, "[SKIP] agent_host: only all-inproc + (inproc,shm) proof "
+                        "implemented so far (hop1=%d hop2=%d)\n", hop1_kind, hop2_kind);
         return 3;
     }
 
