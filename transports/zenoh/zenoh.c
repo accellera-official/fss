@@ -55,11 +55,14 @@ static int               g_session_open = 0;
 static pthread_mutex_t   g_session_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* ── artefact ABI (fss/artefact_abi.h) ────────────────────────────────────── */
-/* open("<node>=<path>[@<inbound-endpoint>]") brings an artefact to life on THIS
- * (the remote) host (dlopen + fss_create) and wires its inbound endpoint as the
+/* open("<node>=<path>[@<inbound-endpoint>]") constructs an artefact LOCALLY
+ * (dlopen + fss_create IN THIS PROCESS) and wires its inbound endpoint as the
  * receive sink — the universal "a transport instantiates the artefact" path
- * (transport_abi.h / artefact_abi.h).  Only atom BYTES cross the zenoh session;
- * the hosted artefact runs in this process. */
+ * (transport_abi.h / artefact_abi.h).  Construction is always local (the
+ * placement rule: a transport can only construct-here, never reach out and
+ * build in another process); a peer in another process is reached with bind, not
+ * open.  Only atom BYTES cross the zenoh session; the hosted artefact runs in
+ * this process. */
 typedef fss_node_t     *(*fss_create_fn)      (fss_transport_t *, const char *);
 typedef void            (*fss_destroy_fn)     (fss_node_t *);
 typedef fss_endpoint_t *(*fss_get_endpoint_fn)(fss_node_t *, const char *);

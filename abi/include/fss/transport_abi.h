@@ -63,8 +63,11 @@
  * vtable, so it is fully transport-agnostic — swapping in-proc for zenoh is a
  * config change, not a recompile.  Artefacts are in turn instantiated *by* the
  * transport via `open(name)` — the universal create path: every transport
- * dlopens + fss_create's the artefact, differing only in WHERE (same process /
- * receiver process / remote host) and whether a process is forked first.  The
+ * dlopens + fss_create's the artefact.  Construction is ALWAYS LOCAL (the
+ * placement rule): open constructs in the calling process, full stop.  A
+ * transport never reaches out and builds in another process; a cross-process
+ * deployment has a launcher call open in the far process, and the two processes
+ * are then joined with bind (connect-to-locator), not by open.  The
  * locator is "<node>=<path>[@<inbound-endpoint>]".  So both transports and
  * artefacts are dlopen plugins against this header-only ABI; the host links
  * neither — only these headers and libdl.
@@ -102,10 +105,12 @@ struct fss_transport {
     void *self;
     /* open(name): the universal "instantiate + connect a node here" verb.  A
      * transport brings an artefact to life by dlopen + fss_create (artefact_abi.h)
-     * and returns its node handle; the deployment mode only changes WHERE that
-     * happens (in the host's process for in-proc, in the receiver's process for
-     * shm, on the remote host for zenoh — but the artefact is always dlopened
-     * and created through these symbols).  `name` is a locator
+     * and returns its node handle.  Construction is ALWAYS LOCAL (the placement
+     * rule): open builds in the CALLING process, whichever process that is (the
+     * host's for an in-proc deployment, the receiver's own process for a
+     * cross-process shm/zenoh deployment where a launcher runs open there).  No
+     * transport reaches across a process boundary to construct; that reach is
+     * bind's job.  `name` is a locator
      * "<node>=<path>[@<inbound-endpoint>]": the optional @<ep> names the inbound
      * endpoint to wire as the transport's receive sink (the "connect" half).
      * The leading grammar is transport-common; the FSS spec will fix the full
