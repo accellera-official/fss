@@ -195,6 +195,42 @@ static fss_transport_t *create_retry(transport_lib *lib, int kind, const char *c
     return t;
 }
 
+/* The two channel-creation primitives every cross-process hop repeats.  A SERVER
+ * channel creates a listener/creator transport and installs its inbound sink; a
+ * CLIENT channel creates a connector transport and binds a local endpoint's send
+ * to the peer's locator.  Both return NULL on any failure (create OR bind); the
+ * caller prints its own per-channel diagnostic and tears down.  These fold the
+ * time/sim/config channels only — the data channels (tlm/can) stay hand-written
+ * because they interleave open/get_endpoint, the frame oracle, and the zenoh
+ * settle delay.  set_sink is never NULL here: only cross-process paths build
+ * these, and inproc co-hosting wires both directions with bind instead. */
+static fss_transport_t *make_server_channel(transport_lib *lib, int kind, int roundtrip,
+                                            const char *shm, const char *zkey, const char *zrv,
+                                            fss_endpoint_t *sink)
+{
+    char cfg[256];
+    server_config(kind, roundtrip, shm, zkey, zrv, cfg, sizeof(cfg));
+    fss_transport_t *t = create_retry(lib, kind, cfg);
+    if (!t) return NULL;
+    lib->set_sink(t, sink);
+    return t;
+}
+/* Binds local->send to <ep> at the peer.  A NULL local (an endpoint the node did
+ * not expose) is a failure, matching the hand-written `!ep ||` guards it folds. */
+static fss_transport_t *make_client_channel(transport_lib *lib, int kind, int roundtrip,
+                                            const char *shm, const char *zkey, const char *zrv,
+                                            fss_endpoint_t *local, const char *ep)
+{
+    if (!local) return NULL;
+    char cfg[256];
+    client_config(kind, roundtrip, shm, zkey, zrv, cfg, sizeof(cfg));
+    fss_transport_t *t = create_retry(lib, kind, cfg);
+    if (!t) return NULL;
+    char bl[128]; bind_locator(kind, shm, zkey, ep, bl, sizeof(bl));
+    if (t->bind(t->self, local, bl) != FSS_SEND_OK) return NULL;
+    return t;
+}
+
 typedef struct { fss_endpoint_t *inner; volatile int *count; } counting_ctx;
 static int counting_receive(void *self, fss_carrier_t *c)
 {
@@ -337,35 +373,23 @@ static int run_device_child(int hop2_kind, const char *hop2_plugin, const char *
 
     /* TIME inbound: a one-way server; sink = dev/fss/time directly (windows only —
      * sim-status rides its OWN channel now, never the time link). */
-    char cfgti[256];
-    server_config(hop2_kind, FSS_TIME_ROUND_TRIP, nm->shm_t2a, nm->zkey_t2a, nm->zrv, cfgti, sizeof(cfgti));
-    fss_transport_t *t_time_in = create_retry(&lib, hop2_kind, cfgti);
+    fss_transport_t *t_time_in = make_server_channel(&lib, hop2_kind, FSS_TIME_ROUND_TRIP,
+                                    nm->shm_t2a, nm->zkey_t2a, nm->zrv, dev_time);
     if (!t_time_in) { fprintf(stderr, "[FAIL] dev child: time-in create\n"); _exit(1); }
-    lib.set_sink(t_time_in, dev_time);
 
     /* TIME outbound: a one-way client; bind dev/fss/time.send → ctrl's time
      * server (so the device's window origination reaches the controller).  The
      * window is fire-and-forget (time-sync spec): one-way, no reply ring. */
-    char cfgto[256];
-    client_config(hop2_kind, FSS_TIME_ROUND_TRIP, nm->shm_t2b, nm->zkey_t2b, nm->zrv, cfgto, sizeof(cfgto));
-    fss_transport_t *t_time_out = create_retry(&lib, hop2_kind, cfgto);
-    if (!t_time_out) { fprintf(stderr, "[FAIL] dev child: time-out create\n"); _exit(1); }
-    char blt[128]; bind_locator(hop2_kind, nm->shm_t2b, nm->zkey_t2b, "fss/time", blt, sizeof(blt));
-    if (t_time_out->bind(t_time_out->self, dev_time, blt) != FSS_SEND_OK) {
-        fprintf(stderr, "[FAIL] dev child: bind dev/fss/time -> %s\n", blt); _exit(1);
-    }
+    fss_transport_t *t_time_out = make_client_channel(&lib, hop2_kind, FSS_TIME_ROUND_TRIP,
+                                     nm->shm_t2b, nm->zkey_t2b, nm->zrv, dev_time, "fss/time");
+    if (!t_time_out) { fprintf(stderr, "[FAIL] dev child: bind dev/fss/time\n"); _exit(1); }
 
     /* SIM outbound (dev->ctrl, UP): a round-trip (delivery-confirmed) client on its
      * OWN channel.  Bind dev/fss/sim.send → ctrl/fss/sim/dev (the controller's
      * downstream sink for this device), so the device's Elaborated is never lost. */
-    char cfgso[256];
-    client_config(hop2_kind, FSS_SIM_ROUND_TRIP, nm->shm_s2, nm->zkey_s2, nm->zrv, cfgso, sizeof(cfgso));
-    fss_transport_t *t_sim_out = create_retry(&lib, hop2_kind, cfgso);
-    if (!t_sim_out) { fprintf(stderr, "[FAIL] dev child: sim-out create\n"); _exit(1); }
-    char bls[128]; bind_locator(hop2_kind, nm->shm_s2, nm->zkey_s2, "fss/sim/dev", bls, sizeof(bls));
-    if (!sim || t_sim_out->bind(t_sim_out->self, sim, bls) != FSS_SEND_OK) {
-        fprintf(stderr, "[FAIL] dev child: bind dev/fss/sim -> %s\n", bls); _exit(1);
-    }
+    fss_transport_t *t_sim_out = make_client_channel(&lib, hop2_kind, FSS_SIM_ROUND_TRIP,
+                                    nm->shm_s2, nm->zkey_s2, nm->zrv, sim, "fss/sim/dev");
+    if (!t_sim_out) { fprintf(stderr, "[FAIL] dev child: bind dev/fss/sim\n"); _exit(1); }
 
     /* CONFIG pull (fan-in): a hop2 ROUND-TRIP client whose send is bound to the
      * orchestrator's single config responder (the server lives on the controller's
@@ -376,14 +400,9 @@ static int run_device_child(int hop2_kind, const char *hop2_plugin, const char *
      * the cross-process create order cannot deadlock: the host's t2a client attaches
      * our time server before we block attaching its config server.  `frames` below
      * is the child's OWN completion-wait bound (inherited via fork — not node config). */
-    char cfgc[256];
-    client_config(hop2_kind, FSS_CONFIG_ROUND_TRIP, nm->shm_cfg2, nm->zkey_cfg2, nm->zrv, cfgc, sizeof(cfgc));
-    fss_transport_t *t_cfg = create_retry(&lib, hop2_kind, cfgc);
-    if (!t_cfg) { fprintf(stderr, "[FAIL] dev child: config create\n"); _exit(1); }
-    char blc[128]; bind_locator(hop2_kind, nm->shm_cfg2, nm->zkey_cfg2, "fss/config", blc, sizeof(blc));
-    if (dev_cfg && t_cfg->bind(t_cfg->self, dev_cfg, blc) != FSS_SEND_OK) {
-        fprintf(stderr, "[FAIL] dev child: bind dev/fss/config -> %s\n", blc); _exit(1);
-    }
+    fss_transport_t *t_cfg = make_client_channel(&lib, hop2_kind, FSS_CONFIG_ROUND_TRIP,
+                                 nm->shm_cfg2, nm->zkey_cfg2, nm->zrv, dev_cfg, "fss/config");
+    if (!t_cfg) { fprintf(stderr, "[FAIL] dev child: bind dev/fss/config\n"); _exit(1); }
 
     /* Sink: no downstream peers, so on "wired" it runs at once and announces
      * Elaborated UP to the controller on its dedicated fss/sim channel — the foot
@@ -456,35 +475,23 @@ static int run_controller_child(int hop1_kind, const char *hop1_plugin,
     if (!l1.set_sink) { fprintf(stderr, "[FAIL] ctrl child: no set_sink\n"); _exit(1); }
     l1.set_sink(t1, &sink);
 
-    /* hop1 TIME inbound: server, sink = ctrl/fss/time (init -> ctrl windows). */
-    char cfg_t1a[256];
-    server_config(hop1_kind, FSS_TIME_ROUND_TRIP, nm->shm_t1a, nm->zkey_t1a, nm->zrv, cfg_t1a, sizeof(cfg_t1a));
-    fss_transport_t *t1a = create_retry(&l1, hop1_kind, cfg_t1a);
-    if (!t1a) { fprintf(stderr, "[FAIL] ctrl child: t1a create\n"); _exit(1); }
-    /* init->ctrl TIME link: windows only → ctrl/fss/time (sim-status is on its own
+    /* hop1 TIME inbound: server, sink = ctrl/fss/time (init -> ctrl windows).
+     * init->ctrl TIME link: windows only → ctrl/fss/time (sim-status is on its own
      * channel now, never the time link). */
-    l1.set_sink(t1a, ctrl_t0);
+    fss_transport_t *t1a = make_server_channel(&l1, hop1_kind, FSS_TIME_ROUND_TRIP,
+                              nm->shm_t1a, nm->zkey_t1a, nm->zrv, ctrl_t0);
+    if (!t1a) { fprintf(stderr, "[FAIL] ctrl child: t1a create\n"); _exit(1); }
 
     /* hop1 TIME outbound: client, bind ctrl/fss/time.send -> init (ctrl->init). */
-    char cfg_t1b[256];
-    client_config(hop1_kind, FSS_TIME_ROUND_TRIP, nm->shm_t1b, nm->zkey_t1b, nm->zrv, cfg_t1b, sizeof(cfg_t1b));
-    fss_transport_t *t1b = create_retry(&l1, hop1_kind, cfg_t1b);
-    if (!t1b) { fprintf(stderr, "[FAIL] ctrl child: t1b create\n"); _exit(1); }
-    char bl_t1b[128]; bind_locator(hop1_kind, nm->shm_t1b, nm->zkey_t1b, "fss/time", bl_t1b, sizeof(bl_t1b));
-    if (t1b->bind(t1b->self, ctrl_t0, bl_t1b) != FSS_SEND_OK) {
-        fprintf(stderr, "[FAIL] ctrl child: bind ctrl/fss/time -> %s\n", bl_t1b); _exit(1);
-    }
+    fss_transport_t *t1b = make_client_channel(&l1, hop1_kind, FSS_TIME_ROUND_TRIP,
+                              nm->shm_t1b, nm->zkey_t1b, nm->zrv, ctrl_t0, "fss/time");
+    if (!t1b) { fprintf(stderr, "[FAIL] ctrl child: bind ctrl/fss/time\n"); _exit(1); }
 
     /* hop1 SIM outbound (ctrl->init, UP): round-trip (delivery-confirmed) client on
      * its OWN channel; bind ctrl/fss/sim.send → init/fss/sim/ctrl. */
-    char cfg_s1[256];
-    client_config(hop1_kind, FSS_SIM_ROUND_TRIP, nm->shm_s1, nm->zkey_s1, nm->zrv, cfg_s1, sizeof(cfg_s1));
-    fss_transport_t *s1 = create_retry(&l1, hop1_kind, cfg_s1);
-    if (!s1) { fprintf(stderr, "[FAIL] ctrl child: s1 create\n"); _exit(1); }
-    char bl_s1[128]; bind_locator(hop1_kind, nm->shm_s1, nm->zkey_s1, "fss/sim/ctrl", bl_s1, sizeof(bl_s1));
-    if (!ctrl_sim || s1->bind(s1->self, ctrl_sim, bl_s1) != FSS_SEND_OK) {
-        fprintf(stderr, "[FAIL] ctrl child: bind ctrl/fss/sim -> %s\n", bl_s1); _exit(1);
-    }
+    fss_transport_t *s1 = make_client_channel(&l1, hop1_kind, FSS_SIM_ROUND_TRIP,
+                             nm->shm_s1, nm->zkey_s1, nm->zrv, ctrl_sim, "fss/sim/ctrl");
+    if (!s1) { fprintf(stderr, "[FAIL] ctrl child: bind ctrl/fss/sim\n"); _exit(1); }
 
     /* hop2 downstream */
     transport_lib l2; fss_transport_t *t2 = NULL;       /* data */
@@ -537,40 +544,29 @@ static int run_controller_child(int hop1_kind, const char *hop1_plugin,
         }
 
         l2t = l2; l2t_loaded = 1;  /* same plugin, reuse fns */
-        /* TIME inbound (dev->ctrl): server, sink = ctrl/fss/time/dev. */
-        char cfg_t2b[256];
-        server_config(hop2_kind, FSS_TIME_ROUND_TRIP, nm->shm_t2b, nm->zkey_t2b, nm->zrv, cfg_t2b, sizeof(cfg_t2b));
-        t2b = create_retry(&l2t, hop2_kind, cfg_t2b);
+        /* TIME inbound (dev->ctrl): server, sink = ctrl/fss/time/dev (windows only,
+         * sim on its own). */
+        t2b = make_server_channel(&l2t, hop2_kind, FSS_TIME_ROUND_TRIP,
+                  nm->shm_t2b, nm->zkey_t2b, nm->zrv, ctrl_t1);
         if (!t2b) { fprintf(stderr, "[FAIL] ctrl child: t2b create\n"); _exit(1); }
-        /* dev->ctrl TIME link: windows only → ctrl/fss/time/dev (sim on its own). */
-        l2t.set_sink(t2b, ctrl_t1);
         /* TIME outbound (ctrl->dev): client, bind ctrl/fss/time/dev.send -> dev. */
-        char cfg_t2a[256];
-        client_config(hop2_kind, FSS_TIME_ROUND_TRIP, nm->shm_t2a, nm->zkey_t2a, nm->zrv, cfg_t2a, sizeof(cfg_t2a));
-        t2a = create_retry(&l2t, hop2_kind, cfg_t2a);
-        if (!t2a) { fprintf(stderr, "[FAIL] ctrl child: t2a create\n"); _exit(1); }
-        char bl_t2a[128]; bind_locator(hop2_kind, nm->shm_t2a, nm->zkey_t2a, "fss/time", bl_t2a, sizeof(bl_t2a));
-        if (t2a->bind(t2a->self, ctrl_t1, bl_t2a) != FSS_SEND_OK) {
-            fprintf(stderr, "[FAIL] ctrl child: bind ctrl/fss/time/dev -> %s\n", bl_t2a); _exit(1);
-        }
+        t2a = make_client_channel(&l2t, hop2_kind, FSS_TIME_ROUND_TRIP,
+                  nm->shm_t2a, nm->zkey_t2a, nm->zrv, ctrl_t1, "fss/time");
+        if (!t2a) { fprintf(stderr, "[FAIL] ctrl child: bind ctrl/fss/time/dev\n"); _exit(1); }
         /* hop2 SIM inbound (dev->ctrl, UP): round-trip server on its OWN channel;
          * sink = ctrl/fss/sim/dev (this controller's downstream sink for the
          * device's Elaborated). */
-        char cfg_s2[256];
-        server_config(hop2_kind, FSS_SIM_ROUND_TRIP, nm->shm_s2, nm->zkey_s2, nm->zrv, cfg_s2, sizeof(cfg_s2));
-        s2sv = create_retry(&l2t, hop2_kind, cfg_s2);
-        if (!s2sv) { fprintf(stderr, "[FAIL] ctrl child: s2 create\n"); _exit(1); }
         if (!ctrl_sim_dev) { fprintf(stderr, "[FAIL] ctrl child: no fss/sim/dev\n"); _exit(1); }
-        l2t.set_sink(s2sv, ctrl_sim_dev);
+        s2sv = make_server_channel(&l2t, hop2_kind, FSS_SIM_ROUND_TRIP,
+                   nm->shm_s2, nm->zkey_s2, nm->zrv, ctrl_sim_dev);
+        if (!s2sv) { fprintf(stderr, "[FAIL] ctrl child: s2 create\n"); _exit(1); }
         /* hop2 CONFIG (dev pull): round-trip server, sink = the config responder
          * seeded with the run JSON.  The device child binds its fss/config.send here
          * and pulls at wiring — this child is the device's hop2 config source. */
-        char cfg_cfg2[256];
-        server_config(hop2_kind, FSS_CONFIG_ROUND_TRIP, nm->shm_cfg2, nm->zkey_cfg2, nm->zrv, cfg_cfg2, sizeof(cfg_cfg2));
-        cfgsv_c = create_retry(&l2t, hop2_kind, cfg_cfg2);
-        if (!cfgsv_c) { fprintf(stderr, "[FAIL] ctrl child: config create\n"); _exit(1); }
         cfg_sink_c.self = cfg_json_c; cfg_sink_c.receive = config_responder;
-        l2t.set_sink(cfgsv_c, &cfg_sink_c);
+        cfgsv_c = make_server_channel(&l2t, hop2_kind, FSS_CONFIG_ROUND_TRIP,
+                      nm->shm_cfg2, nm->zkey_cfg2, nm->zrv, &cfg_sink_c);
+        if (!cfgsv_c) { fprintf(stderr, "[FAIL] ctrl child: config create\n"); _exit(1); }
     }
 
     /* Relay: "wired" arms it, but it runs only once its downstream (the device)
@@ -793,38 +789,27 @@ int main(int argc, char *argv[])
             if (td->bind(td->self, can_tx, bl) != FSS_SEND_OK) {
                 fprintf(stderr, "[FAIL] principle: bind can_tx -> %s\n", bl); goto pdone;
             }
-            /* TIME inbound (dev->ctrl): server, sink = ctrl/fss/time/dev. */
-            transport_lib l2t; (void)l2t;
-            char cfg_t2b[256];
-            server_config(hop2_kind, FSS_TIME_ROUND_TRIP, nm.shm_t2b, nm.zkey_t2b, nm.zrv, cfg_t2b, sizeof(cfg_t2b));
-            fss_transport_t *t2b = create_retry(&down, hop2_kind, cfg_t2b);
+            /* TIME inbound (dev->ctrl): server, sink = ctrl/fss/time/dev (ctrl
+             * co-hosted here; windows only → ctrl/fss/time/dev). */
+            fss_transport_t *t2b = make_server_channel(&down, hop2_kind, FSS_TIME_ROUND_TRIP,
+                                       nm.shm_t2b, nm.zkey_t2b, nm.zrv, ctrl_t1);
             if (!t2b) { fprintf(stderr, "[FAIL] principle: hop2 t2b create\n"); goto pdone; }
-            /* dev->ctrl TIME link (ctrl co-hosted here): windows only → ctrl/fss/time/dev. */
-            down.set_sink(t2b, ctrl_t1);
-            char cfg_t2a[256];
-            client_config(hop2_kind, FSS_TIME_ROUND_TRIP, nm.shm_t2a, nm.zkey_t2a, nm.zrv, cfg_t2a, sizeof(cfg_t2a));
-            fss_transport_t *t2a = create_retry(&down, hop2_kind, cfg_t2a);
-            if (!t2a) { fprintf(stderr, "[FAIL] principle: hop2 t2a create\n"); goto pdone; }
-            char bl_t2a[128]; bind_locator(hop2_kind, nm.shm_t2a, nm.zkey_t2a, "fss/time", bl_t2a, sizeof(bl_t2a));
-            if (t2a->bind(t2a->self, ctrl_t1, bl_t2a) != FSS_SEND_OK) {
-                fprintf(stderr, "[FAIL] principle: bind ctrl/fss/time/dev -> %s\n", bl_t2a); goto pdone;
-            }
+            /* TIME outbound (ctrl->dev): client, bind ctrl/fss/time/dev.send -> dev. */
+            fss_transport_t *t2a = make_client_channel(&down, hop2_kind, FSS_TIME_ROUND_TRIP,
+                                       nm.shm_t2a, nm.zkey_t2a, nm.zrv, ctrl_t1, "fss/time");
+            if (!t2a) { fprintf(stderr, "[FAIL] principle: bind ctrl/fss/time/dev\n"); goto pdone; }
             /* hop2 SIM inbound (dev->ctrl, UP): round-trip server, sink = ctrl/fss/sim/dev. */
-            char cfg_s2[256];
-            server_config(hop2_kind, FSS_SIM_ROUND_TRIP, nm.shm_s2, nm.zkey_s2, nm.zrv, cfg_s2, sizeof(cfg_s2));
-            sv2 = create_retry(&down, hop2_kind, cfg_s2);
-            if (!sv2) { fprintf(stderr, "[FAIL] principle: hop2 s2 create\n"); goto pdone; }
             if (!ctrl_sim_dev) { fprintf(stderr, "[FAIL] principle: no ctrl/fss/sim/dev\n"); goto pdone; }
-            down.set_sink(sv2, ctrl_sim_dev);
+            sv2 = make_server_channel(&down, hop2_kind, FSS_SIM_ROUND_TRIP,
+                      nm.shm_s2, nm.zkey_s2, nm.zrv, ctrl_sim_dev);
+            if (!sv2) { fprintf(stderr, "[FAIL] principle: hop2 s2 create\n"); goto pdone; }
             /* hop2 CONFIG (dev pull): round-trip server, sink = the single config
              * responder (fan-in target) seeded with the run JSON.  The device child
              * binds its fss/config.send here; its binding pulls at wiring. */
-            char cfg_cfg2[256];
-            server_config(hop2_kind, FSS_CONFIG_ROUND_TRIP, nm.shm_cfg2, nm.zkey_cfg2, nm.zrv, cfg_cfg2, sizeof(cfg_cfg2));
-            cfgsv = create_retry(&down, hop2_kind, cfg_cfg2);
-            if (!cfgsv) { fprintf(stderr, "[FAIL] principle: hop2 config create\n"); goto pdone; }
             cfg_sink2.self = cfg_json; cfg_sink2.receive = config_responder;
-            down.set_sink(cfgsv, &cfg_sink2);
+            cfgsv = make_server_channel(&down, hop2_kind, FSS_CONFIG_ROUND_TRIP,
+                        nm.shm_cfg2, nm.zkey_cfg2, nm.zrv, &cfg_sink2);
+            if (!cfgsv) { fprintf(stderr, "[FAIL] principle: hop2 config create\n"); goto pdone; }
         }
 
         /* hop1 data bind (init/socket -> ctrl/tx). */
@@ -853,29 +838,20 @@ int main(int argc, char *argv[])
          *            outbound (init->ctrl) client, bind init/fss/time.send -> ctrl. */
         if (load_transport(hop1_plugin, &upt)) goto pdone;
         upt_loaded = 1;
-        char cfg_t1b[256];
-        server_config(hop1_kind, FSS_TIME_ROUND_TRIP, nm.shm_t1b, nm.zkey_t1b, nm.zrv, cfg_t1b, sizeof(cfg_t1b));
-        tb = create_retry(&upt, hop1_kind, cfg_t1b);   /* ctrl->init sink */
-        if (!tb) { fprintf(stderr, "[FAIL] principle: hop1 t1b create\n"); goto pdone; }
         /* ctrl->init TIME link: windows only → init/fss/time (sim on its own channel). */
-        upt.set_sink(tb, init_time);
-        char cfg_t1a[256];
-        client_config(hop1_kind, FSS_TIME_ROUND_TRIP, nm.shm_t1a, nm.zkey_t1a, nm.zrv, cfg_t1a, sizeof(cfg_t1a));
-        ta = create_retry(&upt, hop1_kind, cfg_t1a);   /* init->ctrl send */
-        if (!ta) { fprintf(stderr, "[FAIL] principle: hop1 t1a create\n"); goto pdone; }
-        char bl_t1a[128]; bind_locator(hop1_kind, nm.shm_t1a, nm.zkey_t1a, "fss/time", bl_t1a, sizeof(bl_t1a));
-        if (ta->bind(ta->self, init_time, bl_t1a) != FSS_SEND_OK) {
-            fprintf(stderr, "[FAIL] principle: bind init/fss/time -> %s\n", bl_t1a); goto pdone;
-        }
+        tb = make_server_channel(&upt, hop1_kind, FSS_TIME_ROUND_TRIP,
+                 nm.shm_t1b, nm.zkey_t1b, nm.zrv, init_time);   /* ctrl->init sink */
+        if (!tb) { fprintf(stderr, "[FAIL] principle: hop1 t1b create\n"); goto pdone; }
+        ta = make_client_channel(&upt, hop1_kind, FSS_TIME_ROUND_TRIP,
+                 nm.shm_t1a, nm.zkey_t1a, nm.zrv, init_time, "fss/time");   /* init->ctrl send */
+        if (!ta) { fprintf(stderr, "[FAIL] principle: bind init/fss/time\n"); goto pdone; }
         /* hop1 SIM inbound (ctrl->init, UP): round-trip server on its OWN channel;
          * sink = init/fss/sim/ctrl (the source's downstream sink for the controller).
          * init reports the federation UP to the orchestrator on init/fss/sim's send. */
-        char cfg_s1[256];
-        server_config(hop1_kind, FSS_SIM_ROUND_TRIP, nm.shm_s1, nm.zkey_s1, nm.zrv, cfg_s1, sizeof(cfg_s1));
-        sv1 = create_retry(&upt, hop1_kind, cfg_s1);
-        if (!sv1) { fprintf(stderr, "[FAIL] principle: hop1 s1 create\n"); goto pdone; }
         if (!init_sim_ctrl) { fprintf(stderr, "[FAIL] principle: no init/fss/sim/ctrl\n"); goto pdone; }
-        upt.set_sink(sv1, init_sim_ctrl);
+        sv1 = make_server_channel(&upt, hop1_kind, FSS_SIM_ROUND_TRIP,
+                  nm.shm_s1, nm.zkey_s1, nm.zrv, init_sim_ctrl);
+        if (!sv1) { fprintf(stderr, "[FAIL] principle: hop1 s1 create\n"); goto pdone; }
     }
 
     if (hop1_kind == K_ZENOH && hop2_kind == K_ZENOH)      msleep(3000);
