@@ -307,17 +307,19 @@ realise the binding. There is no separate mechanism, the instruction arrives, an
 the topology transport turns it into artefact-ABI calls in the artefact's own
 address space, which is the only place a \texttt{send} can be installed.
 
-One genuine gap remains, which the proof of concept does not close. Installing a
-transport on an endpoint is a local act, so every transport an artefact may use
-must already be present in its process. Populating that set is a deployment
-concern, outside FSS. But for a topology transport to drive those transports
-uniformly, they must present an agreed \fssterm{transport-plugin ABI}: a small
-set of operations along the lines of \emph{what name shall I know you by},
+One genuine seam remains, which the proof of concept manages rather than erases.
+Installing a transport on an endpoint is a local act, so every transport an
+artefact may use must already be present in its process; populating that set is a
+deployment concern, outside FSS. For a topology transport to drive those
+transports uniformly they must present an agreed \fssterm{transport-plugin ABI}: a
+small set of operations along the lines of \emph{what name shall I know you by},
 \emph{register this endpoint}, and \emph{bind this local endpoint to that remote
-locator on your medium}. Standardising that plugin ABI is future work; the
-instruction that selects a transport per edge stays the topology transport's own
-affair, not a standardised carrier. v0.1 fixes the transport at
-provision time and defers per-edge selection.
+locator on your medium}. The proof of concept fixes exactly this interface and
+drives in-process, shared-memory and Zenoh plugins through it, selecting the
+transport per edge so that one artefact's endpoints may ride different media. What
+stays the topology transport's own affair, not a standardised carrier, is the
+instruction that states each selection; standardising a portable form of it is the
+work that remains.
 
 %Today every simulator pairing is a custom bridge: an $N\times M$ matrix. The
 %matrix collapses once every tool speaks one shared language, but they do not. The
@@ -614,9 +616,14 @@ other transports through their transport-plugin ABI, loading a plugin, learning
 \emph{what name shall I know you by}, registering an endpoint, and asking it to
 \texttt{bind} a local endpoint to a remote locator on its own medium. The driver
 stays ignorant of each plugin's medium; the plugin keeps its communication
-private. This is the fourth ABI, and the one the proof of concept does not yet
-implement: v0.1 drives \texttt{bind} directly and fixes the transport at provision
-time.
+private. This is the fourth ABI, and the proof of concept implements it: the
+generic agent (below) is the front door, presenting a control endpoint, and behind
+it drives in-process, shared-memory and Zenoh plugins through exactly this
+interface, \texttt{open} to learn a node by name, \texttt{get\_endpoint} to
+register, \texttt{bind} to wire a local endpoint to a remote locator, choosing the
+transport per edge. What it does not do is standardise the instruction that states
+those bindings; that stays a private form on the control endpoint, which the ABI
+permits because it fixes the operations, not the message.
 
 The loading is address-space bound, so a topology transport can only \texttt{dlopen}
 and drive a plugin in its own process. For a remote edge the plugin must be present
@@ -648,15 +655,22 @@ the harder case, and is left for later; the aim here is to walk before running.
 % ABI. Attach/bind can only be installed IN the artefact's address space (a
 % send fn-ptr is a local write), yet the artefact must name no transport.
 % This forces a transport-selection LANGUAGE, ferried over the agent's
-% bootstrap transport. Basics agreed below; not yet in the ABI. Keep as a
-% marked passage until the design lands, then fold into the ABI section.
+% bootstrap transport. UPDATE 2026-07-12: the MECHANISM has landed in the PoC
+% (agent control endpoint drives the transport-plugin ABI = transport_abi.h,
+% per-edge selection across inproc/shm/zenoh, 576/576). What remains open is
+% only the portable VOCABULARY (a standard instruction form); the PoC uses a
+% private opaque carrier, which the ABI permits. Keep this passage scoped to
+% the vocabulary until that lands.
 % =====================================================================
 \subsection*{Open problem: transport selection}
 
-The topology ABI names \emph{which} transport carries an edge, but the vocabulary
-that fills it in, and the transport-plugin ABI it drives, are not yet specified.
-Beyond the front door already described, the settled basics that specification
-must respect are:
+The topology ABI names \emph{which} transport carries an edge. The transport-plugin
+ABI it drives is now fixed, and the proof of concept selects per edge over it; what
+is not yet specified is the portable \emph{vocabulary} that states the selection.
+The proof of concept states it with a private instruction on the control endpoint,
+an opaque carrier bearing no standardised atoms, which the ABI permits but which no
+independently built peer could yet read. Standardising that vocabulary is the
+remaining work; the settled basics it must respect are:
 
 \begin{itemize}
 \item \textbf{Selection is per-endpoint, not per-artefact.} A transport may carry
