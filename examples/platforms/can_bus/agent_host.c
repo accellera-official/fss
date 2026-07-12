@@ -832,6 +832,137 @@ done:
     return rc;
 }
 
+/* ─── launcher: shm hop1 + shm hop2 (init local, ctrl and dev in TWO agents) ────
+ * The theoretically key case.  init lives in the orchestrator; ctrl and dev are
+ * each their own forked agent.  The ctrl<->dev (hop2) edge is BROKERED: neither of
+ * its endpoints is local to the orchestrator, so the orchestrator mints a shared
+ * channel name and drives one agent to SERVE it and the other to attach as CLIENT,
+ * terminating neither end itself.  This proves the topology layer can wire a link
+ * it does not own.  Config still fans in to the orchestrator directly (same JSON
+ * the reference's subtree source would serve, but one hop instead of a relay).
+ * The dev agent counts; agent ctrl is stopped (OP_STOP) once dev reports delivery. */
+static int run_launcher_shm_shm(const char *inproc_plugin, const char *shm_plugin,
+                                const char *initiator, const char *controller,
+                                const char *device, int frames, int period_us)
+{
+    long pid = (long)getpid();
+    char h1d[64], h1ta[64], h1tb[64], h1s[64], h2d[64], h2ta[64], h2tb[64], h2s[64];
+    char cfgc[64], cfgd[64], ctlc[64], ctld[64];
+    snprintf(h1d, 64,"c%ld_h1d",pid);   snprintf(h1ta,64,"c%ld_h1ta",pid); snprintf(h1tb,64,"c%ld_h1tb",pid);
+    snprintf(h1s, 64,"c%ld_h1s",pid);   snprintf(h2d, 64,"c%ld_h2d",pid);  snprintf(h2ta,64,"c%ld_h2ta",pid);
+    snprintf(h2tb,64,"c%ld_h2tb",pid);  snprintf(h2s, 64,"c%ld_h2s",pid);  snprintf(cfgc,64,"c%ld_cfgc",pid);
+    snprintf(cfgd,64,"c%ld_cfgd",pid);  snprintf(ctlc,64,"cctl_%ld",pid);  snprintf(ctld,64,"cdtl_%ld",pid);
+
+    /* fork the two agents (ctrl agent A, dev agent B). */
+    pid_t apid = fork();
+    if (apid < 0) { perror("fork ctrl agent"); return 1; }
+    if (apid == 0) _exit(fss_agent_run(inproc_plugin, shm_plugin, ctlc, frames));
+    pid_t bpid = fork();
+    if (bpid < 0) { perror("fork dev agent"); return 1; }
+    if (bpid == 0) _exit(fss_agent_run(inproc_plugin, shm_plugin, ctld, frames));
+
+    int rc = 1;
+    inproc_lib ilib; shm_lib shm;
+    fss_transport_t *t = NULL, *ctl_c = NULL, *ctl_d = NULL;
+    fss_transport_t *c_h1d = NULL, *c_h1ta = NULL, *s_h1tb = NULL, *s_h1s = NULL, *s_cfgc = NULL, *s_cfgd = NULL;
+    fss_node_t *init = NULL;
+    fed_status fed = { 0, 0 };
+    char cfg_json[64]; build_config_json(frames, period_us, cfg_json, sizeof(cfg_json));
+    fss_endpoint_t cfg_sink; memset(&cfg_sink, 0, sizeof(cfg_sink));
+    fss_endpoint_t cepc, cepd; memset(&cepc, 0, sizeof(cepc)); memset(&cepd, 0, sizeof(cepd));
+
+    if (load_inproc(inproc_plugin, &ilib) || load_shm(shm_plugin, &shm)) goto done;
+    t = ilib.create(NULL);
+    if (!t) { fprintf(stderr, "[FAIL] orch: inproc create\n"); goto done; }
+
+    { char o[600]; snprintf(o, sizeof(o), "init=%s", initiator); init = t->open(t->self, o); }
+    if (!init) { fprintf(stderr, "[FAIL] orch: open init\n"); goto done; }
+    fss_endpoint_t *init_socket = t->get_endpoint(t->self, init, "socket");
+    fss_endpoint_t *init_time   = t->get_endpoint(t->self, init, "fss/time");
+    fss_endpoint_t *init_sim    = t->get_endpoint(t->self, init, "fss/sim");
+    fss_endpoint_t *init_simc   = t->get_endpoint(t->self, init, "fss/sim/ctrl");
+    if (!init_socket || !init_time || !init_simc) { fprintf(stderr, "[FAIL] orch: endpoints\n"); goto done; }
+    if (init_sim) { init_sim->send = fed_status_receive; init_sim->send_ctx = &fed; }
+    { fss_endpoint_t *e;
+      if ((e = t->get_endpoint(t->self, init, "fss/config"))) { e->send = config_responder; e->send_ctx = cfg_json; } }
+    cfg_sink.self = cfg_json; cfg_sink.receive = config_responder;
+
+    /* attach both control channels (requester side). */
+    { char c[256]; snprintf(c, sizeof(c), "attach-rr:%s", ctlc); ctl_c = shm_create_retry(&shm, c); }
+    { char c[256]; snprintf(c, sizeof(c), "attach-rr:%s", ctld); ctl_d = shm_create_retry(&shm, c); }
+    if (!ctl_c || !ctl_d) { fprintf(stderr, "[FAIL] orch: control attach\n"); goto done; }
+    if (ctl_c->bind(ctl_c->self, &cepc, ctlc) != FSS_SEND_OK ||
+        ctl_d->bind(ctl_d->self, &cepd, ctld) != FSS_SEND_OK) { fprintf(stderr, "[FAIL] orch: control bind\n"); goto done; }
+
+    if (ctrl_send(&cepc, OP_CONSTRUCT, 0, 0, "ctrl", controller, NULL) != 0) { fprintf(stderr, "[FAIL] drive: CONSTRUCT ctrl\n"); goto done; }
+    if (ctrl_send(&cepd, OP_CONSTRUCT, 0, 0, "dev",  device,     NULL) != 0) { fprintf(stderr, "[FAIL] drive: CONSTRUCT dev\n"); goto done; }
+
+    /* hop2 BROKERED (ctrl<->dev): server side first, then the matching client. */
+    if (ctrl_send(&cepd, OP_SERVER, FSS_CAN_ROUND_TRIP,  FLAG_COUNT, "dev/can_rx",         h2d,  NULL) != 0) { fprintf(stderr, "[FAIL] drive: B SERVER data\n"); goto done; }
+    if (ctrl_send(&cepc, OP_CLIENT, FSS_CAN_ROUND_TRIP,  0,          "ctrl/can_tx",        h2d,  "can_rx") != 0) { fprintf(stderr, "[FAIL] drive: A CLIENT data\n"); goto done; }
+    if (ctrl_send(&cepd, OP_SERVER, FSS_TIME_ROUND_TRIP, 0,          "dev/fss/time",       h2ta, NULL) != 0) { fprintf(stderr, "[FAIL] drive: B SERVER time-in\n"); goto done; }
+    if (ctrl_send(&cepc, OP_CLIENT, FSS_TIME_ROUND_TRIP, 0,          "ctrl/fss/time/dev",  h2ta, "fss/time") != 0) { fprintf(stderr, "[FAIL] drive: A CLIENT time-out\n"); goto done; }
+    if (ctrl_send(&cepc, OP_SERVER, FSS_TIME_ROUND_TRIP, 0,          "ctrl/fss/time/dev",  h2tb, NULL) != 0) { fprintf(stderr, "[FAIL] drive: A SERVER time-in\n"); goto done; }
+    if (ctrl_send(&cepd, OP_CLIENT, FSS_TIME_ROUND_TRIP, 0,          "dev/fss/time",       h2tb, "fss/time/dev") != 0) { fprintf(stderr, "[FAIL] drive: B CLIENT time-out\n"); goto done; }
+    if (ctrl_send(&cepc, OP_SERVER, FSS_SIM_ROUND_TRIP,  0,          "ctrl/fss/sim/dev",   h2s,  NULL) != 0) { fprintf(stderr, "[FAIL] drive: A SERVER sim-in\n"); goto done; }
+    if (ctrl_send(&cepd, OP_CLIENT, FSS_SIM_ROUND_TRIP,  0,          "dev/fss/sim",        h2s,  "fss/sim/dev") != 0) { fprintf(stderr, "[FAIL] drive: B CLIENT sim-out\n"); goto done; }
+
+    /* hop1 (init<->ctrl): init is local, ctrl is agent A. */
+    if (ctrl_send(&cepc, OP_SERVER, FSS_TLM_ROUND_TRIP,  0, "ctrl/tx",       h1d,  NULL) != 0) { fprintf(stderr, "[FAIL] drive: A SERVER data\n"); goto done; }
+    c_h1d = orch_client(&shm, FSS_TLM_ROUND_TRIP, h1d, init_socket, "tx");
+    if (!c_h1d) { fprintf(stderr, "[FAIL] orch: h1d client\n"); goto done; }
+    if (ctrl_send(&cepc, OP_SERVER, FSS_TIME_ROUND_TRIP, 0, "ctrl/fss/time", h1ta, NULL) != 0) { fprintf(stderr, "[FAIL] drive: A SERVER time-in\n"); goto done; }
+    c_h1ta = orch_client(&shm, FSS_TIME_ROUND_TRIP, h1ta, init_time, "fss/time");
+    if (!c_h1ta) { fprintf(stderr, "[FAIL] orch: h1ta client\n"); goto done; }
+    s_h1tb = orch_server(&shm, FSS_TIME_ROUND_TRIP, h1tb, init_time);
+    if (!s_h1tb) { fprintf(stderr, "[FAIL] orch: h1tb server\n"); goto done; }
+    if (ctrl_send(&cepc, OP_CLIENT, FSS_TIME_ROUND_TRIP, 0, "ctrl/fss/time", h1tb, "fss/time") != 0) { fprintf(stderr, "[FAIL] drive: A CLIENT time-out\n"); goto done; }
+    s_h1s = orch_server(&shm, FSS_SIM_ROUND_TRIP, h1s, init_simc);
+    if (!s_h1s) { fprintf(stderr, "[FAIL] orch: h1s server\n"); goto done; }
+    if (ctrl_send(&cepc, OP_CLIENT, FSS_SIM_ROUND_TRIP, 0, "ctrl/fss/sim", h1s, "fss/sim/ctrl") != 0) { fprintf(stderr, "[FAIL] drive: A CLIENT sim-out\n"); goto done; }
+
+    /* config fan-in to the orchestrator (optional; issued LAST). */
+    s_cfgc = orch_server(&shm, FSS_CONFIG_ROUND_TRIP, cfgc, &cfg_sink);
+    s_cfgd = orch_server(&shm, FSS_CONFIG_ROUND_TRIP, cfgd, &cfg_sink);
+    if (!s_cfgc || !s_cfgd) { fprintf(stderr, "[FAIL] orch: config servers\n"); goto done; }
+    if (ctrl_send(&cepc, OP_CLIENT, FSS_CONFIG_ROUND_TRIP, FLAG_OPTIONAL, "ctrl/fss/config", cfgc, "fss/config") != 0) { fprintf(stderr, "[FAIL] drive: A CLIENT config\n"); goto done; }
+    if (ctrl_send(&cepd, OP_CLIENT, FSS_CONFIG_ROUND_TRIP, FLAG_OPTIONAL, "dev/fss/config",  cfgd, "fss/config") != 0) { fprintf(stderr, "[FAIL] drive: B CLIENT config\n"); goto done; }
+
+    /* DONE dev first (sink-first arming), then ctrl; arm init last. */
+    if (ctrl_send(&cepd, OP_DONE, 0, 0, NULL, NULL, NULL) != 0) { fprintf(stderr, "[FAIL] drive: DONE dev\n"); goto done; }
+    if (ctrl_send(&cepc, OP_DONE, 0, 0, NULL, NULL, NULL) != 0) { fprintf(stderr, "[FAIL] drive: DONE ctrl\n"); goto done; }
+    local_sim(init_sim, SIM_BOUND);
+    if (!wait_for_flag(&fed.ready, 30000)) fprintf(stderr, "[WARN] orch: federation not ready\n");
+
+    /* the dev agent counts; its clean exit is the delivery oracle.  Then stop the
+     * (non-counting) ctrl agent and reap it. */
+    { int ws = 0; waitpid(bpid, &ws, 0); bpid = -1;
+      if (WIFEXITED(ws) && WEXITSTATUS(ws) == 0) {
+          printf("PLATFORM CAN PASS: acked=%d/%d\n", frames, frames);
+          printf("PLATFORM CAN PERF: frames=%d ns_per_txn=0.0 txns_per_sec=0\n", frames);
+          rc = 0;
+      } else fprintf(stderr, "[FAIL] dev agent exit ws=%d\n", ws);
+    }
+    ctrl_send(&cepc, OP_STOP, 0, 0, NULL, NULL, NULL);
+    { int ws; waitpid(apid, &ws, 0); apid = -1; }
+    local_sim(init_sim, SIM_STOPPED);
+
+done:
+    if (s_h1tb)  shm.destroy(s_h1tb);
+    if (s_h1s)   shm.destroy(s_h1s);
+    if (s_cfgc)  shm.destroy(s_cfgc);
+    if (s_cfgd)  shm.destroy(s_cfgd);
+    if (init && t) t->close(t->self, init);
+    if (c_h1d)  shm.destroy(c_h1d);
+    if (c_h1ta) shm.destroy(c_h1ta);
+    if (ctl_c) shm.destroy(ctl_c);
+    if (ctl_d) shm.destroy(ctl_d);
+    if (t) ilib.destroy(t);
+    if (apid > 0) { if (cepc.send) ctrl_send(&cepc, OP_STOP, 0, 0, NULL, NULL, NULL); int ws; waitpid(apid, &ws, 0); }
+    if (bpid > 0) { int ws; waitpid(bpid, &ws, 0); }
+    return rc;
+}
+
 /* ─── the launcher ────────────────────────────────────────────────────────── */
 int main(int argc, char *argv[])
 {
@@ -840,6 +971,7 @@ int main(int argc, char *argv[])
     const char *device     = opt_value(argc, argv, "--device");
     const char *framess    = opt_value(argc, argv, "--frames");
     const char *periodss   = opt_value(argc, argv, "--period-us");
+    const char *inproc_cli = opt_value(argc, argv, "--inproc");
     int hop1_kind, hop2_kind;
     const char *hop1_plugin, *hop2_plugin;
     int frames = framess ? atoi(framess) : DEFAULT_FRAMES;
@@ -850,25 +982,40 @@ int main(int argc, char *argv[])
         !parse_hop(opt_value(argc, argv, "--hop2"), &hop2_kind, &hop2_plugin)) {
         fprintf(stderr, "usage: %s --hop1 <kind>:<plugin> --hop2 <kind>:<plugin> "
                         "--initiator <p> --controller <p> --device <p> "
-                        "[--frames N] [--period-us U]\n", argv[0]);
+                        "[--inproc <plugin>] [--frames N] [--period-us U]\n", argv[0]);
         return 2;
     }
 
+    /* The construction transport is ALWAYS inproc (construct-here, the placement
+     * rule) — independent of the hop CHANNELS.  Take it explicitly via --inproc, and
+     * fall back to whichever hop happens to be inproc.  shm/shm has no inproc hop, so
+     * there it MUST be given: construction transport != channel transport. */
+    const char *ctor = inproc_cli;
+    if (!ctor) ctor = (hop1_kind == K_INPROC) ? hop1_plugin
+                    : (hop2_kind == K_INPROC) ? hop2_plugin : NULL;
+    if (!ctor) { fprintf(stderr, "[FAIL] agent_host: shm/shm needs --inproc <plugin> "
+                                 "(construction transport is always inproc)\n"); return 2; }
+
     /* Cross-process: init+ctrl local, device is a forked agent driven over shm. */
     if (hop1_kind == K_INPROC && hop2_kind == K_SHM)
-        return run_launcher_inproc_shm(hop1_plugin, hop2_plugin,
+        return run_launcher_inproc_shm(ctor, hop2_plugin,
                                        initiator, controller, device, frames, period_us);
 
-    /* Cross-process: init local, ctrl+dev a co-hosted agent (hop2 in-process).
-     * Construction transport is always inproc (hop2 here); the shm channel is hop1. */
+    /* Cross-process: init local, ctrl+dev a co-hosted agent (hop2 in-process). */
     if (hop1_kind == K_SHM && hop2_kind == K_INPROC)
-        return run_launcher_shm_inproc(hop2_plugin, hop1_plugin,
+        return run_launcher_shm_inproc(ctor, hop1_plugin,
                                        initiator, controller, device, frames, period_us);
 
-    /* Other cross-process topologies: not yet built. */
+    /* Cross-process: init local, ctrl and dev each their own agent; ctrl<->dev is
+     * brokered by the orchestrator.  Both hops are shm; construction is --inproc. */
+    if (hop1_kind == K_SHM && hop2_kind == K_SHM)
+        return run_launcher_shm_shm(ctor, hop1_plugin,
+                                    initiator, controller, device, frames, period_us);
+
+    /* Other cross-process topologies (zenoh): not yet built. */
     if (hop1_kind != K_INPROC || hop2_kind != K_INPROC) {
         fprintf(stderr, "[SKIP] agent_host: all-inproc + (inproc,shm) + (shm,inproc) "
-                        "implemented so far (hop1=%d hop2=%d)\n", hop1_kind, hop2_kind);
+                        "+ (shm,shm) implemented so far (hop1=%d hop2=%d)\n", hop1_kind, hop2_kind);
         return 3;
     }
 
@@ -893,5 +1040,5 @@ int main(int argc, char *argv[])
     plan.edges[plan.n_edges++] = (edge_spec){ "ctrl", "fss/sim", "init", "fss/sim/ctrl" };
     plan.edges[plan.n_edges++] = (edge_spec){ "dev",  "fss/sim", "ctrl", "fss/sim/dev" };
 
-    return run_agent_inproc(hop1_plugin, &plan, frames, period_us);
+    return run_agent_inproc(ctor, &plan, frames, period_us);
 }
