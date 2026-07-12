@@ -92,11 +92,13 @@ if(TARGET fss_shm)
     set(_HOP_PLUGIN_shm "$<TARGET_FILE:fss_shm>")
     list(APPEND _HOP_KINDS shm)
     add_dependencies(fss_can_platform_host fss_shm)
+    add_dependencies(fss_can_agent_host fss_shm)
 endif()
 if(TARGET fss_zenoh)
     set(_HOP_PLUGIN_zenoh "$<TARGET_FILE:fss_zenoh>")
     list(APPEND _HOP_KINDS zenoh)
     add_dependencies(fss_can_platform_host fss_zenoh)
+    add_dependencies(fss_can_agent_host fss_zenoh)
 endif()
 
 # ── Role × language artefact registry ───────────────────────────────────────
@@ -111,6 +113,7 @@ macro(_reg role lang target file)
         list(APPEND _${role}_LANGS ${lang})
         set(_${role}_FILE_${lang} "${file}")
         add_dependencies(fss_can_platform_host ${target})
+        add_dependencies(fss_can_agent_host ${target})
     endif()
 endmacro()
 
@@ -160,6 +163,42 @@ foreach(init ${_INIT_LANGS})
               PASS_REGULAR_EXPRESSION "PLATFORM CAN PASS: acked=16/16"
               TIMEOUT 120
               LABELS "platform_matrix")
+        endforeach()
+      endforeach()
+    endforeach()
+  endforeach()
+endforeach()
+
+# ── The AGENT-MODEL matrix (label "agent_matrix") ────────────────────────────
+# The same full product, driven by the Phase-5 agent host (generic agent +
+# launcher + control path) instead of the bespoke reference.  The agent host
+# takes the CONSTRUCTION transport (--inproc) and the control BACK-CHANNEL
+# (--shm) explicitly, independent of the data hops, since both are intrinsic to
+# an agent rather than to any edge.  Same PASS oracle and cross-process transient
+# policy as the reference (run with -j6 --repeat until-pass:3).
+set(_agent_common --inproc $<TARGET_FILE:fss_inproc>)
+if(TARGET fss_shm)
+    list(APPEND _agent_common --shm $<TARGET_FILE:fss_shm>)
+endif()
+foreach(init ${_INIT_LANGS})
+  foreach(ctrl ${_CTRL_LANGS})
+    foreach(dev ${_DEV_LANGS})
+      foreach(h1 ${_HOP_KINDS})
+        foreach(h2 ${_HOP_KINDS})
+          set(_name agent_can_${h1}_${h2}_${init}_${ctrl}_${dev})
+          add_test(NAME ${_name}
+              COMMAND fss_can_agent_host
+                  ${_agent_common}
+                  --hop1 ${h1}:${_HOP_PLUGIN_${h1}}
+                  --hop2 ${h2}:${_HOP_PLUGIN_${h2}}
+                  --initiator  ${_INIT_FILE_${init}}
+                  --controller ${_CTRL_FILE_${ctrl}}
+                  --device     ${_DEV_FILE_${dev}}
+                  --frames 16)
+          set_tests_properties(${_name} PROPERTIES
+              PASS_REGULAR_EXPRESSION "PLATFORM CAN PASS: acked=16/16"
+              TIMEOUT 120
+              LABELS "agent_matrix")
         endforeach()
       endforeach()
     endforeach()
