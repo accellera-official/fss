@@ -27,6 +27,7 @@
 #define FSS_RUNTIME_AGENT_CORE_H
 
 #include "fss/transport_abi.h"
+#include "fss/runtime/control_protocol.h"   /* fss_ctrl_instr (in-proc drive) */
 
 #ifdef __cplusplus
 extern "C" {
@@ -67,6 +68,32 @@ int fss_agent_run(const fss_model_loader_t *loader,
                   const char *inproc_plugin, const char *shm_plugin,
                   const char *zenoh_plugin, const char *zrole, const char *zrv,
                   const char *home_locator, int frames, int period_us);
+
+/* ── in-proc agent lifecycle (the orchestrator's own process-0 agent) ─────────
+ * The SAME agent, driven WITHOUT a home control channel: the orchestrator hosts
+ * it in its own process and feeds it instructions by direct call
+ * (fss_agent_ctrl) rather than over shm.  This is what makes node handling
+ * uniform — a co-located node runs through exactly the same agent-core as a
+ * remote one, so there is no privileged "direct-hosted" path.  shm_plugin /
+ * zenoh_plugin may be NULL when no hosted edge needs that channel kind (e.g. an
+ * all-inproc process wires every edge with OP_BIND and opens no channel).
+ *
+ * Lifecycle: open -> {ctrl}* (construct/bind/server/client) -> arm -> [the
+ * orchestrator waits for the federation] -> stop_and_close.  fss_agent_endpoint
+ * exposes a hosted node's endpoint so the orchestrator can attach its readiness
+ * latch to the root node's fss/sim. */
+typedef struct fss_agent fss_agent_t;
+
+fss_agent_t    *fss_agent_open(const fss_model_loader_t *loader,
+                               const char *inproc_plugin, const char *shm_plugin,
+                               const char *zenoh_plugin, const char *zrole, const char *zrv,
+                               int frames, int period_us);
+int             fss_agent_ctrl(fss_agent_t *A, fss_ctrl_instr *in);  /* interpret one instruction */
+fss_endpoint_t *fss_agent_endpoint(fss_agent_t *A, const char *node, const char *ep);
+void            fss_agent_arm(fss_agent_t *A);            /* local config + SIM_BOUND, sink-first */
+int             fss_agent_is_counting(fss_agent_t *A);    /* hosts the counting data sink? */
+int             fss_agent_wait_delivery(fss_agent_t *A);  /* block until frames land / OP_STOP; 1 = ok */
+void            fss_agent_stop_and_close(fss_agent_t *A); /* SIM_STOPPED + teardown + free */
 
 #ifdef __cplusplus
 }

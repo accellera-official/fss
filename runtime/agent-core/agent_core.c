@@ -13,6 +13,16 @@
  * per-language seam); everything else — control interpretation, per-edge
  * channel attach on shm/zenoh, the readiness wave, teardown ordering — is
  * shared and knows nothing of any language.
+ *
+ * The agent runs two ways from the SAME core:
+ *   - REMOTE (fss_agent_run): born with a home control channel, it blocks
+ *     reading instructions off shm, then arms/waits/tears down and exits (its
+ *     exit code is the delivery verdict when it hosts the counting sink).
+ *   - IN-PROC (fss_agent_open/ctrl/arm/…): the orchestrator hosts it in its own
+ *     process and feeds instructions by direct call, so a co-located node runs
+ *     through exactly the same core — no privileged direct-hosted path.
+ * Both share agent_open_transports / agent_do_instr / agent_arm / agent_stop /
+ * agent_teardown below.
  */
 #include "fss/runtime/agent_core.h"
 #include "fss/runtime/orchestrator.h"        /* shared plumbing + taps */
@@ -20,6 +30,7 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 fss_node_t *fss_reg_find(fss_reg_entry *reg, int n, const char *name)
@@ -29,17 +40,20 @@ fss_node_t *fss_reg_find(fss_reg_entry *reg, int n, const char *name)
 }
 
 /* The agent's whole state.  It is born with only its construction transport
- * (inproc), its back-channel (shm) + home locator, and (for zenoh edges) the
- * zenoh plugin + rendezvous role/endpoint.  It holds NO topology map: it creates
- * a control endpoint, then executes whatever instructions arrive. */
+ * (inproc), optionally a channel transport (shm) + home locator, and (for zenoh
+ * edges) the zenoh plugin + the process's rendezvous role/endpoint.  It holds NO
+ * topology map: it executes whatever instructions arrive. */
 #define MAX_CH 8
-typedef struct {
+struct fss_agent {
     const fss_model_loader_t *loader;     /* the per-language model seam */
+    fss_inproc_lib   ilib;                /* the inproc plugin (owned; freed at teardown) */
     fss_transport_t *inproc;              /* construction transport (construct-here) */
-    fss_chan_lib     shm;                 /* channel transport (born-with back-channel medium; also shm data) */
+    fss_chan_lib     shm; int have_shm;   /* channel transport (back-channel + shm data), if loaded */
     fss_chan_lib     zen; int have_zen;   /* the zenoh channel transport, loaded only for zenoh hops */
     int              zen_settled;         /* one-shot 1s settle before the first zenoh client bind */
     const char      *zrole, *zrv;         /* this process's zenoh rendezvous role + endpoint */
+    fss_transport_t *ctl;                 /* home control channel (remote only; NULL when in-proc) */
+    int              frames;              /* completion bound */
     fss_reg_entry    reg[FSS_MAX_NODES]; int nreg;
     fss_transport_t *inbound[MAX_CH];  char in_zen[MAX_CH];  int n_inbound;   /* servers: destroy BEFORE close(node) */
     fss_transport_t *outbound[MAX_CH]; char out_zen[MAX_CH]; int n_outbound;  /* clients: destroy AFTER close(node) */
@@ -50,14 +64,14 @@ typedef struct {
     volatile int     done;
     volatile int     stop;                /* OP_STOP arrived (non-counting agent teardown trigger) */
     char             cfg_json[64];        /* run config; each process configures its own nodes LOCALLY */
-} agent_state;
+};
 
 /* Resolve "node/ep" against the agent's registry (node names have no '/'; the ep
  * name may, e.g. "fss/time").  Endpoint resolution goes through the model loader
  * (a cdylib delegates to the inproc transport; another language may not). */
-static fss_endpoint_t *agent_resolve(agent_state *A, const char *node_ep)
+static fss_endpoint_t *agent_resolve(struct fss_agent *A, const char *node_ep)
 {
-    char buf[64]; snprintf(buf, sizeof(buf), "%s", node_ep);
+    char buf[128]; snprintf(buf, sizeof(buf), "%s", node_ep);
     char *slash = strchr(buf, '/');
     if (!slash) return NULL;
     *slash = '\0';
@@ -66,13 +80,11 @@ static fss_endpoint_t *agent_resolve(agent_state *A, const char *node_ep)
     return A->loader->get_endpoint(A->loader->self, A->inproc, n, slash + 1);
 }
 
-/* The instruction interpreter (runs on the shm control reader thread).  Each op
- * mutates agent_state; the main thread proceeds on OP_DONE. */
-static int ctrl_interpret(void *self, fss_carrier_t *c)
+/* Interpret ONE control instruction against the agent's state.  Each op mutates
+ * agent_state and writes in->status (0 = ok); shared by the remote reader thread
+ * (ctrl_interpret) and the in-proc driver (fss_agent_ctrl). */
+static int agent_do_instr(struct fss_agent *A, fss_ctrl_instr *in)
 {
-    agent_state *A = (agent_state *)self;
-    if (!c || !c->data_ptr || c->data_size < sizeof(fss_ctrl_instr)) return FSS_SEND_NO_RECEIVER;
-    fss_ctrl_instr *in = (fss_ctrl_instr *)c->data_ptr;
     in->status = 0;
     switch (in->op) {
     case FSS_OP_PING:
@@ -149,75 +161,147 @@ static int ctrl_interpret(void *self, fss_carrier_t *c)
     return FSS_SEND_OK;   /* round-trip: shm ships `in` (with status) back */
 }
 
+/* The remote control sink (runs on the shm control reader thread). */
+static int ctrl_interpret(void *self, fss_carrier_t *c)
+{
+    struct fss_agent *A = (struct fss_agent *)self;
+    if (!c || !c->data_ptr || c->data_size < sizeof(fss_ctrl_instr)) return FSS_SEND_NO_RECEIVER;
+    return agent_do_instr(A, (fss_ctrl_instr *)c->data_ptr);
+}
+
+/* ── shared lifecycle pieces (used by both the remote and in-proc entries) ──── */
+
+/* Load the transports the agent is born with (inproc always; shm/zenoh only if
+ * a plugin is named), build the run config, stash the zenoh rendezvous facts. */
+static int agent_open_transports(struct fss_agent *A, const fss_model_loader_t *loader,
+                                 const char *inproc_plugin, const char *shm_plugin,
+                                 const char *zenoh_plugin, const char *zrole, const char *zrv,
+                                 int frames, int period_us)
+{
+    memset(A, 0, sizeof(*A));
+    A->loader = loader; A->zrole = zrole; A->zrv = zrv; A->frames = frames;
+    fss_build_config_json(frames, period_us, A->cfg_json, sizeof(A->cfg_json));
+
+    if (fss_load_inproc(inproc_plugin, &A->ilib)) return 1;
+    A->inproc = A->ilib.create(NULL);
+    if (!A->inproc) { fprintf(stderr, "[FAIL] agent: inproc create\n"); return 1; }
+    if (shm_plugin)   { if (fss_load_channel(shm_plugin, &A->shm)) return 1; A->have_shm = 1; }
+    if (zenoh_plugin) { if (fss_load_channel(zenoh_plugin, &A->zen)) return 1; A->have_zen = 1; }
+    return 0;
+}
+
+/* Configure each hosted node locally, then arm sink-first (last-constructed
+ * first — the orchestrator constructs the sink dev before ctrl).  Each process
+ * configures ITS OWN nodes: the run JSON is identical everywhere (born-with
+ * frames/period), so a node's config pull is served by a local responder and no
+ * config channel crosses the process boundary (which would be a leaf-to-leaf
+ * link a zenoh star cannot route).  Optional: absent on rust/fmi controllers. */
+static void agent_arm(struct fss_agent *A)
+{
+    for (int i = 0; i < A->nreg; i++) {
+        fss_endpoint_t *cfg_ep = A->loader->get_endpoint(A->loader->self, A->inproc, A->reg[i].node, "fss/config");
+        if (cfg_ep) { cfg_ep->send = fss_config_responder; cfg_ep->send_ctx = A->cfg_json; }
+    }
+    for (int i = A->nreg - 1; i >= 0; i--)
+        fss_local_sim(A->loader->get_endpoint(A->loader->self, A->inproc, A->reg[i].node, "fss/sim"), FSS_SIM_BOUND);
+}
+
+/* A counting agent (hosts dev) waits for the frames to land; a non-counting
+ * agent (e.g. a lone ctrl in the shm/shm split) has no local frame count and
+ * waits for the orchestrator's OP_STOP.  Returns 1 on a clean completion. */
+static int agent_wait_delivery(struct fss_agent *A)
+{
+    if (A->counting) return fss_wait_for_count(&A->count, A->frames, 15000);
+    for (int w = 0; w < 30000 && !A->stop; w += 5) fss_msleep(5);
+    return A->stop ? 1 : 0;
+}
+
+/* Fire SIM_STOPPED into every hosted node, then a short settle before teardown. */
+static void agent_stop(struct fss_agent *A)
+{
+    for (int i = 0; i < A->nreg; i++)
+        fss_local_sim(A->loader->get_endpoint(A->loader->self, A->inproc, A->reg[i].node, "fss/sim"), FSS_SIM_STOPPED);
+    fss_msleep(200);
+}
+
+/* Teardown: inbound (readers sink INTO our nodes) BEFORE close; outbound (our
+ * clock sends THROUGH them, close joins the clock) AFTER close; then the control
+ * channel + the construction transport.  The construction transport is separate
+ * from every channel, so all inbound channels must die before close frees the
+ * endpoints.  The loader's destroy sits exactly at close(node). */
+static void agent_teardown(struct fss_agent *A)
+{
+    for (int i = 0; i < A->n_inbound; i++)  (A->in_zen[i]  ? &A->zen : &A->shm)->destroy(A->inbound[i]);
+    for (int i = 0; i < A->nreg; i++)       A->loader->destroy(A->loader->self, A->inproc, A->reg[i].node);
+    for (int i = 0; i < A->n_outbound; i++) (A->out_zen[i] ? &A->zen : &A->shm)->destroy(A->outbound[i]);
+    if (A->ctl) A->shm.destroy(A->ctl);
+    A->ilib.destroy(A->inproc);
+}
+
+/* ── the REMOTE agent (born with a home control channel) ─────────────────────
+ * Loads its transports, creates a control endpoint on the shm back-channel to
+ * home, executes the instructions that arrive, then arms + runs + waits + tears
+ * down.  Exit code is the delivery verdict when it hosts the counting sink. */
 int fss_agent_run(const fss_model_loader_t *loader,
                   const char *inproc_plugin, const char *shm_plugin,
                   const char *zenoh_plugin, const char *zrole, const char *zrv,
                   const char *home_locator, int frames, int period_us)
 {
-    agent_state A; memset(&A, 0, sizeof(A));
-    A.loader = loader; A.zrole = zrole; A.zrv = zrv;
-    fss_build_config_json(frames, period_us, A.cfg_json, sizeof(A.cfg_json));
-
-    fss_inproc_lib ilib;
-    if (fss_load_inproc(inproc_plugin, &ilib)) return 1;
-    A.inproc = ilib.create(NULL);
-    if (!A.inproc) { fprintf(stderr, "[FAIL] agent: inproc create\n"); return 1; }
-    if (fss_load_channel(shm_plugin, &A.shm)) return 1;
-    if (zenoh_plugin) { if (fss_load_channel(zenoh_plugin, &A.zen)) return 1; A.have_zen = 1; }
+    struct fss_agent A;
+    if (agent_open_transports(&A, loader, inproc_plugin, shm_plugin, zenoh_plugin,
+                              zrole, zrv, frames, period_us)) return 1;
 
     char cfg[256];
     snprintf(cfg, sizeof(cfg), "create-rr:%s", home_locator);
-    fss_transport_t *ctl = fss_chan_create_retry(&A.shm, cfg);
-    if (!ctl) { fprintf(stderr, "[FAIL] agent: control create(%s)\n", cfg); return 1; }
+    A.ctl = fss_chan_create_retry(&A.shm, cfg);
+    if (!A.ctl) { fprintf(stderr, "[FAIL] agent: control create(%s)\n", cfg); return 1; }
     fss_endpoint_t control; memset(&control, 0, sizeof(control));
     control.self = &A; control.receive = ctrl_interpret;
-    ctl->set_sink(ctl->self, &control);
+    A.ctl->set_sink(A.ctl->self, &control);
 
     for (int w = 0; w < 30000 && !A.done; w += 5) fss_msleep(5);
     if (!A.done) { fprintf(stderr, "[FAIL] agent: no DONE\n"); return 1; }
 
-    /* each process configures ITS OWN nodes locally: the run JSON is identical
-     * everywhere (born-with frames/period), so a node's config pull is served by a
-     * local responder — no config channel crosses the process boundary (which would
-     * be a leaf-to-leaf link a zenoh star cannot route).  Optional: absent on
-     * rust/fmi controllers. */
-    for (int i = 0; i < A.nreg; i++) {
-        fss_endpoint_t *cfg_ep = A.loader->get_endpoint(A.loader->self, A.inproc, A.reg[i].node, "fss/config");
-        if (cfg_ep) { cfg_ep->send = fss_config_responder; cfg_ep->send_ctx = A.cfg_json; }
-    }
-
-    /* arm every hosted node (SIM_BOUND), sink-first (last-constructed first — the
-     * orchestrator constructs the sink dev before ctrl).  A sink node runs at once
-     * and reports Elaborated UP; its config pull fires here (fss/config is local). */
-    for (int i = A.nreg - 1; i >= 0; i--)
-        fss_local_sim(A.loader->get_endpoint(A.loader->self, A.inproc, A.reg[i].node, "fss/sim"), FSS_SIM_BOUND);
-
-    /* A counting agent hosts dev: it self-stops once the frames land, and its exit
-     * code is the delivery oracle.  A non-counting agent (e.g. a lone ctrl in the
-     * shm/shm split) has no local frame count; the orchestrator tells it when to
-     * tear down (OP_STOP), after the dev-hosting agent has reported delivery. */
-    int ok;
-    if (A.counting) {
-        ok = fss_wait_for_count(&A.count, frames, 15000);
-    } else {
-        for (int w = 0; w < 30000 && !A.stop; w += 5) fss_msleep(5);
-        ok = A.stop ? 1 : 0;
-    }
-
-    for (int i = 0; i < A.nreg; i++)
-        fss_local_sim(A.loader->get_endpoint(A.loader->self, A.inproc, A.reg[i].node, "fss/sim"), FSS_SIM_STOPPED);
-    fss_msleep(200);
-
-    /* teardown: inbound (readers sink INTO our nodes) BEFORE close; outbound (our
-     * clock sends THROUGH them, close joins the clock) AFTER close; then control +
-     * construction transport.  The construction transport is separate from every
-     * channel, so all inbound channels must die before close frees the endpoints.
-     * The loader's destroy sits exactly at close(node). */
-    for (int i = 0; i < A.n_inbound; i++)  (A.in_zen[i]  ? &A.zen : &A.shm)->destroy(A.inbound[i]);
-    for (int i = 0; i < A.nreg; i++)       A.loader->destroy(A.loader->self, A.inproc, A.reg[i].node);
-    for (int i = 0; i < A.n_outbound; i++) (A.out_zen[i] ? &A.zen : &A.shm)->destroy(A.outbound[i]);
-    A.shm.destroy(ctl);
-    ilib.destroy(A.inproc);
+    agent_arm(&A);
+    int ok = agent_wait_delivery(&A);
+    agent_stop(&A);
+    agent_teardown(&A);
     if (!ok) fprintf(stderr, "[FAIL] agent: count=%d/%d\n", A.count, frames);
     return ok ? 0 : 1;
+}
+
+/* ── the IN-PROC agent (the orchestrator's own process-0 agent) ──────────────
+ * No home control channel: the orchestrator drives it by direct fss_agent_ctrl
+ * calls.  Same core, same arming/teardown; the orchestrator (not the agent)
+ * waits for the whole federation, so the lifecycle is stepped rather than a
+ * single blocking run. */
+fss_agent_t *fss_agent_open(const fss_model_loader_t *loader,
+                            const char *inproc_plugin, const char *shm_plugin,
+                            const char *zenoh_plugin, const char *zrole, const char *zrv,
+                            int frames, int period_us)
+{
+    struct fss_agent *A = (struct fss_agent *)malloc(sizeof(*A));
+    if (!A) return NULL;
+    if (agent_open_transports(A, loader, inproc_plugin, shm_plugin, zenoh_plugin,
+                              zrole, zrv, frames, period_us)) { free(A); return NULL; }
+    return A;
+}
+
+int fss_agent_ctrl(fss_agent_t *A, fss_ctrl_instr *in) { return agent_do_instr(A, in); }
+
+fss_endpoint_t *fss_agent_endpoint(fss_agent_t *A, const char *node, const char *ep)
+{
+    char buf[128]; snprintf(buf, sizeof(buf), "%s/%s", node, ep);
+    return agent_resolve(A, buf);
+}
+
+void fss_agent_arm(fss_agent_t *A)            { agent_arm(A); }
+int  fss_agent_is_counting(fss_agent_t *A)    { return A->counting; }
+int  fss_agent_wait_delivery(fss_agent_t *A)  { return agent_wait_delivery(A); }
+
+void fss_agent_stop_and_close(fss_agent_t *A)
+{
+    agent_stop(A);
+    agent_teardown(A);
+    free(A);
 }

@@ -70,24 +70,26 @@ set_target_properties(fss_can_platform_host PROPERTIES
     C_STANDARD_REQUIRED ON)
 add_dependencies(fss_can_platform_host fss_inproc fss-sim-id-gen fss-config-id-gen fss-time-id-gen fss-tlm-id-gen fss-can-id-gen)
 
-# Phase-5 rework: the agent-model host (generic agent + launcher + plan), built
-# alongside platform_host as the reference stays the green 256-cell oracle.  Same
-# CLI; all-inproc only for now.  No matrix tests wired yet (developed by hand).
-add_executable(fss_can_agent_host agent_host.c)
-target_link_libraries(fss_can_agent_host PRIVATE
-    fss-abi fss-control-protocol fss-orchestrator fss-launcher ${CMAKE_DL_LIBS})
-# The generic agent is now a separate binary; the host launches it by path.
+# Phase-5 rework: the CAN platform driven by the DATA-DRIVEN orchestrator engine
+# (matrix_host builds the plan via can_plan, fss_orchestrate runs it), replacing
+# the three hand-coded launchers + the privileged in-proc path of the old
+# agent_host.c.  Built alongside platform_host, which stays the green 256-cell
+# oracle.  Same CLI.
+add_executable(fss_can_matrix_host matrix_host.c can_plan.c)
+target_link_libraries(fss_can_matrix_host PRIVATE
+    fss-abi fss-orch-engine ${CMAKE_DL_LIBS})
+# The generic agent is a separate binary; the engine execs it by path.
 if(TARGET fss-agent-c)
-    add_dependencies(fss_can_agent_host fss-agent-c)
+    add_dependencies(fss_can_matrix_host fss-agent-c)
 endif()
-target_include_directories(fss_can_agent_host PRIVATE
+target_include_directories(fss_can_matrix_host PRIVATE
     $<TARGET_PROPERTY:fss-sim-id,INTERFACE_INCLUDE_DIRECTORIES>
     $<TARGET_PROPERTY:fss-config-id,INTERFACE_INCLUDE_DIRECTORIES>
     $<TARGET_PROPERTY:fss-time-id,INTERFACE_INCLUDE_DIRECTORIES>
     $<TARGET_PROPERTY:fss-known-carrier-tlm,INTERFACE_INCLUDE_DIRECTORIES>
     $<TARGET_PROPERTY:fss-known-carrier-can,INTERFACE_INCLUDE_DIRECTORIES>)
-set_target_properties(fss_can_agent_host PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
-add_dependencies(fss_can_agent_host fss_inproc fss-sim-id-gen fss-config-id-gen fss-time-id-gen fss-tlm-id-gen fss-can-id-gen)
+set_target_properties(fss_can_matrix_host PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+add_dependencies(fss_can_matrix_host fss_inproc fss-sim-id-gen fss-config-id-gen fss-time-id-gen fss-tlm-id-gen fss-can-id-gen)
 
 # Transport (hop) axis: a kind is offered only if its plugin was built; the host
 # forks per cross-process hop (shm/zenoh) via the universal open().
@@ -97,13 +99,13 @@ if(TARGET fss_shm)
     set(_HOP_PLUGIN_shm "$<TARGET_FILE:fss_shm>")
     list(APPEND _HOP_KINDS shm)
     add_dependencies(fss_can_platform_host fss_shm)
-    add_dependencies(fss_can_agent_host fss_shm)
+    add_dependencies(fss_can_matrix_host fss_shm)
 endif()
 if(TARGET fss_zenoh)
     set(_HOP_PLUGIN_zenoh "$<TARGET_FILE:fss_zenoh>")
     list(APPEND _HOP_KINDS zenoh)
     add_dependencies(fss_can_platform_host fss_zenoh)
-    add_dependencies(fss_can_agent_host fss_zenoh)
+    add_dependencies(fss_can_matrix_host fss_zenoh)
 endif()
 
 # ── Role × language artefact registry ───────────────────────────────────────
@@ -118,7 +120,7 @@ macro(_reg role lang target file)
         list(APPEND _${role}_LANGS ${lang})
         set(_${role}_FILE_${lang} "${file}")
         add_dependencies(fss_can_platform_host ${target})
-        add_dependencies(fss_can_agent_host ${target})
+        add_dependencies(fss_can_matrix_host ${target})
     endif()
 endmacro()
 
@@ -175,12 +177,13 @@ foreach(init ${_INIT_LANGS})
 endforeach()
 
 # ── The AGENT-MODEL matrix (label "agent_matrix") ────────────────────────────
-# The same full product, driven by the Phase-5 agent host (generic agent +
-# launcher + control path) instead of the bespoke reference.  The agent host
-# takes the CONSTRUCTION transport (--inproc) and the control BACK-CHANNEL
-# (--shm) explicitly, independent of the data hops, since both are intrinsic to
-# an agent rather than to any edge.  Same PASS oracle and cross-process transient
-# policy as the reference (run with -j6 --repeat until-pass:3).
+# The same full product, driven by the Phase-5 data-driven orchestrator
+# (matrix_host builds the plan; fss_orchestrate places nodes, execs agents, and
+# drives them over the control path) instead of the bespoke reference.  The host
+# takes the CONSTRUCTION transport (--inproc), the control BACK-CHANNEL (--shm),
+# and the agent binary (--agent-c) explicitly, independent of the data hops,
+# since all are intrinsic to an agent rather than to any edge.  Same PASS oracle
+# and cross-process transient policy as the reference (run -j6 --repeat until-pass:3).
 set(_agent_common --inproc $<TARGET_FILE:fss_inproc>)
 if(TARGET fss_shm)
     list(APPEND _agent_common --shm $<TARGET_FILE:fss_shm>)
@@ -196,7 +199,7 @@ foreach(init ${_INIT_LANGS})
         foreach(h2 ${_HOP_KINDS})
           set(_name agent_can_${h1}_${h2}_${init}_${ctrl}_${dev})
           add_test(NAME ${_name}
-              COMMAND fss_can_agent_host
+              COMMAND fss_can_matrix_host
                   ${_agent_common}
                   --hop1 ${h1}:${_HOP_PLUGIN_${h1}}
                   --hop2 ${h2}:${_HOP_PLUGIN_${h2}}

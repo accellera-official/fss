@@ -19,3 +19,14 @@ add_subdirectory(agent-core)
 add_subdirectory(model-loaders/cdylib)
 add_subdirectory(launcher)
 add_subdirectory(agents/agent_c)
+
+# The data-driven orchestrator engine (fss_orchestrate; orchestrator/engine.c).
+# Defined here, AFTER its dependencies, so the INTERFACE links resolve: it drives
+# agents into a federation, so it depends on agent-core + launcher, which in turn
+# depend on the fss-orchestrator plumbing.  Kept apart from fss-orchestrator (the
+# plumbing itself) to avoid a dependency cycle.  engine.h lives in
+# orchestrator/include, carried by fss-orchestrator.
+add_library(fss-orch-engine INTERFACE)
+target_sources(fss-orch-engine INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/orchestrator/engine.c)
+target_link_libraries(fss-orch-engine INTERFACE
+    fss-orchestrator fss-agent-core fss-model-cdylib fss-launcher)
