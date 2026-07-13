@@ -179,6 +179,13 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/languages/CMakeLists.txt)
     add_subdirectory(languages)
 endif()
 
+# Ring-3 runtime — launcher / orchestrator / agents (NON-NORMATIVE machinery that
+# builds a federation).  After the four ABIs + transports + languages it composes;
+# before examples, which consume it.
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/runtime/CMakeLists.txt)
+    add_subdirectory(runtime)
+endif()
+
 if(FSS_BUILD_EXAMPLES)
     add_subdirectory(examples)
 endif()

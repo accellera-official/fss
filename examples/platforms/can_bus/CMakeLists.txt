@@ -74,7 +74,7 @@ add_dependencies(fss_can_platform_host fss_inproc fss-sim-id-gen fss-config-id-g
 # alongside platform_host as the reference stays the green 256-cell oracle.  Same
 # CLI; all-inproc only for now.  No matrix tests wired yet (developed by hand).
 add_executable(fss_can_agent_host agent_host.c)
-target_link_libraries(fss_can_agent_host PRIVATE fss-abi ${CMAKE_DL_LIBS})
+target_link_libraries(fss_can_agent_host PRIVATE fss-abi fss-control-protocol ${CMAKE_DL_LIBS})
 target_include_directories(fss_can_agent_host PRIVATE
     $<TARGET_PROPERTY:fss-sim-id,INTERFACE_INCLUDE_DIRECTORIES>
     $<TARGET_PROPERTY:fss-config-id,INTERFACE_INCLUDE_DIRECTORIES>

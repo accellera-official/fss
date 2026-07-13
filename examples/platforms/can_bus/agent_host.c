@@ -171,36 +171,18 @@ static void chan_bind_loc(int zenoh, const char *name, const char *ep, char *out
 
 /* ─── the control path: the "language" the orchestrator drives the agent with ──
  * NOT a standardised FSS carrier — the message form is the topology transport's
- * private business (per the paper).  Here it is a fixed opcode struct ridden in a
- * carrier's data region over a round-trip shm channel; the agent writes `status`
- * back in place and the round-trip returns it.  Capped at 256 B (the shm slot):
- * a long dll path must fit arg1 today (FLAGGED — real deployments need a larger
- * control MTU or fragmentation). */
-#define CTRL_CARRIER_ID 0xC0FFEE01u
+ * private business (per the paper).  Lifted to runtime/control-protocol (see the
+ * NON-NORMATIVE banner there); this file uses short local aliases for the public
+ * FSS_* names so the interpreter/driver read tersely. */
+#include "fss/runtime/control_protocol.h"
+#define CTRL_CARRIER_ID FSS_CTRL_CARRIER_ID
 enum {
-    OP_PING      = 0,
-    OP_CONSTRUCT = 1,   /* arg0=node name, arg1=dll path */
-    OP_SERVER    = 2,   /* inbound channel: create[-rr] arg1, set_sink -> arg0 (node/ep) */
-    OP_CLIENT    = 3,   /* outbound channel: attach[-rr] arg1, bind arg0 (node/ep) -> arg1/arg2 */
-    OP_ARM       = 4,   /* local_sim(arg0 node/ep, SIM_BOUND) */
-    OP_BIND      = 5,   /* in-process edge INSIDE the agent: arg0 (node/ep) .send -> arg1 (node/ep) */
-    OP_STOP      = 6,   /* a non-counting agent's teardown trigger (orchestrator-driven) */
-    OP_DONE      = 9,   /* wiring complete: the agent arms, runs, waits, tears down */
+    OP_PING = FSS_OP_PING, OP_CONSTRUCT = FSS_OP_CONSTRUCT, OP_SERVER = FSS_OP_SERVER,
+    OP_CLIENT = FSS_OP_CLIENT, OP_ARM = FSS_OP_ARM, OP_BIND = FSS_OP_BIND,
+    OP_STOP = FSS_OP_STOP, OP_DONE = FSS_OP_DONE,
 };
-enum {
-    FLAG_COUNT    = 1u,   /* OP_SERVER/OP_BIND: wrap the sink with the frame-count oracle */
-    FLAG_OPTIONAL = 2u,   /* OP_CLIENT: skip (status ok) if the local endpoint is absent */
-    FLAG_ZENOH    = 4u,   /* OP_SERVER/OP_CLIENT: this channel rides zenoh, not shm */
-};
-typedef struct {
-    uint32_t op;
-    uint32_t status;      /* written back by the agent: 0 = ok */
-    uint32_t roundtrip;   /* SERVER/CLIENT: create-rr/attach-rr vs create/attach */
-    uint32_t flags;       /* FLAG_COUNT etc. */
-    char     arg0[64];    /* node name, or node/ep */
-    char     arg1[128];   /* dll path, or shm channel name */
-    char     arg2[48];    /* CLIENT: peer endpoint name (the bind locator's ep) */
-} ctrl_instr;             /* 16 + 64 + 128 + 48 = 256 == SLOT_DATA_CAP */
+enum { FLAG_COUNT = FSS_CFLAG_COUNT, FLAG_OPTIONAL = FSS_CFLAG_OPTIONAL, FLAG_ZENOH = FSS_CFLAG_ZENOH };
+typedef fss_ctrl_instr ctrl_instr;
 
 /* ─── orchestrator scaffolding (NOT artefact endpoints) ───────────────────────
  * The frame-count oracle, the federation-status latch, and the config responder
