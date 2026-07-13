@@ -13,6 +13,7 @@
 #include "fss/runtime/orchestrator.h"
 #include "fss/runtime/control_protocol.h"
 #include "fss/core_protocols/sim.h"        /* FSS_SIM_ID/META */
+#include "fss/c/meta.h"                     /* fss_meta_find (config reply offsets) */
 
 #include <dlfcn.h>
 #include <stdint.h>
@@ -130,12 +131,22 @@ void fss_build_config_json(int frames, int period_us, char *out, size_t n)
 int fss_config_responder(void *self, fss_carrier_t *c)
 {
     const char *json = (const char *)self;
-    if (!c || !c->data_ptr || c->data_size < 60 || !json) return FSS_SEND_NO_RECEIVER;
+    if (!c || !c->data_ptr || !c->meta_ptr || !json) return FSS_SEND_NO_RECEIVER;
+    /* Resolve the reply fields from the carrier's OWN meta — the same walk every
+     * consumer does to read them back (see the artefacts' node_field /
+     * py_field), so no offset is hard-coded on either side. */
+    uint32_t pv_off, pv_size;
+    if (!fss_meta_find(c->meta_ptr, c->meta_size, "config::ParamValue", &pv_off, &pv_size)) return FSS_SEND_NO_RECEIVER;
+    if (pv_size == 0 || (size_t)pv_off + pv_size > c->data_size) return FSS_SEND_NO_RECEIVER;
     uint8_t *base = (uint8_t *)c->data_ptr;
     size_t len = strlen(json);
-    if (len > 39) len = 39;
-    memset(base + 16, 0, 40); memcpy(base + 16, json, len);
-    uint32_t ok = 0; memcpy(base + 56, &ok, sizeof(ok));
+    if (len >= pv_size) len = pv_size - 1;   /* NUL-terminated flat JSON in the fixed value slot */
+    memset(base + pv_off, 0, pv_size); memcpy(base + pv_off, json, len);
+    uint32_t st_off, st_size;                /* Status = Ok(0), if the carrier has one */
+    if (fss_meta_find(c->meta_ptr, c->meta_size, "config::Status", &st_off, &st_size)
+        && st_size >= sizeof(uint32_t) && (size_t)st_off + sizeof(uint32_t) <= c->data_size) {
+        uint32_t ok = 0; memcpy(base + st_off, &ok, sizeof(ok));
+    }
     return FSS_SEND_OK;
 }
 
