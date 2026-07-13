@@ -75,7 +75,11 @@ add_dependencies(fss_can_platform_host fss_inproc fss-sim-id-gen fss-config-id-g
 # CLI; all-inproc only for now.  No matrix tests wired yet (developed by hand).
 add_executable(fss_can_agent_host agent_host.c)
 target_link_libraries(fss_can_agent_host PRIVATE
-    fss-abi fss-control-protocol fss-orchestrator fss-agent-core fss-model-cdylib ${CMAKE_DL_LIBS})
+    fss-abi fss-control-protocol fss-orchestrator fss-launcher ${CMAKE_DL_LIBS})
+# The generic agent is now a separate binary; the host launches it by path.
+if(TARGET fss-agent-c)
+    add_dependencies(fss_can_agent_host fss-agent-c)
+endif()
 target_include_directories(fss_can_agent_host PRIVATE
     $<TARGET_PROPERTY:fss-sim-id,INTERFACE_INCLUDE_DIRECTORIES>
     $<TARGET_PROPERTY:fss-config-id,INTERFACE_INCLUDE_DIRECTORIES>
@@ -180,6 +184,10 @@ endforeach()
 set(_agent_common --inproc $<TARGET_FILE:fss_inproc>)
 if(TARGET fss_shm)
     list(APPEND _agent_common --shm $<TARGET_FILE:fss_shm>)
+endif()
+# The cross-process launchers exec the generic agent binary (born-with over argv).
+if(TARGET fss-agent-c)
+    list(APPEND _agent_common --agent-c $<TARGET_FILE:fss-agent-c>)
 endif()
 foreach(init ${_INIT_LANGS})
   foreach(ctrl ${_CTRL_LANGS})

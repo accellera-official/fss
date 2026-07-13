@@ -41,8 +41,7 @@
  */
 #include "fss/transport_abi.h"
 #include "fss/runtime/orchestrator.h"      /* shared plumbing + orchestrator taps */
-#include "fss/runtime/agent_core.h"        /* the generic agent (fss_agent_run) */
-#include "fss/runtime/model_cdylib.h"      /* the C/SystemC/Rust model loader */
+#include "fss/runtime/launcher.h"          /* spawn an agent + hand it born-with */
 #include "fss/core_protocols/sim.h"        /* FSS_SIM_ID/META, FSS_SIM_ROUND_TRIP */
 #include "fss/core_protocols/time_sync.h"  /* FSS_TIME_ROUND_TRIP */
 #include "fss/known_carriers/tlm_id.h"     /* FSS_TLM_ROUND_TRIP (hop1 data) */
@@ -254,11 +253,13 @@ static int run_agent_inproc(const char *inproc_plugin, const plan_t *plan,
 }
 
 
-/* The generic agent (agent_state, ctrl_interpret, fss_agent_run) lives in
- * runtime/agent-core; construction of every node goes through the model-loader
- * vtable.  This host loads C/SystemC/Rust cdylibs, so it hands the agent the
- * cdylib loader (a one-line delegation to the in-proc construction transport).
- * The launchers below fork agents that call fss_agent_run(&fss_model_cdylib,...). */
+/* The generic agent is now a SEPARATE BINARY (runtime/agents/agent_c ->
+ * fss-agent-c): agent-core + the cdylib model loader + a thin argv main.  The
+ * cross-process launchers below no longer fork a static function; they
+ * fss_launch_agent(agent_c, born_with), which fork+execv's that binary and
+ * hands it its born-with facts over argv.  The all-inproc degenerate path
+ * (run_agent_inproc) still runs in-process; it becomes an in-proc agent in a
+ * later step. */
 
 /* ctrl_send / orch_server / orch_client live in runtime/orchestrator; aliased
  * above.  The launchers below drive agents through them. */
@@ -271,7 +272,8 @@ static int run_agent_inproc(const char *inproc_plugin, const plan_t *plan,
  * LISTENs and the device agent CONNECTs.  Creation is interleaved so each attach
  * follows its matching create (the config client is issued LAST, the reference's
  * deadlock-avoidance order). */
-static int run_launcher_inproc_shm(const char *inproc_plugin, const char *shm_plugin,
+static int run_launcher_inproc_shm(const char *agent_c,
+                                   const char *inproc_plugin, const char *shm_plugin,
                                    const char *zenoh_plugin, int h2_zen, const char *zrv,
                                    const char *initiator, const char *controller,
                                    const char *device, int frames, int period_us)
@@ -286,12 +288,13 @@ static int run_launcher_inproc_shm(const char *inproc_plugin, const char *shm_pl
     const uint32_t zf = h2_zen ? FLAG_ZENOH : 0u;   /* hop2 channel-kind flag for the agent */
     int zset = 0;                                   /* orchestrator's one-shot zenoh settle */
 
-    /* fork the device agent (construction inproc + shm control back-channel; zenoh
-     * data + connect role when hop2 is zenoh). */
-    pid_t apid = fork();
-    if (apid < 0) { perror("fork agent"); return 1; }
-    if (apid == 0) _exit(fss_agent_run(&fss_model_cdylib, inproc_plugin, shm_plugin,
-                                       h2_zen ? zenoh_plugin : NULL, "connect", zrv, ctl_name, frames, period_us));
+    /* launch the device agent (construction inproc + shm control back-channel; zenoh
+     * data + connect role when hop2 is zenoh).  born-with over argv; the model
+     * arrives later over the control path. */
+    fss_born_with bw = { inproc_plugin, shm_plugin, h2_zen ? zenoh_plugin : NULL,
+                         "connect", zrv, ctl_name, frames, period_us };
+    pid_t apid = fss_launch_agent(agent_c, &bw);
+    if (apid < 0) return 1;
 
     int rc = 1;
     inproc_lib ilib; shm_lib shm; shm_lib zen; int have_zen = 0;
@@ -412,7 +415,8 @@ done:
  * whose frame oracle the agent itself carries (so the agent is the counter and its
  * exit code is the delivery verdict).  Only the init<->ctrl (hop1) edges cross the
  * process boundary over shm. */
-static int run_launcher_shm_inproc(const char *inproc_plugin, const char *shm_plugin,
+static int run_launcher_shm_inproc(const char *agent_c,
+                                   const char *inproc_plugin, const char *shm_plugin,
                                    const char *zenoh_plugin, int h1_zen, const char *zrv,
                                    const char *initiator, const char *controller,
                                    const char *device, int frames, int period_us)
@@ -425,12 +429,12 @@ static int run_launcher_shm_inproc(const char *inproc_plugin, const char *shm_pl
     const uint32_t zf = h1_zen ? FLAG_ZENOH : 0u;   /* hop1 channel-kind flag */
     int zset = 0;
 
-    /* fork the ctrl+dev agent.  It hosts ctrl = the star CENTRE, so for zenoh it
+    /* launch the ctrl+dev agent.  It hosts ctrl = the star CENTRE, so for zenoh it
      * LISTENs (the orchestrator's init connects). */
-    pid_t apid = fork();
-    if (apid < 0) { perror("fork agent"); return 1; }
-    if (apid == 0) _exit(fss_agent_run(&fss_model_cdylib, inproc_plugin, shm_plugin,
-                                       h1_zen ? zenoh_plugin : NULL, "listen", zrv, ctl_name, frames, period_us));
+    fss_born_with bw = { inproc_plugin, shm_plugin, h1_zen ? zenoh_plugin : NULL,
+                         "listen", zrv, ctl_name, frames, period_us };
+    pid_t apid = fss_launch_agent(agent_c, &bw);
+    if (apid < 0) return 1;
 
     int rc = 1;
     inproc_lib ilib; shm_lib shm; shm_lib zen; int have_zen = 0;
@@ -538,7 +542,8 @@ done:
  * agent is the star CENTRE (LISTEN) and init + dev are LEAVES (CONNECT).  Config is
  * LOCAL in every process (each agent self-configures its node), so the only cross
  * links are centre<->leaf — a zenoh star routes them; there is no leaf<->leaf. */
-static int run_launcher_shm_shm(const char *inproc_plugin, const char *shm_plugin,
+static int run_launcher_shm_shm(const char *agent_c,
+                                const char *inproc_plugin, const char *shm_plugin,
                                 const char *zenoh_plugin, int h1_zen, int h2_zen, const char *zrv,
                                 const char *initiator, const char *controller,
                                 const char *device, int frames, int period_us)
@@ -552,16 +557,16 @@ static int run_launcher_shm_shm(const char *inproc_plugin, const char *shm_plugi
     const uint32_t zf1 = h1_zen ? FLAG_ZENOH : 0u, zf2 = h2_zen ? FLAG_ZENOH : 0u;
     int zset = 0;
 
-    /* fork the two agents.  ctrl agent A = star CENTRE (LISTEN, needs zenoh if
+    /* launch the two agents.  ctrl agent A = star CENTRE (LISTEN, needs zenoh if
      * either of its hops is zenoh); dev agent B = leaf (CONNECT, zenoh if hop2). */
-    pid_t apid = fork();
-    if (apid < 0) { perror("fork ctrl agent"); return 1; }
-    if (apid == 0) _exit(fss_agent_run(&fss_model_cdylib, inproc_plugin, shm_plugin,
-                                       (h1_zen || h2_zen) ? zenoh_plugin : NULL, "listen", zrv, ctlc, frames, period_us));
-    pid_t bpid = fork();
-    if (bpid < 0) { perror("fork dev agent"); return 1; }
-    if (bpid == 0) _exit(fss_agent_run(&fss_model_cdylib, inproc_plugin, shm_plugin,
-                                       h2_zen ? zenoh_plugin : NULL, "connect", zrv, ctld, frames, period_us));
+    fss_born_with bwc = { inproc_plugin, shm_plugin, (h1_zen || h2_zen) ? zenoh_plugin : NULL,
+                          "listen", zrv, ctlc, frames, period_us };
+    pid_t apid = fss_launch_agent(agent_c, &bwc);
+    if (apid < 0) return 1;
+    fss_born_with bwd = { inproc_plugin, shm_plugin, h2_zen ? zenoh_plugin : NULL,
+                          "connect", zrv, ctld, frames, period_us };
+    pid_t bpid = fss_launch_agent(agent_c, &bwd);
+    if (bpid < 0) return 1;
 
     int rc = 1;
     inproc_lib ilib; shm_lib shm; shm_lib zen; int have_zen = 0;
@@ -670,6 +675,7 @@ int main(int argc, char *argv[])
     const char *framess    = opt_value(argc, argv, "--frames");
     const char *periodss   = opt_value(argc, argv, "--period-us");
     const char *inproc_cli = opt_value(argc, argv, "--inproc");
+    const char *agent_c    = opt_value(argc, argv, "--agent-c");   /* the fss-agent-c binary */
     int hop1_kind, hop2_kind;
     const char *hop1_plugin, *hop2_plugin;
     int frames = framess ? atoi(framess) : DEFAULT_FRAMES;
@@ -706,9 +712,11 @@ int main(int argc, char *argv[])
      * listens here, the others connect).  Unused for shm/inproc-only topologies. */
     char zrv[64]; snprintf(zrv, sizeof(zrv), "tcp/127.0.0.1:%d", 21000 + (int)((long)getpid() % 40000));
 
-    /* Any cross-process topology needs the shm control back-channel. */
-    if ((hop1_kind != K_INPROC || hop2_kind != K_INPROC) && !ctl_shm) {
-        fprintf(stderr, "[FAIL] agent_host: cross-process needs --shm <plugin> (control back-channel)\n"); return 2;
+    /* Any cross-process topology needs the shm control back-channel + a real agent
+     * binary to launch (the model lives in the agent, spawned by exec). */
+    if (hop1_kind != K_INPROC || hop2_kind != K_INPROC) {
+        if (!ctl_shm) { fprintf(stderr, "[FAIL] agent_host: cross-process needs --shm <plugin> (control back-channel)\n"); return 2; }
+        if (!agent_c) { fprintf(stderr, "[FAIL] agent_host: cross-process needs --agent-c <binary> (the agent to launch)\n"); return 2; }
     }
 
     /* Dispatch by PROCESS-GROUP shape (an inproc hop keeps its two nodes co-located;
@@ -716,15 +724,15 @@ int main(int argc, char *argv[])
      * others are agents.  Three shapes cover all nine hop combinations. */
     /* {init,ctrl}{dev}: device is one agent, hop2 crosses. */
     if (hop1_kind == K_INPROC && hop2_kind != K_INPROC)
-        return run_launcher_inproc_shm(ctor, ctl_shm, zen, h2_zen, zrv,
+        return run_launcher_inproc_shm(agent_c, ctor, ctl_shm, zen, h2_zen, zrv,
                                        initiator, controller, device, frames, period_us);
     /* {init}{ctrl,dev}: ctrl+dev one agent, hop1 crosses. */
     if (hop1_kind != K_INPROC && hop2_kind == K_INPROC)
-        return run_launcher_shm_inproc(ctor, ctl_shm, zen, h1_zen, zrv,
+        return run_launcher_shm_inproc(agent_c, ctor, ctl_shm, zen, h1_zen, zrv,
                                        initiator, controller, device, frames, period_us);
     /* {init}{ctrl}{dev}: two agents, both hops cross, ctrl<->dev brokered. */
     if (hop1_kind != K_INPROC && hop2_kind != K_INPROC)
-        return run_launcher_shm_shm(ctor, ctl_shm, zen, h1_zen, h2_zen, zrv,
+        return run_launcher_shm_shm(agent_c, ctor, ctl_shm, zen, h1_zen, h2_zen, zrv,
                                     initiator, controller, device, frames, period_us);
 
     /* The launcher builds the whole-federation plan.  init -> ctrl -> dev, with
