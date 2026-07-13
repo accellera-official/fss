@@ -646,9 +646,47 @@ yet exists to carry it, is this launch: the launcher passes the agent, by
 process inheritance (argv, environment, an inherited descriptor), just which
 topology transport to load and one locator to phone home to. Everything after
 that first connection is over the ABIs. This works cleanly while the remote is a
-plugin an agent can load: an FMU is packaged this way, and the transports are
-ours to write. A standalone simulator carrying its own transport (QEMU, say) is
-the harder case, and is left for later; the aim here is to walk before running.
+model an agent can load. A standalone simulator carrying its own transport (QEMU,
+say) is the harder case, and is left for later; the aim here is to walk before
+running.
+
+% =====================================================================
+% WORKING NOTE (2026-07-13): what is standard here, and what is deliberately
+% NOT. Surfaced restructuring the PoC so it displays the model rather than
+% merely passing. Three distinctions to fold into the ABI section once settled:
+%
+%  (1) STANDARD: the transport-plugin DLL ABI. An agent must be able to load a
+%      transport it was not compiled against, so that transports can be added
+%      without recompiling agents. That requires a fixed interface a transport
+%      .so/.dylib presents: the factory symbols (fss_transport_create/destroy)
+%      plus the vtable (open/close/get_endpoint/bind/send_to) in transport_abi.h.
+%      The PoC currently LEAKS one operation outside this (a per-transport
+%      set_sink symbol the agent dlsym's, with a K_INPROC/K_SHM/K_ZENOH enum);
+%      the receive-side wiring must instead go through the normative
+%      open("name@inbound-endpoint") form (or set_sink promoted into the vtable),
+%      so the agent holds NO transport-specific knowledge. This IS the
+%      transport-plugin ABI the topology section calls for.
+%
+%  (2) NOT STANDARD: placement and launch. How a process is brought into being
+%      (fork, exec, ssh, a scheduler, a container runtime) and how the born-with
+%      facts reach the agent (argv, environment, an inherited descriptor) are the
+%      launcher's own affair. FSS fixes only WHAT must arrive (which transport to
+%      load, the home locator, the model to host), not HOW. Any placement or
+%      launch mechanism is conformant so long as it delivers those facts.
+%
+%  (3) STANDARD, but language-specific: the AGENT init ABI. The agent is the
+%      loadable unit, one per language (it loads its model as that language
+%      demands: dlopen an FMU, embed CPython for a .py, link a cdylib for
+%      C/SystemC/Rust). The entry point by which a launcher hands an agent its
+%      born-with facts must be fixed PER LANGUAGE (a C entry symbol, a Python
+%      convention, ...), so that any launcher can start any conforming agent of
+%      that language. The generic agent CORE behind those entry points is shared.
+%
+% Also corrected above: dropped "an FMU is packaged this way" as the easy case.
+% It is not: the bare .fmu exports only fmi3* symbols and carries no FSS artefact
+% ABI, endpoints, clock, or protocol; a per-role wrapper supplies all of that.
+% The clean cases are cdylib (C/SystemC/Rust) and the parameterised Python loader.
+% =====================================================================
 
 % =====================================================================
 % WORKING NOTE (2026-07-12): open problem surfaced reviewing the transport
