@@ -12,3 +12,6 @@ target_link_libraries(fss-orchestrator INTERFACE fss-abi fss-control-protocol fs
 if(TARGET fss-sim-id)
     target_link_libraries(fss-orchestrator INTERFACE fss-sim-id)
 endif()
+if(TARGET fss-control-id)
+    target_link_libraries(fss-orchestrator INTERFACE fss-control-id)
+endif()

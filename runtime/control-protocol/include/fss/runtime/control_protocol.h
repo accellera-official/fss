@@ -9,24 +9,20 @@
 /*
  * fss/runtime/control_protocol.h — the orchestrator<->agent control language.
  *
- *  ============================  NON-NORMATIVE  ============================
- *  This is NOT an FSS standard carrier and NOT part of any FSS ABI.  It is
- *  the PRIVATE instruction vocabulary a particular orchestrator/agent pair
- *  agree on to realise a topology: which nodes to construct, which channels
- *  to serve/attach, when to arm and tear down.  The FSS standard fixes WHAT
- *  a federation looks like (endpoints, carriers, transports); HOW an
- *  orchestrator drives agents to build one is deployment business.  A
- *  different runtime may use a completely different control language.  The
- *  carrier that ferries these instructions deliberately carries meta_ptr =
- *  NULL (zero atoms): it is a raw byte pipe, not a described FSS carrier.
- *  ========================================================================
+ * The instruction rides the standard, self-describing `control::instr` carrier
+ * (core_protocols/control/, id FSS_CONTROL_ID): a normative FSS carrier with
+ * meta, consumed like any other (id-recognise or meta-resolve).  What stays the
+ * runtime's own affair (NON-NORMATIVE) is the instruction VOCABULARY below — the
+ * opcodes and the order an orchestrator drives them in; a different runtime may
+ * use a different vocabulary over the same standard carrier machinery.
  *
- * The instruction rides a round-trip channel: the orchestrator sends an
- * fss_ctrl_instr in a carrier's data region, the agent interprets it and
- * writes `status` back in place, and the round-trip returns the mutated
- * struct.  It is capped at 256 B (the shm round-trip slot); a long dll path
- * must fit arg1 (FLAGGED: real deployments need a larger control MTU or
- * fragmentation).
+ * The instruction is round-trip: the orchestrator sends a filled fss_ctrl_instr
+ * in the carrier's data region, the agent interprets it and writes `status` back
+ * in place (control::Status is mutable_by:'target'), and the round-trip returns
+ * the mutated struct.  v0.1 carries every field inline, so the data region is
+ * the flat struct below; the payload therefore fits the control transport's slot
+ * (the reference shm slot is 256 B — a transport property, chosen via the
+ * breadcrumb, not a property of this protocol).
  */
 #ifndef FSS_RUNTIME_CONTROL_PROTOCOL_H
 #define FSS_RUNTIME_CONTROL_PROTOCOL_H
@@ -36,11 +32,6 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-/* The carrier id the control instruction rides under.  A made-up private id
- * (NOT registered in any FSS carrier registry); the carrier's meta_ptr is
- * NULL, so nothing walks it as a described FSS carrier. */
-#define FSS_CTRL_CARRIER_ID 0xC0FFEE01u
 
 /* Opcodes.  Each is interpreted by the agent against its own state; the
  * orchestrator holds the plan and drives the sequence. */

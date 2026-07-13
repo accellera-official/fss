@@ -13,6 +13,7 @@
 #include "fss/runtime/orchestrator.h"
 #include "fss/runtime/control_protocol.h"
 #include "fss/core_protocols/sim.h"        /* FSS_SIM_ID/META */
+#include "fss/core_protocols/control.h" /* FSS_CONTROL_ID/META */
 #include "fss/c/meta.h"                     /* fss_meta_find (config reply offsets) */
 
 #include <dlfcn.h>
@@ -166,7 +167,8 @@ int fss_ctrl_send(fss_endpoint_t *cep, uint32_t op, uint32_t rt, uint32_t flags,
     if (a1) snprintf(in.arg1, sizeof(in.arg1), "%s", a1);
     if (a2) snprintf(in.arg2, sizeof(in.arg2), "%s", a2);
     fss_carrier_t c; memset(&c, 0, sizeof(c));
-    c.id = FSS_CTRL_CARRIER_ID; c.data_ptr = &in; c.data_size = sizeof(in);
+    c.id = FSS_CONTROL_ID; c.data_ptr = &in; c.data_size = sizeof(in);
+    c.meta_ptr = (void *)FSS_CONTROL_META; c.meta_size = FSS_CONTROL_META_LEN;
     if (cep->send(cep->send_ctx, &c) != FSS_SEND_OK) return -1;
     return (int)in.status;
 }
