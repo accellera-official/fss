@@ -150,7 +150,13 @@ int fss_config_responder(void *self, fss_carrier_t *c)
     return FSS_SEND_OK;
 }
 
-/* ── control driver + orchestrator's half of a cross edge ─────────────────── */
+/* ── control driver ─────────────────────────────────────────────────────────
+ * Round-trip one control instruction to a remote agent: the agent interprets it
+ * and writes status back in place, which the round-trip channel returns.  (An
+ * in-proc agent is driven by a direct fss_agent_ctrl call, in engine.c — the
+ * kind-aware channel building both an orchestrator and an agent need lives in
+ * fss_chan_* above, so a cross edge is now served/attached inside whichever
+ * agent owns its endpoint, not by the orchestrator directly.) */
 int fss_ctrl_send(fss_endpoint_t *cep, uint32_t op, uint32_t rt, uint32_t flags,
                   const char *a0, const char *a1, const char *a2)
 {
@@ -163,26 +169,4 @@ int fss_ctrl_send(fss_endpoint_t *cep, uint32_t op, uint32_t rt, uint32_t flags,
     c.id = FSS_CTRL_CARRIER_ID; c.data_ptr = &in; c.data_size = sizeof(in);
     if (cep->send(cep->send_ctx, &c) != FSS_SEND_OK) return -1;
     return (int)in.status;
-}
-
-fss_transport_t *fss_orch_server(fss_chan_lib *lib, int zenoh, int rt, const char *name,
-                                 const char *role, const char *zrv, fss_endpoint_t *sink)
-{
-    char cfg[256]; fss_chan_server_cfg(zenoh, rt, name, role, zrv, cfg, sizeof(cfg));
-    fss_transport_t *t = fss_chan_create_retry(lib, cfg);
-    if (t) t->set_sink(t->self, sink);
-    return t;
-}
-fss_transport_t *fss_orch_client(fss_chan_lib *lib, int zenoh, int rt, const char *name,
-                                 const char *role, const char *zrv, int *settled,
-                                 fss_endpoint_t *local, const char *ep)
-{
-    if (!local) return NULL;
-    char cfg[256]; fss_chan_client_cfg(zenoh, rt, name, role, zrv, cfg, sizeof(cfg));
-    fss_transport_t *t = fss_chan_create_retry(lib, cfg);
-    if (!t) return NULL;
-    if (zenoh && settled && !*settled) { fss_msleep(1000); *settled = 1; }
-    char loc[128]; fss_chan_bind_loc(zenoh, name, ep, loc, sizeof(loc));
-    if (t->bind(t->self, local, loc) != FSS_SEND_OK) return NULL;
-    return t;
 }

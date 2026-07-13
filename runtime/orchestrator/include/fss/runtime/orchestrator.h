@@ -20,17 +20,20 @@
  *      zenoh).  The agent constructs on inproc and channels on shm/zenoh; the
  *      orchestrator builds its own half of each cross edge.
  *
- *   2. Orchestrator scaffolding (the launcher's taps, NOT artefact endpoints):
- *      the frame-count oracle, the federation-status latch, the config
- *      responder, the sim arming primitive, and the drivers that push control
- *      instructions to an agent (ctrl_send) and build the orchestrator's half
- *      of a cross channel (orch_server / orch_client).  In the theory these
- *      belong to the orchestrator; FLAGGED as a model seam where the taps sit
- *      on the agent because it owns the process.
+ *   2. Orchestrator / harness instruments (legitimately NOT artefact
+ *      endpoints): the federation-status latch (the orchestrator observing the
+ *      standard sim-status protocol — ready/done — which is its job), the
+ *      delivery counter (installed by whichever agent hosts the sink, since
+ *      only that process sees the data wire; language-agnostic, so it does not
+ *      depend on every artefact forwarding STOPPED), the config responder (the
+ *      runtime supplying a node's config, resolving the reply fields by walking
+ *      the carrier's own meta — no hard-coded offsets), the sim arming
+ *      primitive, and the control drivers (ctrl_send + the kind-aware
+ *      orch_server / orch_client channel builders).
  *
- * As the restructure proceeds (agent-core, collapsed launcher) the agent-only
- * plumbing and the orchestrator-only scaffolding will resettle; today they
- * share this one transitional component so every cell stays green.
+ * The agent uses the plumbing (group 1) to build its own channels; the engine
+ * (engine.c) uses the instruments (group 2) plus the drivers.  Both share this
+ * one component.
  */
 #ifndef FSS_RUNTIME_ORCHESTRATOR_H
 #define FSS_RUNTIME_ORCHESTRATOR_H
@@ -80,9 +83,10 @@ void fss_chan_client_cfg(int zenoh, int rt, const char *name,
                          const char *role, const char *zrv, char *out, size_t n);
 void fss_chan_bind_loc(int zenoh, const char *name, const char *ep, char *out, size_t n);
 
-/* ── orchestrator taps (NOT artefact endpoints — a model seam, FLAGGED) ──────
- * The frame-count oracle: an endpoint whose receive forwards to an inner sink
- * and increments a counter, so the launcher can measure delivery. */
+/* ── orchestrator / harness instruments (legitimately not artefact endpoints) ─
+ * The delivery counter: an endpoint whose receive forwards to an inner sink and
+ * increments a counter, installed by whichever agent hosts the sink so the run
+ * can measure delivery on the wire (language-agnostic). */
 typedef struct { fss_endpoint_t *inner; volatile int *count; } fss_counting_ctx;
 int  fss_counting_receive(void *self, fss_carrier_t *c);
 int  fss_wait_for_count(volatile int *count, int target, int timeout_ms);
@@ -100,20 +104,12 @@ void fss_build_config_json(int frames, int period_us, char *out, size_t n);
 /* The config responder: answers a config pull in place (self = the JSON). */
 int  fss_config_responder(void *self, fss_carrier_t *c);
 
-/* Send one control instruction to an agent, round-trip; returns the agent's
- * status (or -1 on transport failure). */
+/* Send one control instruction to a remote agent, round-trip; returns the
+ * agent's status (or -1 on transport failure).  A cross edge is served/attached
+ * inside whichever agent owns its endpoint (OP_SERVER / OP_CLIENT), so the
+ * orchestrator drives agents and never builds a channel itself. */
 int  fss_ctrl_send(fss_endpoint_t *cep, uint32_t op, uint32_t rt, uint32_t flags,
                    const char *a0, const char *a1, const char *a2);
-
-/* The orchestrator's half of a cross edge (kind-aware).  server: create + wire
- * the given sink; client: attach + bind to name/ep.  role/zrv/settled are used
- * for zenoh only (the client's one-shot settle lets the shared session
- * rendezvous before the first cross-session bind). */
-fss_transport_t *fss_orch_server(fss_chan_lib *lib, int zenoh, int rt, const char *name,
-                                 const char *role, const char *zrv, fss_endpoint_t *sink);
-fss_transport_t *fss_orch_client(fss_chan_lib *lib, int zenoh, int rt, const char *name,
-                                 const char *role, const char *zrv, int *settled,
-                                 fss_endpoint_t *local, const char *ep);
 
 /* Small sleep helper (ms). */
 void fss_msleep(long ms);
