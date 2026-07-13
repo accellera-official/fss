@@ -1,0 +1,177 @@
+/*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
+ * orchestrator.c — reference implementation of the ring-3 orchestrator
+ * scaffolding + shared transport plumbing (see orchestrator.h).  NON-NORMATIVE.
+ */
+#include "fss/runtime/orchestrator.h"
+#include "fss/runtime/control_protocol.h"
+#include "fss/core_protocols/sim.h"        /* FSS_SIM_ID/META */
+
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+void fss_msleep(long ms) { struct timespec ts = { ms/1000, (ms%1000)*1000000L }; nanosleep(&ts, NULL); }
+
+/* ── transport plugin loading ─────────────────────────────────────────────── */
+int fss_load_inproc(const char *plugin, fss_inproc_lib *lib)
+{
+    memset(lib, 0, sizeof(*lib));
+    lib->dl = dlopen(plugin, RTLD_NOW | RTLD_LOCAL);
+    if (!lib->dl) { fprintf(stderr, "[FAIL] dlopen %s: %s\n", plugin, dlerror()); return 1; }
+    lib->create  = (fss_create_fn_t) dlsym(lib->dl, "fss_transport_create");
+    lib->destroy = (fss_destroy_fn_t)dlsym(lib->dl, "fss_transport_destroy");
+    if (!lib->create || !lib->destroy) { fprintf(stderr, "[FAIL] dlsym factory: %s\n", dlerror()); return 1; }
+    return 0;
+}
+
+/* Only the standard factory symbols are resolved: the inbound sink is installed
+ * through the transport's own vtable slot (t->set_sink), so the runtime knows
+ * no per-transport symbol name and no transport-kind enum.  New transport = new
+ * plugin, zero recompile. */
+int fss_load_channel(const char *plugin, fss_chan_lib *lib)
+{
+    memset(lib, 0, sizeof(*lib));
+    lib->dl = dlopen(plugin, RTLD_NOW | RTLD_LOCAL);
+    if (!lib->dl) { fprintf(stderr, "[FAIL] dlopen %s: %s\n", plugin, dlerror()); return 1; }
+    lib->create  = (fss_create_fn_t) dlsym(lib->dl, "fss_transport_create");
+    lib->destroy = (fss_destroy_fn_t)dlsym(lib->dl, "fss_transport_destroy");
+    if (!lib->create || !lib->destroy) {
+        fprintf(stderr, "[FAIL] dlsym channel factory: %s\n", dlerror()); return 1;
+    }
+    return 0;
+}
+
+fss_transport_t *fss_chan_create_retry(fss_chan_lib *lib, const char *cfg)
+{
+    fss_transport_t *t = NULL;
+    for (int i = 0; i < 400 && !t; i++) { t = lib->create(cfg); if (!t) fss_msleep(5); }
+    return t;
+}
+
+/* ── kind-aware channel wiring (shm OR zenoh) ─────────────────────────────────
+ * For zenoh the SERVER and CLIENT configs are identical (both keyed views); shm
+ * distinguishes create/attach. */
+void fss_chan_server_cfg(int zenoh, int rt, const char *name,
+                         const char *role, const char *zrv, char *out, size_t n)
+{
+    if (!zenoh) snprintf(out, n, "%s:%s", rt ? "create-rr" : "create", name);
+    else        snprintf(out, n, "key=%s;%s%s=%s", name, rt ? "" : "pubsub;", role, zrv);
+}
+void fss_chan_client_cfg(int zenoh, int rt, const char *name,
+                         const char *role, const char *zrv, char *out, size_t n)
+{
+    if (!zenoh) snprintf(out, n, "%s:%s", rt ? "attach-rr" : "attach", name);
+    else        snprintf(out, n, "key=%s;%s%s=%s", name, rt ? "" : "pubsub;", role, zrv);
+}
+void fss_chan_bind_loc(int zenoh, const char *name, const char *ep, char *out, size_t n)
+{
+    if (!zenoh) snprintf(out, n, "%s/%s", name, ep);
+    else        snprintf(out, n, "%s", name);
+}
+
+/* ── orchestrator taps (NOT artefact endpoints) ─────────────────────────────── */
+int fss_counting_receive(void *self, fss_carrier_t *c)
+{
+    fss_counting_ctx *cs = (fss_counting_ctx *)self;
+    int rc = (cs->inner && cs->inner->receive)
+                 ? cs->inner->receive(cs->inner->self, c) : FSS_SEND_NO_RECEIVER;
+    if (rc == FSS_SEND_OK) (*cs->count)++;
+    return rc;
+}
+int fss_wait_for_count(volatile int *count, int target, int timeout_ms)
+{
+    for (int waited = 0; waited < timeout_ms; waited += 5) {
+        if (*count >= target) return 1;
+        fss_msleep(5);
+    }
+    return *count >= target;
+}
+void fss_local_sim(fss_endpoint_t *sim, uint32_t code)
+{
+    if (!sim || !sim->receive) return;
+    uint8_t b[4]; memcpy(b, &code, 4);
+    fss_carrier_t c; memset(&c, 0, sizeof(c));
+    c.id = FSS_SIM_ID; c.data_ptr = b; c.data_size = sizeof(b);
+    c.meta_ptr = (void *)FSS_SIM_META; c.meta_size = FSS_SIM_META_LEN;
+    sim->receive(sim->self, &c);
+}
+int fss_fed_status_receive(void *self, fss_carrier_t *c)
+{
+    fss_fed_status *f = (fss_fed_status *)self;
+    if (!f || !c || c->id != FSS_SIM_ID || !c->data_ptr) return FSS_SEND_NO_RECEIVER;
+    uint32_t code = 0; memcpy(&code, c->data_ptr, sizeof(code) <= c->data_size ? sizeof(code) : c->data_size);
+    if      (code == FSS_SIM_ELABORATED) f->ready = 1;
+    else if (code == FSS_SIM_STOPPED)    f->done  = 1;
+    return FSS_SEND_OK;
+}
+int fss_wait_for_flag(volatile int *flag, int timeout_ms)
+{
+    for (int waited = 0; waited < timeout_ms; waited += 5) {
+        if (*flag) return 1;
+        fss_msleep(5);
+    }
+    return *flag;
+}
+void fss_build_config_json(int frames, int period_us, char *out, size_t n)
+{
+    if (period_us > 0) snprintf(out, n, "{\"frames\":%d,\"period_us\":%d}", frames, period_us);
+    else               snprintf(out, n, "{\"frames\":%d}", frames);
+}
+int fss_config_responder(void *self, fss_carrier_t *c)
+{
+    const char *json = (const char *)self;
+    if (!c || !c->data_ptr || c->data_size < 60 || !json) return FSS_SEND_NO_RECEIVER;
+    uint8_t *base = (uint8_t *)c->data_ptr;
+    size_t len = strlen(json);
+    if (len > 39) len = 39;
+    memset(base + 16, 0, 40); memcpy(base + 16, json, len);
+    uint32_t ok = 0; memcpy(base + 56, &ok, sizeof(ok));
+    return FSS_SEND_OK;
+}
+
+/* ── control driver + orchestrator's half of a cross edge ─────────────────── */
+int fss_ctrl_send(fss_endpoint_t *cep, uint32_t op, uint32_t rt, uint32_t flags,
+                  const char *a0, const char *a1, const char *a2)
+{
+    fss_ctrl_instr in; memset(&in, 0, sizeof(in));
+    in.op = op; in.roundtrip = rt; in.flags = flags;
+    if (a0) snprintf(in.arg0, sizeof(in.arg0), "%s", a0);
+    if (a1) snprintf(in.arg1, sizeof(in.arg1), "%s", a1);
+    if (a2) snprintf(in.arg2, sizeof(in.arg2), "%s", a2);
+    fss_carrier_t c; memset(&c, 0, sizeof(c));
+    c.id = FSS_CTRL_CARRIER_ID; c.data_ptr = &in; c.data_size = sizeof(in);
+    if (cep->send(cep->send_ctx, &c) != FSS_SEND_OK) return -1;
+    return (int)in.status;
+}
+
+fss_transport_t *fss_orch_server(fss_chan_lib *lib, int zenoh, int rt, const char *name,
+                                 const char *role, const char *zrv, fss_endpoint_t *sink)
+{
+    char cfg[256]; fss_chan_server_cfg(zenoh, rt, name, role, zrv, cfg, sizeof(cfg));
+    fss_transport_t *t = fss_chan_create_retry(lib, cfg);
+    if (t) t->set_sink(t->self, sink);
+    return t;
+}
+fss_transport_t *fss_orch_client(fss_chan_lib *lib, int zenoh, int rt, const char *name,
+                                 const char *role, const char *zrv, int *settled,
+                                 fss_endpoint_t *local, const char *ep)
+{
+    if (!local) return NULL;
+    char cfg[256]; fss_chan_client_cfg(zenoh, rt, name, role, zrv, cfg, sizeof(cfg));
+    fss_transport_t *t = fss_chan_create_retry(lib, cfg);
+    if (!t) return NULL;
+    if (zenoh && settled && !*settled) { fss_msleep(1000); *settled = 1; }
+    char loc[128]; fss_chan_bind_loc(zenoh, name, ep, loc, sizeof(loc));
+    if (t->bind(t->self, local, loc) != FSS_SEND_OK) return NULL;
+    return t;
+}

@@ -14,3 +14,4 @@
 # fss-lang-c-meta convention), not shipped as a shared library.
 
 add_subdirectory(control-protocol)
+add_subdirectory(orchestrator)

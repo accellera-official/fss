@@ -40,8 +40,8 @@
  *   --initiator <p> --controller <p> --device <p> [--frames N] [--period-us U]
  */
 #include "fss/transport_abi.h"
+#include "fss/runtime/orchestrator.h"      /* shared plumbing + orchestrator taps */
 #include "fss/core_protocols/sim.h"        /* FSS_SIM_ID/META, FSS_SIM_ROUND_TRIP */
-#include "fss/core_protocols/config.h"     /* FSS_CONFIG_ROUND_TRIP */
 #include "fss/core_protocols/time_sync.h"  /* FSS_TIME_ROUND_TRIP */
 #include "fss/known_carriers/tlm_id.h"     /* FSS_TLM_ROUND_TRIP (hop1 data) */
 #include "fss/known_carriers/can_id.h"     /* FSS_CAN_ROUND_TRIP (hop2 data) */
@@ -57,17 +57,35 @@
 
 #define DEFAULT_FRAMES 16
 #define DEFAULT_PERIOD_US 0
-#define SIM_BOUND      0u
-#define SIM_ELABORATED 1u
-#define SIM_STARTED    2u
-#define SIM_STOPPED    5u
+/* sim codes + sleep + the shared plumbing/tap names come from orchestrator.h;
+ * keep terse local aliases so the launcher/agent bodies read unchanged. */
+#define SIM_BOUND      FSS_SIM_BOUND
+#define SIM_ELABORATED FSS_SIM_ELABORATED
+#define SIM_STARTED    FSS_SIM_STARTED
+#define SIM_STOPPED    FSS_SIM_STOPPED
+#define msleep              fss_msleep
+#define local_sim           fss_local_sim
+#define build_config_json   fss_build_config_json
+#define config_responder    fss_config_responder
+#define counting_receive    fss_counting_receive
+#define wait_for_count      fss_wait_for_count
+#define wait_for_flag       fss_wait_for_flag
+#define ctrl_send           fss_ctrl_send
+#define orch_server         fss_orch_server
+#define orch_client         fss_orch_client
+#define chan_server_cfg     fss_chan_server_cfg
+#define chan_client_cfg     fss_chan_client_cfg
+#define chan_bind_loc       fss_chan_bind_loc
+#define shm_create_retry    fss_chan_create_retry
+#define load_channel        fss_load_channel
+#define load_inproc         fss_load_inproc
+typedef fss_counting_ctx counting_ctx;
+typedef fss_fed_status   fed_status;
+typedef fss_inproc_lib   inproc_lib;
+typedef fss_chan_lib     shm_lib;
+#define fed_status_receive  fss_fed_status_receive
 
 enum { K_INPROC, K_SHM, K_ZENOH };
-
-typedef fss_transport_t *(*create_fn_t)(const char *);
-typedef void             (*destroy_fn_t)(fss_transport_t *);
-
-static void msleep(long ms) { struct timespec ts = { ms/1000, (ms%1000)*1000000L }; nanosleep(&ts, NULL); }
 
 static int kind_of(const char *k)
 {
@@ -96,79 +114,6 @@ static int parse_hop(const char *s, int *kind, const char **plugin)
     return *kind >= 0;
 }
 
-/* ─── the agent's construction transport (in-proc) ────────────────────────── */
-typedef struct {
-    void        *dl;
-    create_fn_t  create;
-    destroy_fn_t destroy;
-} inproc_lib;
-
-static int load_inproc(const char *plugin, inproc_lib *lib)
-{
-    memset(lib, 0, sizeof(*lib));
-    lib->dl = dlopen(plugin, RTLD_NOW | RTLD_LOCAL);
-    if (!lib->dl) { fprintf(stderr, "[FAIL] dlopen %s: %s\n", plugin, dlerror()); return 1; }
-    lib->create  = (create_fn_t) dlsym(lib->dl, "fss_transport_create");
-    lib->destroy = (destroy_fn_t)dlsym(lib->dl, "fss_transport_destroy");
-    if (!lib->create || !lib->destroy) { fprintf(stderr, "[FAIL] dlsym factory: %s\n", dlerror()); return 1; }
-    return 0;
-}
-
-/* ─── the born-with (back-channel) transport: shm for an on-host agent ────────
- * The agent is spawned with ONE transport to talk back to the orchestrator.  For
- * a forked on-host agent that transport is shm; the launcher would pick zenoh for
- * a remote agent, or direct in-proc for a co-hosted one.  Choosing the transport
- * IS choosing the launch mode. */
-typedef struct { void *dl; create_fn_t create; destroy_fn_t destroy; } shm_lib;
-
-/* Load a cross-process CHANNEL transport (shm or zenoh).  Only the standard
- * factory symbols are resolved: the inbound sink is installed through the
- * transport's own vtable slot (t->set_sink, transport_abi.h), so the agent
- * knows no per-transport symbol name and no transport-kind enum.  New transport
- * = new plugin, zero agent recompile. */
-static int load_channel(const char *plugin, shm_lib *lib)
-{
-    memset(lib, 0, sizeof(*lib));
-    lib->dl = dlopen(plugin, RTLD_NOW | RTLD_LOCAL);
-    if (!lib->dl) { fprintf(stderr, "[FAIL] dlopen %s: %s\n", plugin, dlerror()); return 1; }
-    lib->create   = (create_fn_t) dlsym(lib->dl, "fss_transport_create");
-    lib->destroy  = (destroy_fn_t)dlsym(lib->dl, "fss_transport_destroy");
-    if (!lib->create || !lib->destroy) {
-        fprintf(stderr, "[FAIL] dlsym channel factory: %s\n", dlerror()); return 1;
-    }
-    return 0;
-}
-static fss_transport_t *shm_create_retry(shm_lib *lib, const char *cfg)
-{
-    fss_transport_t *t = NULL;
-    for (int i = 0; i < 400 && !t; i++) { t = lib->create(cfg); if (!t) msleep(5); }
-    return t;
-}
-
-/* ─── kind-aware channel wiring (shm OR zenoh) ────────────────────────────────
- * A channel is either shm (a named local segment: create/attach + "name/ep"
- * locator) or zenoh (a keyed view on the process's shared session: a config
- * carrying the key, the pubsub/round-trip shape, and the process rendezvous role
- * + endpoint; the bind locator is the bare key).  For zenoh the SERVER and CLIENT
- * configs are identical (both are keyed views); shm distinguishes create/attach. */
-static void chan_server_cfg(int zenoh, int rt, const char *name,
-                            const char *role, const char *zrv, char *out, size_t n)
-{
-    if (!zenoh) snprintf(out, n, "%s:%s", rt ? "create-rr" : "create", name);
-    else        snprintf(out, n, "key=%s;%s%s=%s", name, rt ? "" : "pubsub;", role, zrv);
-}
-static void chan_client_cfg(int zenoh, int rt, const char *name,
-                            const char *role, const char *zrv, char *out, size_t n)
-{
-    if (!zenoh) snprintf(out, n, "%s:%s", rt ? "attach-rr" : "attach", name);
-    else        snprintf(out, n, "key=%s;%s%s=%s", name, rt ? "" : "pubsub;", role, zrv);
-}
-static void chan_bind_loc(int zenoh, const char *name, const char *ep, char *out, size_t n)
-{
-    if (!zenoh) snprintf(out, n, "%s/%s", name, ep);
-    else        snprintf(out, n, "%s", name);
-}
-
 /* ─── the control path: the "language" the orchestrator drives the agent with ──
  * NOT a standardised FSS carrier — the message form is the topology transport's
  * private business (per the paper).  Lifted to runtime/control-protocol (see the
@@ -184,71 +129,9 @@ enum {
 enum { FLAG_COUNT = FSS_CFLAG_COUNT, FLAG_OPTIONAL = FSS_CFLAG_OPTIONAL, FLAG_ZENOH = FSS_CFLAG_ZENOH };
 typedef fss_ctrl_instr ctrl_instr;
 
-/* ─── orchestrator scaffolding (NOT artefact endpoints) ───────────────────────
- * The frame-count oracle, the federation-status latch, and the config responder
- * are the LAUNCHER's measurement/config taps, not part of any artefact.  In the
- * theory these belong to the orchestrator, not the agent; here the agent installs
- * them because it owns the process.  FLAGGED as a model seam to resolve. */
-typedef struct { fss_endpoint_t *inner; volatile int *count; } counting_ctx;
-static int counting_receive(void *self, fss_carrier_t *c)
-{
-    counting_ctx *cs = (counting_ctx *)self;
-    int rc = (cs->inner && cs->inner->receive)
-                 ? cs->inner->receive(cs->inner->self, c) : FSS_SEND_NO_RECEIVER;
-    if (rc == FSS_SEND_OK) (*cs->count)++;
-    return rc;
-}
-static int wait_for_count(volatile int *count, int target, int timeout_ms)
-{
-    for (int waited = 0; waited < timeout_ms; waited += 5) {
-        if (*count >= target) return 1;
-        msleep(5);
-    }
-    return *count >= target;
-}
-static void local_sim(fss_endpoint_t *sim, uint32_t code)
-{
-    if (!sim || !sim->receive) return;
-    uint8_t b[4]; memcpy(b, &code, 4);
-    fss_carrier_t c; memset(&c, 0, sizeof(c));
-    c.id = FSS_SIM_ID; c.data_ptr = b; c.data_size = sizeof(b);
-    c.meta_ptr = (void *)FSS_SIM_META; c.meta_size = FSS_SIM_META_LEN;
-    sim->receive(sim->self, &c);
-}
-typedef struct { volatile int ready; volatile int done; } fed_status;
-static int fed_status_receive(void *self, fss_carrier_t *c)
-{
-    fed_status *f = (fed_status *)self;
-    if (!f || !c || c->id != FSS_SIM_ID || !c->data_ptr) return FSS_SEND_NO_RECEIVER;
-    uint32_t code = 0; memcpy(&code, c->data_ptr, sizeof(code) <= c->data_size ? sizeof(code) : c->data_size);
-    if      (code == SIM_ELABORATED) f->ready = 1;
-    else if (code == SIM_STOPPED)    f->done  = 1;
-    return FSS_SEND_OK;
-}
-static int wait_for_flag(volatile int *flag, int timeout_ms)
-{
-    for (int waited = 0; waited < timeout_ms; waited += 5) {
-        if (*flag) return 1;
-        msleep(5);
-    }
-    return *flag;
-}
-static void build_config_json(int frames, int period_us, char *out, size_t n)
-{
-    if (period_us > 0) snprintf(out, n, "{\"frames\":%d,\"period_us\":%d}", frames, period_us);
-    else               snprintf(out, n, "{\"frames\":%d}", frames);
-}
-static int config_responder(void *self, fss_carrier_t *c)
-{
-    const char *json = (const char *)self;
-    if (!c || !c->data_ptr || c->data_size < 60 || !json) return FSS_SEND_NO_RECEIVER;
-    uint8_t *base = (uint8_t *)c->data_ptr;
-    size_t len = strlen(json);
-    if (len > 39) len = 39;
-    memset(base + 16, 0, 40); memcpy(base + 16, json, len);
-    uint32_t ok = 0; memcpy(base + 56, &ok, sizeof(ok));
-    return FSS_SEND_OK;
-}
+/* The orchestrator scaffolding (frame-count oracle, federation-status latch,
+ * config responder, sim arming, control drivers) lives in runtime/orchestrator
+ * (see the model-seam note there); this file reaches it via the aliases above. */
 
 /* ─── the PLAN (the launcher-private "language") ──────────────────────────────
  * A node to construct locally, and edges to wire.  An in-process edge is an
@@ -568,47 +451,8 @@ static int fss_agent_run(const char *inproc_plugin, const char *shm_plugin,
     return ok ? 0 : 1;
 }
 
-/* Send one control instruction, round-trip; returns the agent's status (or -1 on
- * transport failure). */
-static int ctrl_send(fss_endpoint_t *cep, uint32_t op, uint32_t rt, uint32_t flags,
-                     const char *a0, const char *a1, const char *a2)
-{
-    ctrl_instr in; memset(&in, 0, sizeof(in));
-    in.op = op; in.roundtrip = rt; in.flags = flags;
-    if (a0) snprintf(in.arg0, sizeof(in.arg0), "%s", a0);
-    if (a1) snprintf(in.arg1, sizeof(in.arg1), "%s", a1);
-    if (a2) snprintf(in.arg2, sizeof(in.arg2), "%s", a2);
-    fss_carrier_t c; memset(&c, 0, sizeof(c));
-    c.id = CTRL_CARRIER_ID; c.data_ptr = &in; c.data_size = sizeof(in);
-    if (cep->send(cep->send_ctx, &c) != FSS_SEND_OK) return -1;
-    return (int)in.status;
-}
-
-/* Orchestrator-side channel helpers (its half of each cross edge), kind-aware.
- * `lib` is the shm or zenoh channel lib; role/zrv are used for zenoh only; the
- * client's one-shot 1s settle (via *settled) lets the shared session rendezvous
- * before the first cross-session bind. */
-static fss_transport_t *orch_server(shm_lib *lib, int zenoh, int rt, const char *name,
-                                    const char *role, const char *zrv, fss_endpoint_t *sink)
-{
-    char cfg[256]; chan_server_cfg(zenoh, rt, name, role, zrv, cfg, sizeof(cfg));
-    fss_transport_t *t = shm_create_retry(lib, cfg);
-    if (t) t->set_sink(t->self, sink);
-    return t;
-}
-static fss_transport_t *orch_client(shm_lib *lib, int zenoh, int rt, const char *name,
-                                    const char *role, const char *zrv, int *settled,
-                                    fss_endpoint_t *local, const char *ep)
-{
-    if (!local) return NULL;
-    char cfg[256]; chan_client_cfg(zenoh, rt, name, role, zrv, cfg, sizeof(cfg));
-    fss_transport_t *t = shm_create_retry(lib, cfg);
-    if (!t) return NULL;
-    if (zenoh && settled && !*settled) { msleep(1000); *settled = 1; }
-    char loc[128]; chan_bind_loc(zenoh, name, ep, loc, sizeof(loc));
-    if (t->bind(t->self, local, loc) != FSS_SEND_OK) return NULL;
-    return t;
-}
+/* ctrl_send / orch_server / orch_client live in runtime/orchestrator; aliased
+ * above.  The launchers below drive agents through them. */
 
 /* ─── launcher: inproc hop1 (init+ctrl local) + CROSS hop2 (device is an agent) ─
  * The orchestrator hosts init+ctrl on its own inproc transport, wires hop1
