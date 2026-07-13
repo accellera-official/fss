@@ -1,0 +1,74 @@
+/*
+ * This file is part of fss
+ * Copyright (c) Qualcomm Innovation Center, Inc. All Rights Reserved.
+ * Author: Mark Burton
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/*
+ * fss/runtime/agent_core.h — the generic agent (NON-NORMATIVE ring-3 runtime).
+ *
+ * An AGENT is the loadable unit that brings a model to life in a process and
+ * wires it into a federation on instruction.  It is generic and
+ * artefact-agnostic: it constructs its nodes on ONE local construction
+ * transport (in-proc, construct-here), attaches per-edge channels on
+ * shm/zenoh, and obeys a private control protocol from the orchestrator.
+ *
+ * The ONE per-language seam is the MODEL LOADER: how a node is actually
+ * brought into being (a C/SystemC/Rust cdylib constructed via the artefact
+ * ABI; a .fmu dlopened by an FMI wrapper; a .py loaded into an embedded
+ * CPython).  agent-core knows only this vtable; everything else — control
+ * interpretation, channel attach, arming, teardown — is shared.  So "an agent
+ * per language, generic core, much shared" is literal: one agent-core linked
+ * against one model-loader front per language.
+ */
+#ifndef FSS_RUNTIME_AGENT_CORE_H
+#define FSS_RUNTIME_AGENT_CORE_H
+
+#include "fss/transport_abi.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ── the model-loader vtable (the per-language seam) ─────────────────────────
+ * The agent hands the loader its construction transport `ctor` (in-proc) and a
+ * model locator; the loader brings the node into being and resolves its
+ * endpoints.  A cdylib loader delegates straight to ctor->open / get_endpoint /
+ * close (the model is an artefact-ABI DLL the in-proc transport constructs); a
+ * Python/FMI loader constructs differently but presents the same three verbs.
+ *   - construct(node, locator): bring the node to life, return its handle.
+ *   - get_endpoint(node, ep):   resolve one of the node's endpoints.
+ *   - destroy(node):            tear the node down (sits exactly at close). */
+typedef struct fss_model_loader {
+    void *self;
+    fss_node_t     *(*construct)   (void *self, fss_transport_t *ctor,
+                                    const char *node, const char *model_locator);
+    fss_endpoint_t *(*get_endpoint)(void *self, fss_transport_t *ctor,
+                                    fss_node_t *node, const char *ep);
+    void            (*destroy)     (void *self, fss_transport_t *ctor,
+                                    fss_node_t *node);
+} fss_model_loader_t;
+
+/* The agent's node registry: name -> constructed node handle. */
+#define FSS_MAX_NODES 4
+typedef struct { const char *name; fss_node_t *node; } fss_reg_entry;
+fss_node_t *fss_reg_find(fss_reg_entry *reg, int n, const char *name);
+
+/* The uniform agent entry point.  Born with a construction transport (inproc),
+ * a back-channel medium (shm) + a home locator, and a completion bound (frames);
+ * if any data edge rides zenoh, also the zenoh plugin + this process's
+ * rendezvous role/endpoint (control always stays on shm).  It loads its
+ * transports by the standard ABI, creates its control endpoint, executes the
+ * instructions that arrive, then arms + runs + waits + tears down.  Construction
+ * of every node goes through `loader`.  Returns 0 on success. */
+int fss_agent_run(const fss_model_loader_t *loader,
+                  const char *inproc_plugin, const char *shm_plugin,
+                  const char *zenoh_plugin, const char *zrole, const char *zrv,
+                  const char *home_locator, int frames, int period_us);
+
+#ifdef __cplusplus
+}
+#endif
+#endif
