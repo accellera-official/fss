@@ -126,7 +126,7 @@ inspecting the protocol, never by hand.  It is the same predicate that
 forbids fan-out of write-back protocols (see
 [00-object-model.md](00-object-model.md) §Fan-in and fan-out).  By this
 rule `tlm::transaction` (`txn::Status`), `config::param_request`
-(`config::Status`), and `sim::event` (`sim::Status`) are round-trip,
+(`config::Status`), `control::instr` (`control::Status`), and `sim::event` (`sim::Status`) are round-trip,
 while `can::frame` and `time::window` are one-way.
 
 ## Extensions: `core::Extensions`
@@ -218,7 +218,7 @@ holds the full atom record; intrinsic data resolves at compile time.
 The atom registry at `atoms/` is shared by two kinds of carrier composition:
 
 - **`core_protocols/`** — FSS-owned protocols where FSS defines both the carrier
-  shape and the behavioural specification.
+  shape and the behavioural specification.  Current protocols: `config/` (`config::param_request`, round-trip), `sim-events/` (`sim::event`, round-trip), `time-sync/` (`time::window`, one-way), and `control/` (`control::instr`, round-trip — the topology-control instruction carrier; `control::Status` is `mutable_by:'target'`).
 - **`known_carriers/`** — carriers for externally-defined protocols (IEEE, OSCI,
   vendor) where FSS provides only the atom composition and magic id.
 

@@ -232,8 +232,7 @@ is relatively trivial, and it keeps routing entirely the transport's own affair.
 For this to work the interface is layered: the topology ABI proper, by which
 a transport is told the bindings to achieve; the artefact ABI, by which artefacts
 are constructed and their endpoints resolved; and the endpoint ABI (a
-\texttt{send}/\texttt{receive} pair) by which carriers move to and from an
-artefact.
+\texttt{send}/\texttt{receive} pair) by which carriers move to and from a model.
 
 
 Hence \fssterm{artefacts} (a loadable component wrapping a simulation model,
@@ -270,11 +269,10 @@ integrator, and there is no requirement on the transport to interrogate the cont
 We do not standardize a description of the topology
 %, as we would still need an agreed transport interface that consumed such a description.
 %Rather,
-however, there is one caveat worth mentioning. This proposal does not preclude,
-indeed it should be welcomed, the idea that the FSS working group might
+though that may simplify things! The FSS working group might
 standardize atoms specifically used to specify topology; these might, for
 instance, be passed to an \fssterm{orchestrator} (the role that loads the
-components and drives their binding and lifecycle) to construct a set of simulations. The
+components and drives their binding and lifecycle) to construct a set of simulation participants. The
 point is that the transport layer can be totally oblivious to this (and
 for a proof of concept, it is not required). An artefact, operating as an orchestrator, may consume this (or any other)
 information - standard or not - and use it to drive the mappings given to a transport, rather than standardising a description
@@ -288,16 +286,17 @@ link, shared memory for some TLM, Zenoh for configuration, all on one artefact.
 No single transport carries all of these, so the choice of transport is
 \emph{per-endpoint}, and something must express that choice.
 
-That choice is expressed \emph{through the topology ABI}, not through a
-standardised message. Every artefact presents a well-known
-\fssterm{control endpoint}; the integrator (or an orchestrator acting for it)
-tells it, over that ABI, what to connect and, optionally, which transport to use,
-in the simplest form a single string naming the transport to apply to a named
-edge. What FSS fixes is the ABI, the operations by which the instruction is given;
-the form the instruction takes on the way in, a carrier, a string, a call
-argument, is the affair of whatever implements the ABI. Crucially the artefact
-still names no transport of its own; the transport is named \emph{to} it, from
-outside.
+That choice is expressed \emph{through the topology ABI}. Every artefact presents
+a well-known \fssterm{control endpoint}; the integrator (or an orchestrator acting
+for it) tells it, over that ABI, what to connect and, optionally, which transport
+to use, in the simplest form a single string naming the transport to apply to a
+named edge. FSS fixes both the operations and a portable form for them: the
+instruction rides a standard described carrier (\texttt{control::instr}), self-describing
+like any other, so an independently built agent can read it. A topology
+transport that already carries its own topology information may adapt that native
+form onto the standard carrier, which is the interoperability floor, not the only
+permitted shape. Crucially the artefact still names no transport of its own; the
+transport is named \emph{to} it, from outside.
 
 The control endpoint is best understood as the artefact's share of the topology
 ABI: a \fssterm{topology transport} (a transport that also implements this ABI)
@@ -316,10 +315,11 @@ small set of operations along the lines of \emph{what name shall I know you by},
 \emph{register this endpoint}, and \emph{bind this local endpoint to that remote
 locator on your medium}. The proof of concept fixes exactly this interface and
 drives in-process, shared-memory and Zenoh plugins through it, selecting the
-transport per edge so that one artefact's endpoints may ride different media. What
-stays the topology transport's own affair, not a standardised carrier, is the
-instruction that states each selection; standardising a portable form of it is the
-work that remains.
+transport per edge so that one artefact's endpoints may ride different media. The
+instruction that states each selection now rides that same standard described
+carrier (\texttt{control::instr}); what stays the topology transport's own affair
+is only how it realises a selection on its medium, and the richer per-endpoint
+selection semantics surveyed below.
 
 %Today every simulator pairing is a custom bridge: an $N\times M$ matrix. The
 %matrix collapses once every tool speaks one shared language, but they do not. The
@@ -641,9 +641,10 @@ generic agent (below) is the front door, presenting a control endpoint, and behi
 it drives in-process, shared-memory and Zenoh plugins through exactly this
 interface, \texttt{open} to learn a node by name, \texttt{get\_endpoint} to
 register, \texttt{bind} to wire a local endpoint to a remote locator, choosing the
-transport per edge. What it does not do is standardise the instruction that states
-those bindings; that stays a private form on the control endpoint, which the ABI
-permits because it fixes the operations, not the message.
+transport per edge. The instruction that states those bindings rides a standard
+described carrier on the control endpoint (\texttt{control::instr}); what the ABI
+leaves open is only the richer per-endpoint selection semantics, not the message
+form.
 
 The loading is address-space bound, so a topology transport can only \texttt{dlopen}
 and drive a plugin in its own process. For a remote edge the plugin must be present
@@ -661,10 +662,14 @@ nothing of \emph{which} artefact it hosts; it \texttt{dlopen}s what it is told.
 The artefact remains a passive plugin and never names a transport. The
 \fssterm{launcher} that starts the agent (fork, \texttt{exec}, \texttt{ssh}, a
 scheduler) lies outside the standard, and does whatever it likes to bring a
-process into being. The one handoff that cannot be an ABI, because no connection
-yet exists to carry it, is this launch: the launcher passes the agent, by
-process inheritance (argv, environment, an inherited descriptor), just which
-topology transport to load and one locator to phone home to. Everything after
+process into being. The one handoff that cannot be \emph{carried over the ABIs}, because no connection
+yet exists to carry it, is this launch; its \emph{form}, though, is standardised.
+The launcher hands the agent a \fssterm{breadcrumb}, by process inheritance (argv,
+environment, an inherited descriptor) or, in process, through the standard
+\texttt{fss\_topology\_transport\_init} entry, naming which control transport to
+load and where to phone home. The breadcrumb grammar is fixed; only the mapping
+from a simulator's native configuration onto it, a trivial wrapper or a line
+inside the model, is the deployment's own. Everything after
 that first connection is over the ABIs. This works cleanly while the remote is a
 model an agent can load. A standalone simulator carrying its own transport (QEMU,
 say) is the harder case, and is left for later; the aim here is to walk before
@@ -675,13 +680,16 @@ The four ABIs are the whole of the standard: endpoint, artefact,
 transport-plugin, and topology. Everything about \emph{how} a federation is
 assembled lies outside it and is deployment business. The \fssterm{launcher}
 (fork, \texttt{exec}, \texttt{ssh}, a scheduler, a container runtime) and where a
-node is placed are not standardised; FSS fixes only \emph{what} must reach an
-agent, the transport to load and one locator to phone home to, not how those
-facts arrive. Nor is the instruction the topology front door carries: the proof
-of concept drives its agents with a private control carrier bearing no
-standardised atoms (\texttt{meta = NULL}), and the ABI deliberately fixes the
-operations, not the message, so a different runtime may use a different control
-vocabulary. A transport is loadable precisely because that boundary is drawn: an
+participant is placed are not standardised; but FSS now fixes both \emph{what}
+must reach an agent and the \emph{form} in which it arrives: a \fssterm{breadcrumb}
+naming the control transport and the phone-home locator, injected by inheritance
+or through the standard \texttt{fss\_topology\_transport\_init} entry. The
+instruction the topology front door then carries is likewise standard: a described
+\texttt{control::instr} carrier, self-describing like any other, not the opaque
+\texttt{meta = NULL} pipe of earlier drafts. What stays outside the standard is the
+agent and the launcher themselves: anyone may write an agent, so long as it speaks
+the standard breadcrumb and control carrier, and place it however they like. A
+transport is loadable precisely because that boundary is drawn: an
 agent loads a transport it was never compiled against through the factory
 symbols and the vtable alone, so a new transport is a new plugin and no agent is
 recompiled.
@@ -696,26 +704,25 @@ data-edge media are thus independent choices, made by the deployment and stated
 over the control path, never compiled into an artefact or an agent.
 
 % =====================================================================
-% WORKING NOTE (2026-07-12): open problem surfaced reviewing the transport
-% ABI. Attach/bind can only be installed IN the artefact's address space (a
-% send fn-ptr is a local write), yet the artefact must name no transport.
-% This forces a transport-selection LANGUAGE, ferried over the agent's
-% bootstrap transport. UPDATE 2026-07-12: the MECHANISM has landed in the PoC
-% (agent control endpoint drives the transport-plugin ABI = transport_abi.h,
-% per-edge selection across inproc/shm/zenoh, 576/576). What remains open is
-% only the portable VOCABULARY (a standard instruction form); the PoC uses a
-% private opaque carrier, which the ABI permits. Keep this passage scoped to
-% the vocabulary until that lands.
+% WORKING NOTE (2026-07-13): the MECHANISM and the MESSAGE FORM have both
+% landed in the PoC. The agent control endpoint drives the transport-plugin ABI
+% (transport_abi.h) with per-edge selection across inproc/shm/zenoh (576/576),
+% and the control instruction is now a standard described carrier
+% (control::instr), chosen and bootstrapped via a standard breadcrumb
+% (--fss-parent / fss_topology_transport_init). What remains open is only the
+% richer per-endpoint selection SEMANTICS (per-interface binding, meta synthesis
+% at a transport's edge, refusal), not the carrier form. Keep the passage below
+% scoped to those semantics.
 % =====================================================================
 \subsection*{Open problem: transport selection}
 
 The topology ABI names \emph{which} transport carries an edge. The transport-plugin
-ABI it drives is now fixed, and the proof of concept selects per edge over it; what
-is not yet specified is the portable \emph{vocabulary} that states the selection.
-The proof of concept states it with a private instruction on the control endpoint,
-an opaque carrier bearing no standardised atoms, which the ABI permits but which no
-independently built peer could yet read. Standardising that vocabulary is the
-remaining work; the settled basics it must respect are:
+ABI it drives is fixed, the proof of concept selects per edge over it, and the
+instruction that states a selection now rides a standard described carrier
+(\texttt{control::instr}), readable by any peer rather than the opaque pipe of
+earlier drafts. What is \emph{not} yet specified is the richer per-endpoint
+selection \emph{semantics} that carrier must eventually express. The settled basics
+it must respect are:
 
 \begin{itemize}
 \item \textbf{Selection is per-endpoint, not per-artefact.} A transport may carry
@@ -731,9 +738,10 @@ remaining work; the settled basics it must respect are:
 \end{itemize}
 
 \noindent
-v0.1 sidesteps this: the transport is fixed at provision time and per-endpoint
-selection is future work. The goal for the language is to be as simple, flexible,
-and easy to use as these basics allow.
+v0.1 carries the standard control carrier but keeps selection coarse: the available
+transports are fixed at provision time and full per-endpoint selection is future
+work. The goal for the vocabulary is to be as simple, flexible, and easy to use as
+these basics allow.
 
 % ===================== end working note =====================
 
@@ -1858,11 +1866,12 @@ the body, where it is defined in context. Table~\ref{tab:terms} collects them.
     \textbf{Bind}         & The one primitive a transport adds over an artefact: resolve a peer locator once and install an endpoint's outbound \texttt{send}. \\
     \textbf{Model}        & The actual simulation component (SystemC module, FMU, Rust/Python) an artefact wraps; not itself an FSS object. \\
     \textbf{Binding}      & Per-language glue turning a model into an artefact; normative only at the carrier boundary it presents. \\
-    \textbf{Node}         & A live artefact instance in the topology. \\
+    \textbf{Node/Participant}         & A live artefact instance in the topology; properly a \emph{participant}. \\
     \textbf{Orchestrator} & A \emph{role} rather than an object kind: a process that loads nodes, binds their endpoints, and drives some aspect of lifecycle, configuration, or time. A deployment may have several, partitioned by aspect or subtree (Section~\ref{sec:object-model}). \\
-    \textbf{Agent}        & The loadable, artefact-agnostic process body that owns \texttt{main}: it loads the control transport it was born with, phones home, and then constructs and binds only as instructed over the control path. One generic core plus a per-language model loader; not itself standardised. \\
+    \textbf{Agent}        & The loadable, artefact-agnostic process body that owns \texttt{main}: it loads the control transport named in its \fssterm{breadcrumb}, phones home, and then constructs and binds only as instructed over the control path. One generic core plus a per-language model loader; not itself standardised, but it must speak the standard breadcrumb and control carrier. \\
     \textbf{Launcher}     & Whatever brings an agent process into being (fork, \texttt{exec}, \texttt{ssh}, a scheduler); outside the standard. It hands the agent its born-with facts by process inheritance, the one handoff no ABI can carry. \\
-    \textbf{Control endpoint} & An agent's well-known front door for the topology ABI: the private instruction to \emph{connect this edge over that transport} arrives here. FSS fixes the operations, not the message form. \\
+    \textbf{Breadcrumb}   & The one fact a launcher hands an agent to bootstrap control: which control transport to load and where to phone home, as a small JSON string. Delivered by process inheritance or the in-process \texttt{fss\_topology\_transport\_init} entry; its grammar is standard, the mapping from a model's native config onto it is not. \\
+    \textbf{Control endpoint} & An agent's well-known front door for the topology ABI: the instruction to \emph{connect this edge over that transport} arrives here as a standard \texttt{control::instr} carrier. FSS fixes the operations and this portable form; the instruction \emph{vocabulary} (which ops, in what order) stays the runtime's. \\
     \textbf{Transport-plugin ABI} & The interface a transport \texttt{.so} presents to be loaded and driven without the driver knowing its medium: the factory symbols plus the vtable (\texttt{open}/\texttt{close}/\texttt{get\_endpoint}/\texttt{bind}/\texttt{set\_sink}/\texttt{send\_to}). A new transport is a new plugin; no agent is recompiled. \\
     \textbf{Topology ABI} & The front door (a control endpoint) through which bindings are stated from outside the artefact; a topology transport implements it and drives the other transports through their transport-plugin ABI. \\
     \bottomrule

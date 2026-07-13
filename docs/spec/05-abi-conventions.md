@@ -225,6 +225,75 @@ establish the channel a carrier travels over and therefore cannot
 themselves be carriers.  Everything else is a carrier over an
 established channel.
 
+## Bootstrap injection — the standard breadcrumb
+
+An agent that is brought into being by a launcher (fork / `exec`) or loaded
+into a process needs to know which transport to use for the control channel
+back to the orchestrator, and what configuration to pass to that transport's
+`create()`.  This is the **breadcrumb**: a flat JSON object that carries
+exactly those two facts:
+
+```json
+{"transport":"<path-to-plugin.so>","config":"<transport create() config string>"}
+```
+
+The agent is medium-agnostic: it `dlopen`s the named plugin, resolves
+`fss_transport_create`, and calls `create(config)` — it does not interpret
+`config` itself.  The `config` value is the transport's own create-config
+string (e.g. `"attach-rr:ctrl_chan_0"` for an shm transport, or whatever
+the transport's `create()` contract specifies).
+
+**Two standard delivery paths:**
+
+- **CLI** (`--fss-parent '<json>'`): the launcher passes the breadcrumb as a
+  command-line argument to a forked/exec'd agent.  The agent reads it from
+  `argv` on startup.
+- **In-process** (`fss_topology_transport_init`): when a model is loaded via
+  `dlopen` into an embedding process, it calls this standard entry point after
+  reading its native configuration:
+
+```c
+/* runtime/agent-core/include/fss/runtime/agent_core.h */
+int fss_topology_transport_init(fss_agent_t *A, const char *breadcrumb_json);
+```
+
+Both paths result in the agent holding an initialised control transport,
+ready to phone home.  Choosing a different control transport (e.g. zenoh
+instead of shm for a networked launch) is a change to those two JSON strings;
+no recompile is required.
+
+The breadcrumb is an **opaque string** from the agent's point of view: the
+agent loads the plugin and passes the config verbatim.  Per-endpoint transport
+selection semantics (e.g. choosing a different transport per data interface)
+remain future work; only the control-channel bootstrap is standardised here.
+
+## Topology control — the `control::instr` carrier
+
+The orchestrator drives an agent through a standard, self-describing carrier:
+**`control::instr`** (`core_protocols/control/instr.jsonnet`), generated as
+`FSS_CONTROL_ID` / `FSS_CONTROL_META` by `tools/fss_compile.py`.
+
+`control::instr` is a **round-trip** carrier: `control::Status` is
+`mutable_by:'target'` (the agent writes its result back in-place, the same
+reply pattern as `config::Status` in the config pull).  An independently
+built agent can therefore receive it by Path A (known id, compiled against
+`FSS_CONTROL_ID`) or Path B (meta-resolve from `FSS_CONTROL_META`).
+
+The control carrier is delivered to the agent's **control endpoint**, which
+is NOT a reserved `fss/<name>` port; it is the endpoint the agent registers
+on the transport it loaded from the breadcrumb.
+
+The **instruction vocabulary** (which operations — Construct, Server, Client,
+Bind, Arm, Stop, Done — and the sequence in which the orchestrator issues
+them) is the orchestrator runtime's own affair and is **non-normative**;
+only the carrier form is standardised here.
+
+The 256-byte limit on the SHM transport's data slot (`SLOT_DATA_CAP`) is a
+property of that transport (applied uniformly to all carriers crossing it),
+not a `control::instr` constraint.  A wide control payload is handled by
+choosing a transport whose slot fits it (widen the shm segment config, or
+use zenoh) — via the breadcrumb, without a recompile.
+
 ## Consuming a carrier's fields
 
 A receiver MUST identify a carrier before consuming it.  It does so by

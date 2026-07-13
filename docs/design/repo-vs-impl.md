@@ -5,10 +5,10 @@
 ## Where the codebase is
 
 - **Spec**: `docs/spec/` (7 flat files: README + `01-carrier.md` through `06-conformance.md`).  Normative.
-- **Atoms**: `atoms/` (top-level).  5 namespaces: `core::`, `txn::`, `config::`, `sim::`, `time::`.  Each atom is a Jsonnet data record (`*.libsonnet`).
+- **Atoms**: `atoms/` (top-level).  6 namespaces: `core::`, `txn::`, `config::`, `sim::`, `time::`, `control::`.  Each atom is a Jsonnet data record (`*.libsonnet`).
 - **Carrier shapes**:
   - `known_carriers/` — externally-defined protocols where FSS just packages the carrier.  Currently: `tlm/transaction.jsonnet` (IEEE 1666.1), `can/frame.jsonnet`.
-  - `core_protocols/` — FSS-defined protocols.  Currently: `config/param_request.jsonnet`, `sim-events/event.jsonnet`, `time-sync/window.jsonnet`.
+  - `core_protocols/` — FSS-defined protocols.  Currently: `config/param_request.jsonnet`, `sim-events/event.jsonnet`, `time-sync/window.jsonnet`, `control/instr.jsonnet`.
 - **Tooling**: `tools/fss_compile.py` resolves a carrier shape to the canonical CBOR meta and computes the FNV-1a-64 carrier id.  Standalone.
 - **Code**: `abi/` (header-only C ABI: carrier, endpoint, transport_abi, artefact_abi — vtable `open`/`close`/`get_endpoint`/`bind`/`set_sink`/`send_to`; endpoint `{self, receive, send, send_ctx}`); `transports/inproc/`, `transports/shm/`, `transports/zenoh/` (in-process, shared-memory, and network transports); `languages/core-c/` (carrier meta resolver + wire serialiser + runtime hash); `languages/systemc-tlm/`, `languages/rust/`, `languages/python-loader/`, and the FMI artefacts (the four language bindings).  The full 576-cell cross-language transport matrix is green.
 
@@ -24,6 +24,7 @@ Computed by `tools/fss_compile.py`:
 | `config::param_request` | `1f3dd8fae7161678`  |
 | `sim::event`            | `893d9179e7c99450`  |
 | `time::window`          | `f13a7a68c87a6127`  |
+| `control::instr`        | `779674b4d01c8829`  |
 
 `tlm::transaction` has two ids: the **live** composition carries the
 non-serialisable `core::TypeId` (the in-process zero-copy fast path); a wire
@@ -86,7 +87,7 @@ via `encoding:{}`; otherwise it inherits it).
 - `known_carriers/<name>/` — externally-defined protocols where FSS only
   packages the carrier shape + magic id (e.g. `tlm/` for IEEE 1666.1).
 - `core_protocols/<name>/` — FSS-defined protocols where FSS owns both the
-  shape and the behavioural spec (`config/`, `sim-events/`, `time-sync/`).
+  shape and the behavioural spec (`config/`, `sim-events/`, `time-sync/`, `control/`).
 
 Each is a Jsonnet composition over atoms plus a `README.md` (atom table,
 Mermaid sequence diagrams, prose).  Two ends of a binding compile the
@@ -114,9 +115,11 @@ exchange, no negotiation.
   Python, and FMI artefacts; all four interoperate in the matrix).
 
 Languages and transports never see each other; both are clients of the
-C ABI.  A generic agent (owns `main`, artefact-agnostic) loads its born-with
-control transport, phones home, and constructs and binds artefacts only as
-instructed over a private control path; the orchestrator drives agents and
+C ABI.  A generic agent (owns `main`, artefact-agnostic) loads its control
+transport from a standard breadcrumb (`--fss-parent '<json>'` on the CLI, or
+`fss_topology_transport_init` for a dlopen'd model), phones home, and
+constructs and binds artefacts only as instructed over the standard
+`control::instr` carrier; the orchestrator drives agents and
 selects a transport per edge.
 
 ## Property worth keeping

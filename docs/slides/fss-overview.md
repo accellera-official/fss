@@ -418,11 +418,11 @@ Three-tier layering: **field types (CDDL) → atoms → protocols** — split in
 <div class="layer-stack" style="margin: 0.4em auto 0.8em">
   <div class="layer layer-domain">
     <strong>Carrier shapes</strong> <em style="color:#94a3b8">(physical layer)</em> — atom compositions with magic ids and behaviour<br/>
-    <small>FSS-owned: <code>core_protocols/</code> (config, sim-events, time-sync) · externally-defined: <code>known_carriers/</code> (TLM/IEEE 1666.1) — concrete offset, width, effective enum encoding</small>
+    <small>FSS-owned: <code>core_protocols/</code> (config, sim-events, time-sync, control) · externally-defined: <code>known_carriers/</code> (TLM/IEEE 1666.1) — concrete offset, width, effective enum encoding</small>
   </div>
   <div class="layer layer-standard">
     <strong>Atoms</strong> <em style="color:#94a3b8">(logical layer)</em> — named, versioned semantic roles + meaning vocabulary<br/>
-    <small>registry under <code>atoms/</code>; five namespaces: <code>core::</code> <code>txn::</code> <code>config::</code> <code>sim::</code> <code>time::</code> — <code>core::</code> holds cross-cutting Extensions (the sub-meta marker); e.g. <code>txn::Operation</code> = Read/Write/Ignore meaning, width-agnostic</small>
+    <small>registry under <code>atoms/</code>; six namespaces: <code>core::</code> <code>txn::</code> <code>config::</code> <code>sim::</code> <code>time::</code> <code>control::</code> — <code>core::</code> holds cross-cutting Extensions (the sub-meta marker); e.g. <code>txn::Operation</code> = Read/Write/Ignore meaning, width-agnostic</small>
   </div>
   <div class="layer layer-transport">
     <strong>Field types (CDDL profile)</strong> — mechanical byte interpretation<br/>
@@ -914,23 +914,23 @@ M-series Apple silicon · RelWithDebInfo · medians of 10 runs · target work: b
 **Roles** (ring-3, non-normative):
 
 - **Orchestrator** — holds the *plan* and drives; never touches a channel itself.
-- **Agent** — one generic, artefact-agnostic body + a per-language model loader.  Owns `main`; loads its born-with control transport; constructs and binds only as instructed.
-- **Launcher** — brings an agent into being (fork / `exec` / `ssh`); hands it born-with facts by inheritance.  Outside the standard.
+- **Agent** — one generic, artefact-agnostic body + a per-language model loader.  Owns `main`; loads its control transport from a standard breadcrumb; constructs and binds only as instructed.
+- **Launcher** — brings an agent into being (fork / `exec` / `ssh`); injects the breadcrumb.  Outside the standard.
 
 </div>
 <div>
 
 **The flow:**
 
-1. Launcher spawns an agent with a **control transport** (shm for a local fork, Zenoh for a networked launch) + one home locator.
-2. Agent phones home; the orchestrator drives it over a private **control protocol** (a raw carrier, `meta = NULL`).
+1. Launcher spawns an agent, injecting a **standard breadcrumb**: `{"transport":"<plugin .so>","config":"<create() string>"}` — delivered as `--fss-parent '<json>'` on the CLI (for a forked agent) or via `fss_topology_transport_init(A, breadcrumb)` (for a dlopen'd model).
+2. Agent loads the named transport plugin, calls its `create()` with the config string, and phones home.  The orchestrator drives it over the **standard `control::instr` carrier** (round-trip: `control::Status` is `mutable_by:'target'`; same reply pattern as `config::Status`).
 3. Over that path the orchestrator **selects a transport per data edge** (inproc / shm / Zenoh); the agent stands it up through the transport-plugin ABI — no recompile for a new transport.
 
 </div>
 </div>
 
 <div class="callout green" style="margin-top:0.4em">
-<strong>Standard vs not.</strong>  The four ABIs are the standard.  The launcher, where a node is placed, and the control <em>message</em> form are deployment business — <code>fss_orchestrate</code> derives placement from the plan and drives every node, co-located or remote, through the same control path.
+<strong>Standard vs not.</strong>  The four ABIs are the standard; the breadcrumb convention and the <code>control::instr</code> carrier are now also standard.  The launcher, where a participant is placed, and the instruction vocabulary/ordering (Construct/Server/Client/Bind/Arm/Stop/Done) are the runtime's own affair — non-normative.
 </div>
 
 ---
@@ -953,7 +953,7 @@ Refactor to display the model: done — 576-cell agent matrix green
 - ✅ Field-type profile — CDDL flat-layout (`docs/spec/02-encodings.md`)
 - ✅ Transport vtable + artefact ABI (normative for dlopen family)
 - ✅ Spec rewrite — 7 flat files (`docs/spec/01-carrier.md` … `06-conformance.md`)
-- ✅ Atom registry rebuild — 5 namespaces (`core::`, `txn::`, `config::`, `sim::`, `time::`); width-agnostic role atoms (`txn::Locator`, `txn::Operation`, `txn::Length`)
+- ✅ Atom registry rebuild — 6 namespaces (`core::`, `txn::`, `config::`, `sim::`, `time::`, `control::`); width-agnostic role atoms (`txn::Locator`, `txn::Operation`, `txn::Length`)
 - ✅ TLM carrier — 10-field faithful TLM-2.0 GP (`known_carriers/tlm/transaction.jsonnet`)
 - ✅ CAN carrier — classic CAN frame reusing `txn::` roles + inline `can::Ide` (`known_carriers/can/frame.jsonnet`)
 - ✅ Endpoint ABI: unified `fss_carrier_fn`; `{self, receive, send, send_ctx}` (no `peer`); transport vtable: `open/close/get_endpoint/bind/set_sink/send_to` (no `transport->send`; `set_sink` = inbound dual of `bind`)
@@ -970,9 +970,9 @@ Refactor to display the model: done — 576-cell agent matrix green
 <div>
 
 **Working demo — the CAN platform matrix:**
-- ✅ Data-driven orchestrator engine (`runtime/orchestrator/engine.c`) + generic agents (`runtime/agent-core`); launcher forks/execs agents with born-with control transport
+- ✅ Data-driven orchestrator engine (`runtime/orchestrator/engine.c`) + generic agents (`runtime/agent-core`); launcher injects a standard breadcrumb (`--fss-parent`) to select the control transport; standard `control::instr` carrier (FSS_CONTROL_ID/META) replaces the old private raw carrier
 - ✅ Full **576-cell** matrix green: init × ctrl × dev ∈ {SystemC, Rust, Python, FMI} × hop1 × hop2 ∈ {inproc, shm, zenoh}
-- ✅ Control transport bootstraps orchestrator↔agent, then the per-edge data transport is chosen over the control path
+- ✅ Control transport bootstraps orchestrator↔agent via breadcrumb; per-edge data transport is then chosen over the control path
 - ✅ Reference `platform_host.c` oracle 256/256, untouched
 - ✅ Minimal path also intact: `load_probe` in-proc round-trip, RTLD_LOCAL kernel isolation
 
