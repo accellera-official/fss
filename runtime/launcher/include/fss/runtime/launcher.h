@@ -37,7 +37,7 @@ typedef struct {
     const char *zenoh_plugin;    /* zenoh plugin, or NULL if no edge rides zenoh */
     const char *zrole;           /* "listen" (star centre) or "connect" (leaf) */
     const char *zrv;             /* the process's zenoh rendezvous endpoint */
-    const char *home_locator;    /* the control back-channel name (phone-home) */
+    const char *breadcrumb;      /* JSON: which control transport to load + its config (phone-home) */
     int         frames;          /* completion bound */
     int         period_us;
 } fss_born_with;

@@ -37,7 +37,7 @@ pid_t fss_launch_agent(const char *agent_path, const fss_born_with *bw)
     if (bw->zenoh_plugin) { argv[n++] = "--zenoh"; argv[n++] = bw->zenoh_plugin; }
     argv[n++] = "--zrole";   argv[n++] = bw->zrole ? bw->zrole : "connect";
     argv[n++] = "--zrv";     argv[n++] = bw->zrv ? bw->zrv : "";
-    argv[n++] = "--home";    argv[n++] = bw->home_locator;
+    argv[n++] = "--fss-parent"; argv[n++] = bw->breadcrumb;
     argv[n++] = "--frames";  argv[n++] = frames;
     argv[n++] = "--period-us"; argv[n++] = period;
     argv[n]   = NULL;

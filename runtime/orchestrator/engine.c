@@ -124,10 +124,16 @@ int fss_orchestrate(const fss_plan_t *plan)
     for (int k = 0; k < ng; k++) {
         if (g[k].is_p0) continue;
         char ctl_name[64]; snprintf(ctl_name, sizeof(ctl_name), "ctl%ld_%d", runkey, k);
+        /* Breadcrumb: name the control transport (shm here) + its create() config.
+         * The agent is medium-agnostic; it just create()s what we name.  Choosing
+         * zenoh for control would be only a change to these two strings. */
+        char bc[320];
+        snprintf(bc, sizeof(bc), "{\"transport\":\"%s\",\"config\":\"create-rr:%s\"}",
+                 plan->shm_plugin, ctl_name);
         fss_born_with bw = { plan->inproc_plugin, plan->shm_plugin,
                              g[k].uses_zenoh ? plan->zenoh_plugin : NULL,
                              g[k].hosts_ctrl ? "listen" : "connect", plan->zrv,
-                             ctl_name, plan->frames, plan->period_us };
+                             bc, plan->frames, plan->period_us };
         g[k].pid = fss_launch_agent(plan->agent_binary, &bw);
         if (g[k].pid < 0) { fprintf(stderr, "[FAIL] engine: launch group %d\n", k); goto done; }
         char c[128]; snprintf(c, sizeof(c), "attach-rr:%s", ctl_name);

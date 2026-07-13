@@ -53,6 +53,8 @@ struct fss_agent {
     int              zen_settled;         /* one-shot 1s settle before the first zenoh client bind */
     const char      *zrole, *zrv;         /* this process's zenoh rendezvous role + endpoint */
     fss_transport_t *ctl;                 /* home control channel (remote only; NULL when in-proc) */
+    fss_chan_lib     ctl_lib; int have_ctl_lib; /* control transport plugin (from the breadcrumb) */
+    fss_endpoint_t   control_ep;          /* persistent control sink (wraps ctrl_interpret) */
     int              frames;              /* completion bound */
     fss_reg_entry    reg[FSS_MAX_NODES]; int nreg;
     fss_transport_t *inbound[MAX_CH];  char in_zen[MAX_CH];  int n_inbound;   /* servers: destroy BEFORE close(node) */
@@ -234,8 +236,56 @@ static void agent_teardown(struct fss_agent *A)
     for (int i = 0; i < A->n_inbound; i++)  (A->in_zen[i]  ? &A->zen : &A->shm)->destroy(A->inbound[i]);
     for (int i = 0; i < A->nreg; i++)       A->loader->destroy(A->loader->self, A->inproc, A->reg[i].node);
     for (int i = 0; i < A->n_outbound; i++) (A->out_zen[i] ? &A->zen : &A->shm)->destroy(A->outbound[i]);
-    if (A->ctl) A->shm.destroy(A->ctl);
+    if (A->ctl && A->have_ctl_lib) A->ctl_lib.destroy(A->ctl);
     A->ilib.destroy(A->inproc);
+}
+
+/* Minimal breadcrumb reader: find "key" then copy the following "..."-quoted
+ * string value into out.  NOT a general JSON parser — the breadcrumb is a flat
+ * string->string map the orchestrator writes ({"transport":..,"config":..}). */
+static int fss_bc_get(const char *json, const char *key, char *out, size_t n)
+{
+    if (!json || !out || n == 0) return 0;
+    char pat[64]; snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return 0;
+    p = strchr(p + strlen(pat), ':'); if (!p) return 0;
+    p++; while (*p == ' ' || *p == '\t') p++;
+    if (*p != '"') return 0;
+    p++;
+    size_t i = 0;
+    while (*p && *p != '"' && i + 1 < n) {
+        if (*p == '\\' && p[1]) p++;
+        out[i++] = *p++;
+    }
+    out[i] = '\0';
+    return (*p == '"') ? 1 : 0;
+}
+
+/* Standard breadcrumb bootstrap: load the control transport plugin the agent was
+ * born with, create its channel, and wire the agent's control sink.  This is the
+ * in-proc dual of the launcher's --fss-parent flag; a dlopen'd model calls it
+ * after reading its native config.  The breadcrumb is a flat JSON map:
+ *   {"transport":"<plugin .so>","config":"<transport create() config>"}
+ * The agent is medium-agnostic: it hands `config` straight to the plugin's
+ * create() and never interprets it. */
+int fss_topology_transport_init(struct fss_agent *A, const char *breadcrumb_json)
+{
+    char plugin[256], config[256];
+    if (!fss_bc_get(breadcrumb_json, "transport", plugin, sizeof(plugin)) ||
+        !fss_bc_get(breadcrumb_json, "config",    config, sizeof(config))) {
+        fprintf(stderr, "[FAIL] agent: bad breadcrumb: %s\n",
+                breadcrumb_json ? breadcrumb_json : "(null)");
+        return 1;
+    }
+    if (fss_load_channel(plugin, &A->ctl_lib)) return 1;
+    A->have_ctl_lib = 1;
+    A->ctl = fss_chan_create_retry(&A->ctl_lib, config);
+    if (!A->ctl) { fprintf(stderr, "[FAIL] agent: control create(%s)\n", config); return 1; }
+    memset(&A->control_ep, 0, sizeof(A->control_ep));
+    A->control_ep.self = A; A->control_ep.receive = ctrl_interpret;
+    A->ctl->set_sink(A->ctl->self, &A->control_ep);
+    return 0;
 }
 
 /* ── the REMOTE agent (born with a home control channel) ─────────────────────
@@ -245,19 +295,13 @@ static void agent_teardown(struct fss_agent *A)
 int fss_agent_run(const fss_model_loader_t *loader,
                   const char *inproc_plugin, const char *shm_plugin,
                   const char *zenoh_plugin, const char *zrole, const char *zrv,
-                  const char *home_locator, int frames, int period_us)
+                  const char *breadcrumb, int frames, int period_us)
 {
     struct fss_agent A;
     if (agent_open_transports(&A, loader, inproc_plugin, shm_plugin, zenoh_plugin,
                               zrole, zrv, frames, period_us)) return 1;
 
-    char cfg[256];
-    snprintf(cfg, sizeof(cfg), "create-rr:%s", home_locator);
-    A.ctl = fss_chan_create_retry(&A.shm, cfg);
-    if (!A.ctl) { fprintf(stderr, "[FAIL] agent: control create(%s)\n", cfg); return 1; }
-    fss_endpoint_t control; memset(&control, 0, sizeof(control));
-    control.self = &A; control.receive = ctrl_interpret;
-    A.ctl->set_sink(A.ctl->self, &control);
+    if (fss_topology_transport_init(&A, breadcrumb)) return 1;
 
     for (int w = 0; w < 30000 && !A.done; w += 5) fss_msleep(5);
     if (!A.done) { fprintf(stderr, "[FAIL] agent: no DONE\n"); return 1; }

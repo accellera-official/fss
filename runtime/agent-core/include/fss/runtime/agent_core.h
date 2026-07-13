@@ -67,7 +67,7 @@ fss_node_t *fss_reg_find(fss_reg_entry *reg, int n, const char *name);
 int fss_agent_run(const fss_model_loader_t *loader,
                   const char *inproc_plugin, const char *shm_plugin,
                   const char *zenoh_plugin, const char *zrole, const char *zrv,
-                  const char *home_locator, int frames, int period_us);
+                  const char *breadcrumb, int frames, int period_us);
 
 /* ── in-proc agent lifecycle (the orchestrator's own process-0 agent) ─────────
  * The SAME agent, driven WITHOUT a home control channel: the orchestrator hosts
@@ -83,6 +83,7 @@ int fss_agent_run(const fss_model_loader_t *loader,
  * exposes a hosted node's endpoint so the orchestrator can attach its readiness
  * latch to the root node's fss/sim. */
 typedef struct fss_agent fss_agent_t;
+int fss_topology_transport_init(fss_agent_t *A, const char *breadcrumb_json); /* standard breadcrumb bootstrap */
 
 fss_agent_t    *fss_agent_open(const fss_model_loader_t *loader,
                                const char *inproc_plugin, const char *shm_plugin,
