@@ -7,15 +7,21 @@
  */
 
 /*
- * fss-agent-c — the agent for C / SystemC / Rust models.
+ * fss-agent-c — the generic agent, using the cdylib model loader.
  *
- * The agent is the LOADABLE UNIT, one per language.  This one is a binary that
- * loads a cdylib model (an artefact-ABI DLL) via the cdylib model loader; the
- * Python and FMI agents will differ ONLY in their loader (embed CPython / dlopen
- * a .fmu), sharing the same agent-core.  main() does nothing but parse the
- * born-with facts off argv (the private launcher<->agent contract) and hand them
- * to the generic fss_agent_run with the cdylib loader.  Which MODEL to construct
- * is NOT born-with: it arrives later over the control path (OP_CONSTRUCT).
+ * The agent is a generic, artefact-agnostic body (agent-core) plus a model
+ * loader.  This binary uses the cdylib loader, which brings any artefact-ABI
+ * DLL to life through the in-proc construction transport — including today's
+ * Python and FMI models, which are compiled as artefact-ABI adapter DLLs (a
+ * baked CPython wrapper / a per-role FMU wrapper), so one cdylib agent hosts all
+ * four languages.  The model-loader vtable is the seam where a future RUNTIME
+ * loader (embed CPython for a bare .py, dlopen a bare .fmu) would plug in; note
+ * a single agent process may co-host nodes of different languages (mixed groups
+ * in the matrix), so it bundles whatever loaders its nodes need rather than
+ * being one binary per language.  main() only parses the born-with facts off
+ * argv (the private launcher<->agent contract) and hands them to fss_agent_run.
+ * Which MODEL to construct is NOT born-with: it arrives over the control path
+ * (OP_CONSTRUCT).
  */
 #include "fss/runtime/agent_core.h"
 #include "fss/runtime/model_cdylib.h"

@@ -126,7 +126,7 @@ carrier travels over* — they cannot themselves ride a carrier:
 Everything else — lifecycle, config, time, capability discovery — is a
 carrier sent **over an established channel** to a port.
 
-**Transport ABI** — `open` / `close` / `get_endpoint` / `bind` / `send_to`:
+**Transport ABI** — `open` / `close` / `get_endpoint` / `bind` / `set_sink` / `send_to`:
 - `bind(local_endpoint, peer_locator)` — resolve `peer_locator` once and
   **install the outbound channel on the endpoint** (`local->send` /
   `local->send_ctx`).  This is where the peer is named; the point of binding.

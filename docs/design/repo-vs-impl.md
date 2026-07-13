@@ -1,4 +1,4 @@
-# FSS — current state (as of 2026-06-17)
+# FSS — current state (as of 2026-07-13)
 
 **This is the active status pointer for the FSS reference repo.**  Detailed design notes follow in `open-issues.md` and the spec at `docs/spec/`.
 
@@ -10,7 +10,7 @@
   - `known_carriers/` — externally-defined protocols where FSS just packages the carrier.  Currently: `tlm/transaction.jsonnet` (IEEE 1666.1), `can/frame.jsonnet`.
   - `core_protocols/` — FSS-defined protocols.  Currently: `config/param_request.jsonnet`, `sim-events/event.jsonnet`, `time-sync/window.jsonnet`.
 - **Tooling**: `tools/fss_compile.py` resolves a carrier shape to the canonical CBOR meta and computes the FNV-1a-64 carrier id.  Standalone.
-- **Code**: `abi/` (header-only C ABI: carrier, endpoint, transport_abi, artefact_abi — vtable `open`/`close`/`get_endpoint`/`bind`/`send_to`; endpoint `{self, receive, send, send_ctx}`); `transports/inproc/`, `transports/shm/`, `transports/zenoh/` (in-process, shared-memory, and network transports); `languages/core-c/` (carrier meta resolver + wire serialiser + runtime hash); `languages/systemc-tlm/`, `languages/rust/`, `languages/python-loader/`, and the FMI artefacts (the four language bindings).  The full 576-cell cross-language transport matrix is green.
+- **Code**: `abi/` (header-only C ABI: carrier, endpoint, transport_abi, artefact_abi — vtable `open`/`close`/`get_endpoint`/`bind`/`set_sink`/`send_to`; endpoint `{self, receive, send, send_ctx}`); `transports/inproc/`, `transports/shm/`, `transports/zenoh/` (in-process, shared-memory, and network transports); `languages/core-c/` (carrier meta resolver + wire serialiser + runtime hash); `languages/systemc-tlm/`, `languages/rust/`, `languages/python-loader/`, and the FMI artefacts (the four language bindings).  The full 576-cell cross-language transport matrix is green.
 
 ## Normative carrier ids (working candidate)
 
@@ -107,16 +107,17 @@ exchange, no negotiation.
 ## Runtime / transports / language bindings
 
 - `abi/` — normative C ABI for the binary-loader transport family
-  (carrier, endpoint, transport vtable, artefact entry points).
+  (carrier, endpoint, transport vtable `open`/`close`/`get_endpoint`/`bind`/`set_sink`/`send_to`, artefact entry points).
 - `transports/<name>/` — one per wire (inproc + shm + zenoh built;
   FMI-binary planned).
 - `languages/<lang>/` — one per language binding (SystemC, Rust,
   Python, and FMI artefacts; all four interoperate in the matrix).
 
 Languages and transports never see each other; both are clients of the
-C ABI.  A network transport reaches an artefact via a process runner
-that consumes it through the in-proc ABI and forwards carriers over the
-wire — so cross-process variation does not multiply per-language work.
+C ABI.  A generic agent (owns `main`, artefact-agnostic) loads its born-with
+control transport, phones home, and constructs and binds artefacts only as
+instructed over a private control path; the orchestrator drives agents and
+selects a transport per edge.
 
 ## Property worth keeping
 

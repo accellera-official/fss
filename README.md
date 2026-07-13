@@ -58,9 +58,11 @@ abi/                   ★ NORMATIVE — reference C ABI (carrier, endpoint, tra
 languages/             per-language FSS runtime bindings
 ├── c/  systemc/  rust/  python/
 transports/            per-transport implementations
-└── inproc/            in-process transport
+├── inproc/            in-process transport
+├── shm/               shared-memory transport
+└── zenoh/             network / cross-host transport
 
-atoms/                 atom registry (fss::, txn::, config::, sim::) — shared by all
+atoms/                 atom registry (core::, txn::, config::, sim::, time::) — shared by all
 
 core_protocols/        FSS-owned protocols (carrier shape + behavioural spec)
 ├── config/            parameter configuration (Jsonnet only)

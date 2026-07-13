@@ -137,7 +137,10 @@ The six kinds above are *things*; a running federation also has two
   orchestrator `fss/config` endpoint that every node pulls from (see
   Fan-in below).  "Orchestrator" is a role, not an object kind — any
   process that drives binds and lifecycle is acting as one (the
-  reference orchestrator is `examples/platforms/can_bus/platform_host`).
+  reference orchestrator is the data-driven engine `runtime/orchestrator/engine.c`
+  (`fss_orchestrate`), invoked via `examples/platforms/can_bus/matrix_host.c`;
+  `platform_host.c` remains only as the untouched reference oracle the agent
+  matrix is checked against).
 
 ## Fan-in and fan-out
 

@@ -480,7 +480,8 @@ While there can and should be a discussion about the exact nature of the ABI's b
 \section{The ABIs}
 \label{sec:abis}
 
-The mechanism rests on three header-only C ABIs. A function-pointer contract is
+The mechanism rests on four ABIs: three header-only C contracts and a fourth,
+the topology ABI, layered on them. A function-pointer contract is
 the one interface every language can both present and call, and it is what makes
 the in-process path a direct call rather than a serialisation (a wire transport
 is free to serialise behind that same call). The \emph{endpoint} ABI moves
@@ -545,6 +546,22 @@ serialising \texttt{send}. Everything the carrier does afterwards is
 \texttt{local->send(local->send\_ctx, carrier)}, with the transport no longer
 involved on a bypass path.
 
+\texttt{bind} installs the \emph{outbound} channel from a locator string; its
+inbound dual is \texttt{set\_sink}, which adopts an already-constructed local
+endpoint as the transport's \emph{receive} sink. Both are needed because a
+cross-process edge is built from both ends: the receiver's agent stands up a
+server channel and hands it the local endpoint to deliver into
+(\texttt{set\_sink}), while the sender's agent \texttt{bind}s its outbound
+endpoint to that channel by locator. A locator cannot express the receive side,
+a live pointer to an endpoint the transport did not itself construct, which is
+why it is a separate verb. The in-process transport needs no \texttt{set\_sink}
+(its \texttt{bind} already wires \texttt{receive} directly) and leaves the slot
+\texttt{NULL}; a shared-memory or Zenoh transport must implement it. An earlier
+draft wired the receive side through a per-transport symbol the driver resolved
+by name; folding it into the vtable keeps the driver free of any
+transport-specific knowledge, so a new transport is a new plugin and no agent is
+recompiled.
+
 
 One might expect the transport-plugin ABI to be nothing but this bind mechanism,
 naming which transport carries a given edge between two endpoints. But the
@@ -565,9 +582,12 @@ void fss_transport_destroy(fss_transport_t *t);
 
 struct fss_transport {
     void *self;
-    /* the transport verb: connect an endpoint */
+    /* the transport verb: connect an endpoint (outbound) */
     int (*bind)(void *self, fss_endpoint_t *local,
                 const char *peer_locator);
+    /* its inbound dual: adopt a live local endpoint
+       as this transport's receive sink */
+    void (*set_sink)(void *self, fss_endpoint_t *local);
     int (*send_to)(void *self, const char *peer_locator,
                    fss_carrier_t *carrier);
     /* placement: build and discover artefacts */
@@ -650,43 +670,30 @@ model an agent can load. A standalone simulator carrying its own transport (QEMU
 say) is the harder case, and is left for later; the aim here is to walk before
 running.
 
-% =====================================================================
-% WORKING NOTE (2026-07-13): what is standard here, and what is deliberately
-% NOT. Surfaced restructuring the PoC so it displays the model rather than
-% merely passing. Three distinctions to fold into the ABI section once settled:
-%
-%  (1) STANDARD: the transport-plugin DLL ABI. An agent must be able to load a
-%      transport it was not compiled against, so that transports can be added
-%      without recompiling agents. That requires a fixed interface a transport
-%      .so/.dylib presents: the factory symbols (fss_transport_create/destroy)
-%      plus the vtable (open/close/get_endpoint/bind/send_to) in transport_abi.h.
-%      The PoC currently LEAKS one operation outside this (a per-transport
-%      set_sink symbol the agent dlsym's, with a K_INPROC/K_SHM/K_ZENOH enum);
-%      the receive-side wiring must instead go through the normative
-%      open("name@inbound-endpoint") form (or set_sink promoted into the vtable),
-%      so the agent holds NO transport-specific knowledge. This IS the
-%      transport-plugin ABI the topology section calls for.
-%
-%  (2) NOT STANDARD: placement and launch. How a process is brought into being
-%      (fork, exec, ssh, a scheduler, a container runtime) and how the born-with
-%      facts reach the agent (argv, environment, an inherited descriptor) are the
-%      launcher's own affair. FSS fixes only WHAT must arrive (which transport to
-%      load, the home locator, the model to host), not HOW. Any placement or
-%      launch mechanism is conformant so long as it delivers those facts.
-%
-%  (3) STANDARD, but language-specific: the AGENT init ABI. The agent is the
-%      loadable unit, one per language (it loads its model as that language
-%      demands: dlopen an FMU, embed CPython for a .py, link a cdylib for
-%      C/SystemC/Rust). The entry point by which a launcher hands an agent its
-%      born-with facts must be fixed PER LANGUAGE (a C entry symbol, a Python
-%      convention, ...), so that any launcher can start any conforming agent of
-%      that language. The generic agent CORE behind those entry points is shared.
-%
-% Also corrected above: dropped "an FMU is packaged this way" as the easy case.
-% It is not: the bare .fmu exports only fmi3* symbols and carries no FSS artefact
-% ABI, endpoints, clock, or protocol; a per-role wrapper supplies all of that.
-% The clean cases are cdylib (C/SystemC/Rust) and the parameterised Python loader.
-% =====================================================================
+\paragraph{What is standard, and what is not.}
+The four ABIs are the whole of the standard: endpoint, artefact,
+transport-plugin, and topology. Everything about \emph{how} a federation is
+assembled lies outside it and is deployment business. The \fssterm{launcher}
+(fork, \texttt{exec}, \texttt{ssh}, a scheduler, a container runtime) and where a
+node is placed are not standardised; FSS fixes only \emph{what} must reach an
+agent, the transport to load and one locator to phone home to, not how those
+facts arrive. Nor is the instruction the topology front door carries: the proof
+of concept drives its agents with a private control carrier bearing no
+standardised atoms (\texttt{meta = NULL}), and the ABI deliberately fixes the
+operations, not the message, so a different runtime may use a different control
+vocabulary. A transport is loadable precisely because that boundary is drawn: an
+agent loads a transport it was never compiled against through the factory
+symbols and the vtable alone, so a new transport is a new plugin and no agent is
+recompiled.
+
+The control transport is itself an ordinary FSS transport, chosen by how the
+agent is launched: shared memory for a co-located fork, Zenoh for a networked
+launch. Its role is to bootstrap the orchestrator-to-agent link; once it has
+carried the first \emph{connect this edge} instruction, the same control path
+selects a transport per data edge, and each selected transport is loaded and
+driven purely through the transport-plugin ABI. The bootstrap medium and the
+data-edge media are thus independent choices, made by the deployment and stated
+over the control path, never compiled into an artefact or an agent.
 
 % =====================================================================
 % WORKING NOTE (2026-07-12): open problem surfaced reviewing the transport
@@ -1853,6 +1860,11 @@ the body, where it is defined in context. Table~\ref{tab:terms} collects them.
     \textbf{Binding}      & Per-language glue turning a model into an artefact; normative only at the carrier boundary it presents. \\
     \textbf{Node}         & A live artefact instance in the topology. \\
     \textbf{Orchestrator} & A \emph{role} rather than an object kind: a process that loads nodes, binds their endpoints, and drives some aspect of lifecycle, configuration, or time. A deployment may have several, partitioned by aspect or subtree (Section~\ref{sec:object-model}). \\
+    \textbf{Agent}        & The loadable, artefact-agnostic process body that owns \texttt{main}: it loads the control transport it was born with, phones home, and then constructs and binds only as instructed over the control path. One generic core plus a per-language model loader; not itself standardised. \\
+    \textbf{Launcher}     & Whatever brings an agent process into being (fork, \texttt{exec}, \texttt{ssh}, a scheduler); outside the standard. It hands the agent its born-with facts by process inheritance, the one handoff no ABI can carry. \\
+    \textbf{Control endpoint} & An agent's well-known front door for the topology ABI: the private instruction to \emph{connect this edge over that transport} arrives here. FSS fixes the operations, not the message form. \\
+    \textbf{Transport-plugin ABI} & The interface a transport \texttt{.so} presents to be loaded and driven without the driver knowing its medium: the factory symbols plus the vtable (\texttt{open}/\texttt{close}/\texttt{get\_endpoint}/\texttt{bind}/\texttt{set\_sink}/\texttt{send\_to}). A new transport is a new plugin; no agent is recompiled. \\
+    \textbf{Topology ABI} & The front door (a control endpoint) through which bindings are stated from outside the artefact; a topology transport implements it and drives the other transports through their transport-plugin ABI. \\
     \bottomrule
   \end{tabularx}
 \end{table}

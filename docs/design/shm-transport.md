@@ -195,8 +195,9 @@ yet — deferred to `open`.
   endpoints (e.g. a bridge's outbound socket to wire downstream).
 
 A `name` with no `=` is the legacy form: register a delivery target, return a
-non-null sentinel, and let the host wire the receive side via `fss_shm_set_sink`
-(back-compat for a bare C sink or a Python receiver that can't be `dlopen`'d).
+non-null sentinel, and let the host wire the receive side via the transport
+vtable's `set_sink` slot (the inbound dual of `bind`; back-compat for a bare C
+sink or a Python receiver that can't be `dlopen`'d).
 
 ### `get_endpoint(node, endpoint_name)`
 

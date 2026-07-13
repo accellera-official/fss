@@ -70,6 +70,7 @@ typedef struct fss_transport {
     fss_endpoint_t *(*get_endpoint)(void *self, fss_node_t *node, const char *endpoint_name);
     int             (*bind)        (void *self, fss_endpoint_t *local,
                                     const char *peer_locator);
+    void            (*set_sink)    (void *self, fss_endpoint_t *local);  /* inbound dual of bind */
     int             (*send_to)     (void *self, const char *peer_locator,
                                     fss_carrier_t *carrier);
 } fss_transport_t;
@@ -81,7 +82,13 @@ named at bind-time, never per-send.  Thereafter the model delivers with
 `local->send(local->send_ctx, carrier)`.  `send_to(peer_locator, carrier)` is
 a **one-shot**: resolve + deliver without installing a standing channel
 (nothing bound, nothing to mutate) — for occasional point-to-point traffic
-such as lifecycle control pings.  Return codes:
+such as lifecycle control pings.  `set_sink(local)` is the **inbound dual of
+`bind`**: where `bind` installs the outbound channel from a locator *string*,
+`set_sink` adopts an already-constructed *local endpoint* (a live pointer, in
+general built on a different transport) as this transport's receive sink, which
+no locator can name.  A cross-process transport (shm, zenoh) MUST implement it;
+the in-process transport leaves it NULL, since its `bind` wires `receive`
+directly.  Return codes:
 
 ```c
 enum {
@@ -115,11 +122,14 @@ and whether a process is forked first.  The locator is
 `"<node>=<path>[@<inbound-endpoint>]"`; the optional `@<ep>` names the
 inbound endpoint to wire as the transport's receive sink (the "connect"
 half of open — so a receiver hosts its model with a single `open`).  A
-cross-process transport may also accept a bare name and let the host wire
-the receive side via a transport-specific `set_sink` (back-compat for a
-bare sink or a peer that cannot be `dlopen`'d, e.g. a Python process).
-Both transports and artefacts are thus `dlopen` plugins against this
-header-only ABI; the host links neither.
+cross-process transport may also accept a bare name (no `=`) and have the
+receive side wired via the vtable's `set_sink` slot instead: this is the
+form the agent runtime uses, since a co-hosted receiver constructs its
+model on its own in-process transport and then adopts that live endpoint
+onto the channel transport — a live pointer no locator can express, and
+the reason `set_sink` is a first-class vtable verb rather than a
+per-transport symbol.  Both transports and artefacts are thus `dlopen`
+plugins against this header-only ABI; the host links neither.
 
 ## Artefact
 

@@ -360,6 +360,9 @@ struct fss_transport {
     /* bind: resolve peer_locator ONCE; install local->send/send_ctx */
     int             (*bind)        (void *self, fss_endpoint_t *local,
                                     const char *peer_locator);
+    /* set_sink: inbound dual of bind; adopt a live local endpoint
+       as the receive sink (cross-process MUST; in-proc leaves NULL) */
+    void            (*set_sink)    (void *self, fss_endpoint_t *local);
     /* send_to: one-shot resolve+deliver; no standing channel */
     int             (*send_to)     (void *self, const char *peer_locator,
                                     fss_carrier_t *carrier);
@@ -903,11 +906,40 @@ M-series Apple silicon · RelWithDebInfo · medians of 10 runs · target work: b
 
 ---
 
+## Assembling a federation
+
+<div class="cols">
+<div>
+
+**Roles** (ring-3, non-normative):
+
+- **Orchestrator** — holds the *plan* and drives; never touches a channel itself.
+- **Agent** — one generic, artefact-agnostic body + a per-language model loader.  Owns `main`; loads its born-with control transport; constructs and binds only as instructed.
+- **Launcher** — brings an agent into being (fork / `exec` / `ssh`); hands it born-with facts by inheritance.  Outside the standard.
+
+</div>
+<div>
+
+**The flow:**
+
+1. Launcher spawns an agent with a **control transport** (shm for a local fork, Zenoh for a networked launch) + one home locator.
+2. Agent phones home; the orchestrator drives it over a private **control protocol** (a raw carrier, `meta = NULL`).
+3. Over that path the orchestrator **selects a transport per data edge** (inproc / shm / Zenoh); the agent stands it up through the transport-plugin ABI — no recompile for a new transport.
+
+</div>
+</div>
+
+<div class="callout green" style="margin-top:0.4em">
+<strong>Standard vs not.</strong>  The four ABIs are the standard.  The launcher, where a node is placed, and the control <em>message</em> form are deployment business — <code>fss_orchestrate</code> derives placement from the plan and drives every node, co-located or remote, through the same control path.
+</div>
+
+---
+
 <!-- _class: section-divider -->
 
 ## Status & What's Next
 
-Phase 2 round-trip works
+Refactor to display the model: done — 576-cell agent matrix green
 
 ---
 
@@ -924,7 +956,7 @@ Phase 2 round-trip works
 - ✅ Atom registry rebuild — 5 namespaces (`core::`, `txn::`, `config::`, `sim::`, `time::`); width-agnostic role atoms (`txn::Locator`, `txn::Operation`, `txn::Length`)
 - ✅ TLM carrier — 10-field faithful TLM-2.0 GP (`known_carriers/tlm/transaction.jsonnet`)
 - ✅ CAN carrier — classic CAN frame reusing `txn::` roles + inline `can::Ide` (`known_carriers/can/frame.jsonnet`)
-- ✅ Endpoint ABI: unified `fss_carrier_fn`; `{self, receive, send, send_ctx}` (no `peer`); transport vtable: `open/close/get_endpoint/bind/send_to` (no `transport->send`)
+- ✅ Endpoint ABI: unified `fss_carrier_fn`; `{self, receive, send, send_ctx}` (no `peer`); transport vtable: `open/close/get_endpoint/bind/set_sink/send_to` (no `transport->send`; `set_sink` = inbound dual of `bind`)
 - ✅ Lifecycle as protocol: `sim::event` to the `fss/sim` standard endpoint (no `fss_start` ABI verb)
 
 **Implementation:**
@@ -937,11 +969,12 @@ Phase 2 round-trip works
 </div>
 <div>
 
-**Working demo (in-process round-trip):**
-- ✅ `load_probe` host program: `open → get_endpoint → bind → send_to(fss/sim, Started) → send → send_to(fss/sim, Stopped)`
-- ✅ `fss_spi_memory_systemc.dylib` receives carrier, dispatches via psystemc cross-thread queue, responds in-place
-- ✅ RTLD_LOCAL isolation verified — host has no SystemC; DLL has its own kernel
-- ✅ ctest 7/7 green
+**Working demo — the CAN platform matrix:**
+- ✅ Data-driven orchestrator engine (`runtime/orchestrator/engine.c`) + generic agents (`runtime/agent-core`); launcher forks/execs agents with born-with control transport
+- ✅ Full **576-cell** matrix green: init × ctrl × dev ∈ {SystemC, Rust, Python, FMI} × hop1 × hop2 ∈ {inproc, shm, zenoh}
+- ✅ Control transport bootstraps orchestrator↔agent, then the per-edge data transport is chosen over the control path
+- ✅ Reference `platform_host.c` oracle 256/256, untouched
+- ✅ Minimal path also intact: `load_probe` in-proc round-trip, RTLD_LOCAL kernel isolation
 
 **Examples (various states):**
 - ✅ in-proc plugin

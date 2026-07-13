@@ -45,17 +45,19 @@ field.
   queryable/subscriber — see `set_sink`); returns the real node so
   `get_endpoint` can resolve its other endpoints.  Only flat bytes cross the
   session; the model runs in this process.  A bare name (no `=`) is the legacy
-  sentinel form (host wires the sink via `fss_zenoh_set_sink`).
+  sentinel form (host wires the sink via the vtable's `set_sink` slot).
 - **`bind(local, peer_key)`** — install `local->send`: the `z_get` request/reply
   fn (default) or the `z_put` publish fn (pubsub).  `peer_key` is the peer's
   key expression.
 - **`send_to(peer_key, c)`** — one-shot of the same.
-- **`fss_zenoh_set_sink(transport, sink)`** — extra exported symbol (mirrors
-  `fss_shm_set_sink`): declares the receive side on this node's `key` prefix —
-  a `z_queryable` (request/reply) whose handler delivers to the sink then
-  replies with the mutated bytes + status, or a `z_subscriber` (pubsub) whose
-  handler just delivers.  `open(...@<ep>)` calls this internally; a host only
-  calls it directly for a bare sink or a peer that can't be `dlopen`'d.
+- **`set_sink(transport, sink)`** — normative transport vtable slot (the
+  inbound dual of `bind`): declares the receive side on this node's `key`
+  prefix — a `z_queryable` (request/reply) whose handler delivers to the sink
+  then replies with the mutated bytes + status, or a `z_subscriber` (pubsub)
+  whose handler just delivers.  `open(...@<ep>)` calls this internally; a host
+  calls it directly for a bare sink or a peer that can't be `dlopen`'d.  The
+  vtable slot replaces the earlier per-transport exported symbol
+  (`fss_zenoh_set_sink`) that a driver had to resolve by name.
 
 ## Wire framing
 
