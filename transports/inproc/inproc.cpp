@@ -183,6 +183,7 @@ fss_transport_create(const char * /*config*/)
     s->transport.close        = inproc_close;
     s->transport.get_endpoint = inproc_get_endpoint;
     s->transport.bind         = inproc_bind;
+    s->transport.set_sink     = nullptr;   /* in-proc bind already wires receive (transport_abi.h) */
     s->transport.send_to      = inproc_send_to;
     return &s->transport;
 }

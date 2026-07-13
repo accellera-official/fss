@@ -742,6 +742,14 @@ static int shm_send_to_vt(void *self, const char *peer_locator, fss_carrier_t *c
     return s->round_trip ? shm_request_reply(s, carrier) : shm_write_slot(s, carrier);
 }
 
+/* set_sink(self, local): the vtable inbound-install verb (transport_abi.h).
+ * Same effect as the fss_shm_set_sink symbol below, but reached through the
+ * standard vtable so a host needs no per-transport symbol name. */
+static void shm_set_sink_vt(void *self, fss_endpoint_t *local)
+{
+    shm_install_sink((shm_state *)self, local);
+}
+
 /* ── public extra symbol ──────────────────────────────────────────────────── */
 
 FSS_EXPORT void fss_shm_set_sink(fss_transport_t *transport, fss_endpoint_t *sink)
@@ -790,6 +798,7 @@ FSS_EXPORT fss_transport_t *fss_transport_create(const char *config)
     s->transport.close        = shm_close_vt;
     s->transport.get_endpoint = shm_get_endpoint_vt;
     s->transport.bind         = shm_bind_vt;
+    s->transport.set_sink     = shm_set_sink_vt;
     s->transport.send_to      = shm_send_to_vt;
 
     if (shm_setup(s, channel, is_creator, round_trip) != 0) {

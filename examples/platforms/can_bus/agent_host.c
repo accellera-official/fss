@@ -119,12 +119,13 @@ static int load_inproc(const char *plugin, inproc_lib *lib)
  * a forked on-host agent that transport is shm; the launcher would pick zenoh for
  * a remote agent, or direct in-proc for a co-hosted one.  Choosing the transport
  * IS choosing the launch mode. */
-typedef void (*set_sink_fn_t)(fss_transport_t *, fss_endpoint_t *);
-typedef struct { void *dl; create_fn_t create; destroy_fn_t destroy; set_sink_fn_t set_sink; } shm_lib;
+typedef struct { void *dl; create_fn_t create; destroy_fn_t destroy; } shm_lib;
 
-/* Load a cross-process CHANNEL transport (shm or zenoh).  Both expose the factory
- * symbols + a set_sink; only the set_sink name differs, so try both (as the
- * reference's load_transport does). */
+/* Load a cross-process CHANNEL transport (shm or zenoh).  Only the standard
+ * factory symbols are resolved: the inbound sink is installed through the
+ * transport's own vtable slot (t->set_sink, transport_abi.h), so the agent
+ * knows no per-transport symbol name and no transport-kind enum.  New transport
+ * = new plugin, zero agent recompile. */
 static int load_channel(const char *plugin, shm_lib *lib)
 {
     memset(lib, 0, sizeof(*lib));
@@ -132,10 +133,8 @@ static int load_channel(const char *plugin, shm_lib *lib)
     if (!lib->dl) { fprintf(stderr, "[FAIL] dlopen %s: %s\n", plugin, dlerror()); return 1; }
     lib->create   = (create_fn_t) dlsym(lib->dl, "fss_transport_create");
     lib->destroy  = (destroy_fn_t)dlsym(lib->dl, "fss_transport_destroy");
-    lib->set_sink = (set_sink_fn_t)dlsym(lib->dl, "fss_shm_set_sink");
-    if (!lib->set_sink) lib->set_sink = (set_sink_fn_t)dlsym(lib->dl, "fss_zenoh_set_sink");
-    if (!lib->create || !lib->destroy || !lib->set_sink) {
-        fprintf(stderr, "[FAIL] dlsym channel: %s\n", dlerror()); return 1;
+    if (!lib->create || !lib->destroy) {
+        fprintf(stderr, "[FAIL] dlsym channel factory: %s\n", dlerror()); return 1;
     }
     return 0;
 }
@@ -458,10 +457,10 @@ static int ctrl_interpret(void *self, fss_carrier_t *c)
         if (in->flags & FLAG_COUNT) {   /* wrap the data sink with the frame oracle */
             A->cs.inner = ep; A->cs.count = (int *)&A->count;
             A->count_sink.self = &A->cs; A->count_sink.receive = counting_receive;
-            lib->set_sink(t, &A->count_sink);
+            t->set_sink(t->self, &A->count_sink);
             A->counting = 1;
         } else {
-            lib->set_sink(t, ep);
+            t->set_sink(t->self, ep);
         }
         A->in_zen[A->n_inbound] = (char)zenoh;
         A->inbound[A->n_inbound++] = t;
@@ -537,7 +536,7 @@ static int fss_agent_run(const char *inproc_plugin, const char *shm_plugin,
     if (!ctl) { fprintf(stderr, "[FAIL] agent: control create(%s)\n", cfg); return 1; }
     fss_endpoint_t control; memset(&control, 0, sizeof(control));
     control.self = &A; control.receive = ctrl_interpret;
-    A.shm.set_sink(ctl, &control);
+    ctl->set_sink(ctl->self, &control);
 
     for (int w = 0; w < 30000 && !A.done; w += 5) msleep(5);
     if (!A.done) { fprintf(stderr, "[FAIL] agent: no DONE\n"); return 1; }
@@ -612,7 +611,7 @@ static fss_transport_t *orch_server(shm_lib *lib, int zenoh, int rt, const char 
 {
     char cfg[256]; chan_server_cfg(zenoh, rt, name, role, zrv, cfg, sizeof(cfg));
     fss_transport_t *t = shm_create_retry(lib, cfg);
-    if (t) lib->set_sink(t, sink);
+    if (t) t->set_sink(t->self, sink);
     return t;
 }
 static fss_transport_t *orch_client(shm_lib *lib, int zenoh, int rt, const char *name,

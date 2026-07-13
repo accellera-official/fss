@@ -23,12 +23,26 @@
  * transport family may define its own in-process rendezvous, but
  * interoperates with this one only through the carrier.
  *
- * Transport ABI = open / close / get_endpoint / bind / send_to.
+ * Transport ABI = open / close / get_endpoint / bind / set_sink / send_to.
  *   - bind(local, peer_locator) resolves the peer locator ONCE and installs
  *     the outbound channel on the endpoint (local->send / local->send_ctx).
  *     The peer is named at bind-time, never per-send.  Thereafter the model
  *     delivers with `local->send(local->send_ctx, carrier)` — a direct
  *     invocation of the installed callback, with no transport on the hot path.
+ *   - set_sink(local) is the INBOUND DUAL of bind: it installs an
+ *     already-constructed endpoint as this transport's receive sink, so that
+ *     carriers arriving on the transport (a cross-process reader thread, a
+ *     zenoh queryable/subscriber) are delivered by `local->receive(local->self,
+ *     carrier)`.  Where bind names its peer with a string locator, set_sink
+ *     cannot: the sink is a LIVE endpoint the caller already holds (constructed
+ *     on a DIFFERENT transport, e.g. the agent's in-proc construction
+ *     transport), and a raw endpoint pointer is not expressible as a locator.
+ *     An in-proc transport whose bind already performs receive wiring
+ *     (local->send = peer->receive) leaves this slot NULL; a cross-process
+ *     transport (shm, zenoh) MUST implement it.  It is the receive-side
+ *     counterpart the `open("name@ep")` auto-wire covers only when the
+ *     transport itself constructed the artefact — set_sink is the general form
+ *     for an endpoint the transport did not construct.
  *   - send_to(peer_locator, carrier) is a ONE-SHOT: resolve + deliver without
  *     installing a standing channel.  For occasional point-to-point traffic —
  *     e.g. lifecycle control pings — where a standing channel is unwarranted.
@@ -128,6 +142,15 @@ struct fss_transport {
      * Delivery thereafter is local->send(local->send_ctx, carrier) — no transport call. */
     int             (*bind)        (void *self, fss_endpoint_t *local,
                                     const char *peer_locator);
+    /* set_sink(local): install `local` as this transport's inbound receive
+     * sink — the dual of bind (transport_abi.h §above).  Carriers arriving on
+     * the transport are delivered via local->receive(local->self, carrier).
+     * The sink is a live endpoint pointer, not a locator, precisely because it
+     * was (in general) constructed on a DIFFERENT transport.  A cross-process
+     * transport (shm/zenoh) MUST implement this; an in-proc transport whose
+     * bind already wires receive MAY leave it NULL.  The host must check for
+     * NULL before calling. */
+    void            (*set_sink)    (void *self, fss_endpoint_t *local);
     /* send_to(peer_locator, carrier): one-shot resolve + deliver, no standing
      * channel installed (nothing bound, nothing to mutate).  Returns the peer
      * receive's status, or FSS_SEND_UNBOUND if the locator did not resolve. */

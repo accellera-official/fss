@@ -571,6 +571,14 @@ static int zenoh_send_to_vt(void *self, const char *peer_locator, fss_carrier_t 
     return s->pubsub ? zenoh_put_send(&ch, carrier) : zenoh_query_send(&ch, carrier);
 }
 
+/* set_sink(self, local): the vtable inbound-install verb (transport_abi.h).
+ * Same effect as the fss_zenoh_set_sink symbol below, reached through the
+ * standard vtable so a host needs no per-transport symbol name. */
+static void zenoh_set_sink_vt(void *self, fss_endpoint_t *local)
+{
+    zenoh_install_sink((zenoh_state *)self, local);
+}
+
 /* ── public extra symbol ──────────────────────────────────────────────────── */
 
 FSS_EXPORT void fss_zenoh_set_sink(fss_transport_t *transport, fss_endpoint_t *sink)
@@ -661,6 +669,7 @@ FSS_EXPORT fss_transport_t *fss_transport_create(const char *config)
     s->transport.close        = zenoh_close_vt;
     s->transport.get_endpoint = zenoh_get_endpoint_vt;
     s->transport.bind         = zenoh_bind_vt;
+    s->transport.set_sink     = zenoh_set_sink_vt;
     s->transport.send_to      = zenoh_send_to_vt;
     return &s->transport;
 }
