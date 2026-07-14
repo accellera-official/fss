@@ -145,6 +145,11 @@ there must be a clear route to covering new interfaces which do not require year
 specifies a specific interface implementation is, in the humble opinion of the author, simply useless. Also notice that the FSS atoms must cover all
 protocols, from all simulators (without favour).
 
+The single criterion for choosing atoms is \emph{interoperability}. What we want to avoid is that two independent
+simulators that implement the same feature of an interface in the same way, 
+label it in their meta with \emph{different} atoms; interoperability is lost for no reason,
+and avoiding exactly this is the heart of the proposal.
+
 While the critical premise of this paper is that \emph{atoms} should be the basis of an interoperability standard, we also believe that
 the standardization should happen in the Accellera FSS working group. Here we propose simply the means by which such communication
 can be transported.
@@ -199,31 +204,13 @@ in Figure~\ref{fig:layers}. This paper focuses on how this can be achieved, with
   \label{fig:layers}
 \end{figure}
 
-\paragraph{Why these atoms, and whose job it is.}
-The single criterion for choosing atoms is \emph{interoperability}, and getting
-it right is the working group's standing responsibility, not a property that
-falls out of the mechanism. The mechanism is neutral: it will faithfully carry
-whatever atoms are declared. The value is created entirely by the choice of the
-atoms themselves. The failure mode to design against is precise: two independent
-simulators that implement the same feature of an interface in the same way, yet
-label it in their meta with \emph{different} atoms. Nothing then bridges them,
-though nothing needed to keep them apart; interoperability is lost for no reason,
-and avoiding exactly this is the heart of the proposal. Granularity is the live
-design axis: a larger, coarser atom captures a whole feature in one label but
-matches fewer partners; a smaller, finer atom composes more freely but multiplies
-the vocabulary two implementers must agree on. Where to sit on that axis, and when
-to promote a role to the shared registry versus leave it inline
-(\S\ref{sec:atoms}), is a judgement the working group must make per interface. The
-standard fixes how atoms are carried; which atoms exist, and at what grain, is the
-work that makes the carrying worthwhile.
-
 
 %Atoms are only half of interoperability; the other half is \emph{reuse}. A
 %model's value rises once it can be dropped into a context its author never
 %anticipated, so
 \subsection{Topology}
 \label{sec:topology}
-Topology consists of two parts: the construction and placement of artefacts in a
+Topology turns out to be important. It consists of two parts: the construction and placement of artefacts in a
 federated simulation, and the connections between those parts.
 Many transports are capable of both; all transports are capable, in some shape or
 form, of at least the second, routing messages between parts.
@@ -239,19 +226,23 @@ how this information should be relayed to a set of transports.
 %itself.
 
 %Instead, 
-The proposal introduces a \fssterm{topology ABI}: a common interface,
-distinct from any one transport, through which an integrator states the bindings
-and a transport realises them however it wishes. It is called a topology ABI, not
-a transport ABI, deliberately: it exists to abstract \emph{away} from any specific
-transport. Any number of transports may implement it, and the transport that
-implements it need not be the one that carries the data, one transport can own the
-topology while others move the traffic. Wrapping a transport to present this ABI
-is relatively trivial, and it keeps routing entirely the transport's own affair.
-For this to work the interface is layered: the topology ABI proper, by which
-a transport is told the bindings to achieve; the artefact ABI, by which artefacts
-are constructed and their endpoints resolved; and the endpoint ABI (a
-\texttt{send}/\texttt{receive} pair) by which carriers move to and from a model.
+The proposal is to have one "special" interface, following the same lines as the other interfaces, using carriers and atoms, but this \fssterm{topology ABI} would specifically be part of the foundational standard, and be relied upon to build simulation topologies. Again, the idea is to be independent of any specific transport mechanism, but through the topology ABI an integrator states the bindings they want
+and transports realise them however they wish. Also note, the transport that carries the topology ABI may not be the same transport that is then bound between other interfaces.
 
+
+This leads to a `bootstrapping' problem. How does a simulator know what transport to use to connect to others? For this we propose some degree of standardisation around the ``placement'' of simulators: namely, we propose that simulator artefacts (wrapped in an FSS-compliant manner) must expose a command-line option to allow a \fssterm{breadcrumb} to be passed to inform this initial behaviour. The breadcrumb may simply be some JSON, or other data needed to identify the transport being used and make the initial connection. The proposal is that a similar API should be provided for the case where the artefact is loaded as a shared library. In effect we are using the command line (or shared-library API) as a form of transport itself, one that can be guaranteed to exist.
+
+
+% It is called a topology ABI, not
+% a transport ABI, deliberately: it exists to abstract \emph{away} from any specific
+% transport. Any number of transports may implement it, and the transport that
+% implements it need not be the one that carries the data, one transport can own the
+% topology while others move the traffic. Wrapping a transport to present this ABI
+% is relatively trivial, and it keeps routing entirely the transport's own affair.
+% For this to work the interface is layered: the topology ABI proper, by which
+% a transport is told the bindings to achieve; the artefact ABI, by which artefacts
+% are constructed and their endpoints resolved; and the endpoint ABI (a
+% \texttt{send}/\texttt{receive} pair) by which carriers move to and from a model.
 
 Hence \fssterm{artefacts} (a loadable component wrapping a simulation model,
 and, to this degree, transports are artefacts too) declare named
@@ -259,6 +250,7 @@ and, to this degree, transports are artefacts too) declare named
 are then \fssterm{bound} by a transport: bind resolves a
 \fssterm{locator} (the name identifying a peer endpoint) and wires the local
 endpoint to it.
+What to bind is provided through the Topology ABI.
 Many transports will use these locators directly to achieve routing.
 Others may locate the endpoints and organize to connect to them directly:
 in the simplest case, an in-process 1:1 bind, the
@@ -266,7 +258,7 @@ mapping collapses to the identity \texttt{local->send~=~peer->receive} and there
 is no routing left to perform at all: the two endpoints exchange carriers
 directly, which is also why the in-process path is so cheap.
 What is important is that the mapping is chosen by the
-integrator, and there is no requirement on the transport to interrogate the content of the message to perform routing.
+integrator.
 
 %the integrator, who must determine the routing in any case, supplies the
 %mapping up front through a standard ABI. A model declares named
@@ -284,64 +276,32 @@ integrator, and there is no requirement on the transport to interrogate the cont
 %second pillar of the proposal: atoms keep the transport ignorant of
 %\emph{meaning}, binding keeps it ignorant of \emph{topology}.
 
-FSS \emph{does} standardize how a topology is realised, just not as a description a
-transport must read. Three things are fixed: the topology ABI (the control endpoint
-through which bindings are stated), the \texttt{control::instr} carrier and its
-\texttt{control::} atoms (the vocabulary in which each binding is stated), and the
-\fssterm{breadcrumb} that bootstraps an agent (a fixed JSON form, injected by a
-standard CLI flag or the in-process \texttt{fss\_topology\_transport\_init} entry).
-What is \emph{not} fixed is the whole-federation \emph{plan}, the declarative set of
-participants and edges: the orchestrator (the role that loads the components and
-drives their binding and lifecycle) holds that however it likes (C code in the
-proof of concept) and turns it into standard per-edge instructions. A future
-working group could standardize declarative topology atoms for the plan too, which
-may simplify authoring; they would be consumed by an orchestrator and turned into
-the same per-edge mappings, never handed to a transport to interpret. The transport
-layer stays oblivious to the plan; only the orchestrator reads it.
 
-\subsubsection*{The artefact side, and choosing a transport per edge}
+
+% For this to work, we need to specify a known endpoint that 
+% just not as a description a
+% transport must read. Three things are fixed: the topology ABI (the control endpoint
+% through which bindings are stated), the \texttt{control::instr} carrier and its
+% \texttt{control::} atoms (the vocabulary in which each binding is stated), and the
+% \fssterm{breadcrumb} that bootstraps an agent (a fixed JSON form, injected by a
+% standard CLI flag or the in-process \texttt{fss\_topology\_transport\_init} entry).
+% What is \emph{not} fixed is the whole-federation \emph{plan}, the declarative set of
+% participants and edges: the orchestrator (the role that loads the components and
+% drives their binding and lifecycle) holds that however it likes (C code in the
+% proof of concept) and turns it into standard per-edge instructions. A future
+% working group could standardize declarative topology atoms for the plan too, which
+% may simplify authoring; they would be consumed by an orchestrator and turned into
+% the same per-edge mappings, never handed to a transport to interpret. The transport
+% layer stays oblivious to the plan; only the orchestrator reads it.
 
 A single transport carrying everything is the easy case. The hard case, and the
 one that makes a topology ABI worthwhile, is heterogeneity: SilKit for an SPI
 link, shared memory for some TLM, Zenoh for configuration, all on one artefact.
 No single transport carries all of these, so the choice of transport is
-\emph{per-endpoint}, and something must express that choice.
-
-That choice is expressed \emph{through the topology ABI}. Every artefact presents
-a well-known \fssterm{control endpoint}; the integrator (or an orchestrator acting
-for it) tells it, over that ABI, what to connect and, optionally, which transport
-to use, in the simplest form a single string naming the transport to apply to a
-named edge. FSS fixes both the operations and a portable form for them: the
-instruction rides a standard described carrier (\texttt{control::instr}), self-describing
-like any other, so an independently built agent can read it. A topology
-transport that already carries its own topology information may adapt that native
-form onto the standard carrier, which is the interoperability floor, not the only
-permitted shape. \texttt{control::instr} is an ordinary described carrier, chosen,
-documented, and consumed exactly like any other (\S\ref{sec:protocols}); what sets
-it apart is its \emph{role}, not its form. Every other carrier is \emph{carried by}
-the fabric; this one is \emph{used by} it, to wire itself into being. That makes it
-foundational: a topology transport must understand it to function at all. Crucially
-the artefact still names no transport of its own; the transport is named \emph{to}
-it, from outside.
-
-The control endpoint is best understood as the artefact's share of the topology
-ABI: a \fssterm{topology transport} (a transport that also implements this ABI)
-receives the instruction and, behind it, uses the ordinary artefact ABI
-(\texttt{fss\_get\_endpoint} then installing an endpoint's \texttt{send}) to
-realise the binding. There is no separate mechanism, the instruction arrives, and
-the topology transport turns it into artefact-ABI calls in the artefact's own
-address space, which is the only place a \texttt{send} can be installed.
-
-One genuine seam remains, which the proof of concept manages rather than erases.
-Installing a transport on an endpoint is a local act, so every transport an
-artefact may use must already be present in its process; populating that set is a
-deployment concern, outside FSS. For a topology transport to drive those
-transports uniformly they must present an agreed \fssterm{transport-plugin ABI}
-(detailed below). The proof of concept fixes exactly this interface and
-drives in-process, shared-memory and Zenoh plugins through it, selecting the
-transport per edge so that one artefact's endpoints may ride different media. What
-stays the topology transport's own affair is only how it realises a selection on
-its medium, and the richer per-endpoint selection semantics surveyed below.
+\emph{per-endpoint}, and something must express that choice. How that choice is
+stated, and how a transport is loaded and driven to realise it, is the subject of
+the ABIs developed in Section~\ref{sec:abis}; the artefact itself names no
+transport, the choice is made \emph{for} it, from outside.
 
 %Today every simulator pairing is a custom bridge: an $N\times M$ matrix. The
 %matrix collapses once every tool speaks one shared language, but they do not. The
@@ -349,7 +309,7 @@ its medium, and the richer per-endpoint selection semantics surveyed below.
 %bridges become unnecessary, or trivial. This needs a self-describing, typed data
 %\lword{carrier}. The carrier is
 %not a new wire format; it is a thin accounting layer over bytes the tool already
-%has, expressed entirely in existing standards: 
+%has, expressed entirely in existing standards:
 
 
 \section{The proposal in brief}
@@ -664,7 +624,11 @@ register, \texttt{bind} to wire a local endpoint to a remote locator, choosing t
 transport per edge. The instruction that states those bindings rides a standard
 described carrier on the control endpoint (\texttt{control::instr}); what the ABI
 leaves open is only the richer per-endpoint selection semantics, not the message
-form.
+form. \texttt{control::instr} is an ordinary described carrier, chosen, documented,
+and consumed exactly like any other (\S\ref{sec:protocols}); what sets it apart is
+its \emph{role}, not its form: every other carrier is \emph{carried by} the fabric,
+whereas this one is \emph{used by} it, to wire itself into being. That makes it
+foundational, a topology transport must understand it to function at all.
 
 The loading is address-space bound, so a topology transport can only \texttt{dlopen}
 and drive a plugin in its own process. For a remote edge the plugin must be present
