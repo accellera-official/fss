@@ -11,17 +11,18 @@
  *
  * The instruction rides the standard, self-describing `control::instr` carrier
  * (core_protocols/control/, id FSS_CONTROL_ID): a normative FSS carrier with
- * meta, consumed like any other (id-recognise or meta-resolve).  What stays the
- * runtime's own affair (NON-NORMATIVE) is the instruction VOCABULARY below — the
- * opcodes and the order an orchestrator drives them in; a different runtime may
- * use a different vocabulary over the same standard carrier machinery.
+ * meta, consumed like any other (id-recognise or meta-resolve).  The opcodes
+ * below are the C spelling of the standard control::OpCode encoding, so an
+ * independently built agent speaks the same vocabulary.  What stays the runtime's
+ * own affair (NON-NORMATIVE) is only the PLAN: which instructions it issues, and
+ * in what order, to realise a particular topology.
  *
  * The instruction is round-trip: the orchestrator sends a filled fss_ctrl_instr
  * in the carrier's data region, the agent interprets it and writes `status` back
  * in place (control::Status is mutable_by:'target'), and the round-trip returns
  * the mutated struct.  v0.1 carries every field inline, so the data region is
  * the flat struct below; the payload therefore fits the control transport's slot
- * (the reference shm slot is 256 B — a transport property, chosen via the
+ * (the reference shm slot is 256 B, a transport property chosen via the
  * breadcrumb, not a property of this protocol).
  */
 #ifndef FSS_RUNTIME_CONTROL_PROTOCOL_H

@@ -266,17 +266,20 @@ integrator, and there is no requirement on the transport to interrogate the cont
 %second pillar of the proposal: atoms keep the transport ignorant of
 %\emph{meaning}, binding keeps it ignorant of \emph{topology}.
 
-We do not standardize a description of the topology
-%, as we would still need an agreed transport interface that consumed such a description.
-%Rather,
-though that may simplify things! The FSS working group might
-standardize atoms specifically used to specify topology; these might, for
-instance, be passed to an \fssterm{orchestrator} (the role that loads the
-components and drives their binding and lifecycle) to construct a set of simulation participants. The
-point is that the transport layer can be totally oblivious to this (and
-for a proof of concept, it is not required). An artefact, operating as an orchestrator, may consume this (or any other)
-information - standard or not - and use it to drive the mappings given to a transport, rather than standardising a description
-and having transports be obliged to consume that description.
+FSS \emph{does} standardize how a topology is realised, just not as a description a
+transport must read. Three things are fixed: the topology ABI (the control endpoint
+through which bindings are stated), the \texttt{control::instr} carrier and its
+\texttt{control::} atoms (the vocabulary in which each binding is stated), and the
+\fssterm{breadcrumb} that bootstraps an agent (a fixed JSON form, injected by a
+standard CLI flag or the in-process \texttt{fss\_topology\_transport\_init} entry).
+What is \emph{not} fixed is the whole-federation \emph{plan}, the declarative set of
+participants and edges: the orchestrator (the role that loads the components and
+drives their binding and lifecycle) holds that however it likes (C code in the
+proof of concept) and turns it into standard per-edge instructions. A future
+working group could standardize declarative topology atoms for the plan too, which
+may simplify authoring; they would be consumed by an orchestrator and turned into
+the same per-edge mappings, never handed to a transport to interpret. The transport
+layer stays oblivious to the plan; only the orchestrator reads it.
 
 \subsubsection*{The artefact side, and choosing a transport per edge}
 
@@ -310,16 +313,12 @@ One genuine seam remains, which the proof of concept manages rather than erases.
 Installing a transport on an endpoint is a local act, so every transport an
 artefact may use must already be present in its process; populating that set is a
 deployment concern, outside FSS. For a topology transport to drive those
-transports uniformly they must present an agreed \fssterm{transport-plugin ABI}: a
-small set of operations along the lines of \emph{what name shall I know you by},
-\emph{register this endpoint}, and \emph{bind this local endpoint to that remote
-locator on your medium}. The proof of concept fixes exactly this interface and
+transports uniformly they must present an agreed \fssterm{transport-plugin ABI}
+(detailed below). The proof of concept fixes exactly this interface and
 drives in-process, shared-memory and Zenoh plugins through it, selecting the
-transport per edge so that one artefact's endpoints may ride different media. The
-instruction that states each selection now rides that same standard described
-carrier (\texttt{control::instr}); what stays the topology transport's own affair
-is only how it realises a selection on its medium, and the richer per-endpoint
-selection semantics surveyed below.
+transport per edge so that one artefact's endpoints may ride different media. What
+stays the topology transport's own affair is only how it realises a selection on
+its medium, and the richer per-endpoint selection semantics surveyed below.
 
 %Today every simulator pairing is a custom bridge: an $N\times M$ matrix. The
 %matrix collapses once every tool speaks one shared language, but they do not. The
@@ -627,9 +626,7 @@ in a process that already knows its transports. The topology ABI removes that
 assumption: it is the front door, an artefact's well-known \fssterm{control
 endpoint} (Section~\ref{sec:topology}), through which
 an integrator, or a topology transport acting for it, says \emph{connect
-this edge, over that transport} without holding either pointer itself. The form
-that instruction takes is the caller's affair; FSS standardises the ABI, not a
-message.
+this edge, over that transport} without holding either pointer itself.
 
 A topology transport implements this front door and, behind it, drives the
 other transports through their transport-plugin ABI, loading a plugin, learning
@@ -1871,7 +1868,7 @@ the body, where it is defined in context. Table~\ref{tab:terms} collects them.
     \textbf{Agent}        & The loadable, artefact-agnostic process body that owns \texttt{main}: it loads the control transport named in its \fssterm{breadcrumb}, phones home, and then constructs and binds only as instructed over the control path. One generic core plus a per-language model loader; not itself standardised, but it must speak the standard breadcrumb and control carrier. \\
     \textbf{Launcher}     & Whatever brings an agent process into being (fork, \texttt{exec}, \texttt{ssh}, a scheduler); outside the standard. It hands the agent its born-with facts by process inheritance, the one handoff no ABI can carry. \\
     \textbf{Breadcrumb}   & The one fact a launcher hands an agent to bootstrap control: which control transport to load and where to phone home, as a small JSON string. Delivered by process inheritance or the in-process \texttt{fss\_topology\_transport\_init} entry; its grammar is standard, the mapping from a model's native config onto it is not. \\
-    \textbf{Control endpoint} & An agent's well-known front door for the topology ABI: the instruction to \emph{connect this edge over that transport} arrives here as a standard \texttt{control::instr} carrier. FSS fixes the operations and this portable form; the instruction \emph{vocabulary} (which ops, in what order) stays the runtime's. \\
+    \textbf{Control endpoint} & An agent's well-known front door for the topology ABI: the instruction to \emph{connect this edge over that transport} arrives here as a standard \texttt{control::instr} carrier. FSS fixes the operations, the carrier, and the \texttt{control::} atom vocabulary; what stays the runtime's is only the \emph{plan} (which edges, in what order). \\
     \textbf{Transport-plugin ABI} & The interface a transport \texttt{.so} presents to be loaded and driven without the driver knowing its medium: the factory symbols plus the vtable (\texttt{open}/\texttt{close}/\texttt{get\_endpoint}/\texttt{bind}/\texttt{set\_sink}/\texttt{send\_to}). A new transport is a new plugin; no agent is recompiled. \\
     \textbf{Topology ABI} & The front door (a control endpoint) through which bindings are stated from outside the artefact; a topology transport implements it and drives the other transports through their transport-plugin ABI. \\
     \bottomrule

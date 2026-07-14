@@ -283,10 +283,11 @@ The control carrier is delivered to the agent's **control endpoint**, which
 is NOT a reserved `fss/<name>` port; it is the endpoint the agent registers
 on the transport it loaded from the breadcrumb.
 
-The **instruction vocabulary** (which operations — Construct, Server, Client,
-Bind, Arm, Stop, Done — and the sequence in which the orchestrator issues
-them) is the orchestrator runtime's own affair and is **non-normative**;
-only the carrier form is standardised here.
+The operation set (Construct, Server, Client, Bind, Arm, Stop, Done) is the
+standard `control::OpCode` encoding, so any conforming agent speaks it.  What
+stays the orchestrator runtime's own affair, and is **non-normative**, is only
+the *plan*: which instructions it issues, and in what order, to realise a
+particular topology.
 
 The 256-byte limit on the SHM transport's data slot (`SLOT_DATA_CAP`) is a
 property of that transport (applied uniformly to all carriers crossing it),

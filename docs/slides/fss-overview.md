@@ -930,7 +930,7 @@ M-series Apple silicon · RelWithDebInfo · medians of 10 runs · target work: b
 </div>
 
 <div class="callout green" style="margin-top:0.4em">
-<strong>Standard vs not.</strong>  The four ABIs are the standard; the breadcrumb convention and the <code>control::instr</code> carrier are now also standard.  The launcher, where a participant is placed, and the instruction vocabulary/ordering (Construct/Server/Client/Bind/Arm/Stop/Done) are the runtime's own affair — non-normative.
+<strong>Standard vs not.</strong>  The four ABIs are the standard; the breadcrumb convention and the <code>control::instr</code> carrier (with its <code>control::</code> op vocabulary) are now also standard.  The launcher, where a participant is placed, and the <em>plan</em> (which edges the orchestrator wires, in what order) are the runtime's own affair — non-normative.
 </div>
 
 ---
