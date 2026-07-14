@@ -374,6 +374,10 @@ struct fss_transport {
 <strong>Normative for the dlopen family.</strong>  Artefacts and transports built independently and loaded into one process MUST agree on this ABI.  A pure-Rust FSS stack is free to define its own rendezvous; it interoperates only at the carrier level.
 </div>
 
+<div class="callout" style="margin-top:0.4em">
+<strong>Standard vtable, opaque config — the residual seam.</strong>  The agent already <code>dlopen</code>s a transport it never linked and drives it through this vtable alone.  Still <em>not</em> standard: the <code>create()</code>/<code>bind</code> config-string grammar (<code>"create-rr:&lt;name&gt;"</code> shm vs <code>"key=…;role=…"</code> zenoh) is a per-transport dialect the caller must know.  Direction: promote the structural selectors (transport, endpoint, peer, role) to <strong>atoms</strong>, keep a free-form JSON tail for medium-specific setup — the shape the breadcrumb already has.
+</div>
+
 ---
 
 ## The artefact ABI — what a .dylib must export
@@ -448,6 +452,10 @@ Three-tier layering: **field types (CDDL) → atoms → protocols** — split in
 ```
 
 Enum atoms carry `default_encoding`; compositions MAY override with `encoding` (e.g. CAN rtr).  `allowed_values` is retired.  Mutability / role / phase are **intrinsic to the atom**; protocols inherit them.
+
+<div class="callout" style="margin-top:0.4em">
+<strong>Why these atoms — the whole point.</strong>  The mechanism is neutral: it carries whatever atoms are declared.  <em>Interoperability</em> is the sole criterion for choosing them, and it is the working group's standing job.  The failure to design against: two simulators that implement the same feature the same way, but label it with <em>different</em> atoms — unbridgeable for no reason.  Granularity (coarser = fewer matches; finer = bigger shared vocabulary) is the live design axis.
+</div>
 
 ---
 

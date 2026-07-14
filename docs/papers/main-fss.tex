@@ -199,6 +199,24 @@ in Figure~\ref{fig:layers}. This paper focuses on how this can be achieved, with
   \label{fig:layers}
 \end{figure}
 
+\paragraph{Why these atoms, and whose job it is.}
+The single criterion for choosing atoms is \emph{interoperability}, and getting
+it right is the working group's standing responsibility, not a property that
+falls out of the mechanism. The mechanism is neutral: it will faithfully carry
+whatever atoms are declared. The value is created entirely by the choice of the
+atoms themselves. The failure mode to design against is precise: two independent
+simulators that implement the same feature of an interface in the same way, yet
+label it in their meta with \emph{different} atoms. Nothing then bridges them,
+though nothing needed to keep them apart; interoperability is lost for no reason,
+and avoiding exactly this is the heart of the proposal. Granularity is the live
+design axis: a larger, coarser atom captures a whole feature in one label but
+matches fewer partners; a smaller, finer atom composes more freely but multiplies
+the vocabulary two implementers must agree on. Where to sit on that axis, and when
+to promote a role to the shared registry versus leave it inline
+(\S\ref{sec:atoms}), is a judgement the working group must make per interface. The
+standard fixes how atoms are carried; which atoms exist, and at what grain, is the
+work that makes the carrying worthwhile.
+
 
 %Atoms are only half of interoperability; the other half is \emph{reuse}. A
 %model's value rises once it can be dropped into a context its author never
@@ -298,8 +316,13 @@ instruction rides a standard described carrier (\texttt{control::instr}), self-d
 like any other, so an independently built agent can read it. A topology
 transport that already carries its own topology information may adapt that native
 form onto the standard carrier, which is the interoperability floor, not the only
-permitted shape. Crucially the artefact still names no transport of its own; the
-transport is named \emph{to} it, from outside.
+permitted shape. \texttt{control::instr} is an ordinary described carrier, chosen,
+documented, and consumed exactly like any other (\S\ref{sec:protocols}); what sets
+it apart is its \emph{role}, not its form. Every other carrier is \emph{carried by}
+the fabric; this one is \emph{used by} it, to wire itself into being. That makes it
+foundational: a topology transport must understand it to function at all. Crucially
+the artefact still names no transport of its own; the transport is named \emph{to}
+it, from outside.
 
 The control endpoint is best understood as the artefact's share of the topology
 ABI: a \fssterm{topology transport} (a transport that also implements this ABI)
@@ -702,24 +725,41 @@ over the control path, never compiled into an artefact or an agent.
 
 % =====================================================================
 % WORKING NOTE (2026-07-13): the MECHANISM and the MESSAGE FORM have both
-% landed in the PoC. The agent control endpoint drives the transport-plugin ABI
-% (transport_abi.h) with per-edge selection across inproc/shm/zenoh (576/576),
-% and the control instruction is now a standard described carrier
-% (control::instr), chosen and bootstrapped via a standard breadcrumb
-% (--fss-parent / fss_topology_transport_init). What remains open is only the
-% richer per-endpoint selection SEMANTICS (per-interface binding, meta synthesis
-% at a transport's edge, refusal), not the carrier form. Keep the passage below
-% scoped to those semantics.
+% landed in the PoC. The agent dlopens transports and drives them through the
+% normative transport-plugin vtable (transport_abi.h); the control instruction
+% is a standard described carrier (control::instr), bootstrapped via a standard
+% breadcrumb (--fss-parent / fss_topology_transport_init). What remains open is
+% narrower than earlier drafts said: NOT the carrier form, but (a) the per-
+% transport locator/config-string grammar handed to create()/bind (still an
+% opaque per-transport dialect), and (b) per-data-edge selection (a coarse
+% shm-vs-zenoh flag, not a general transport name). The passage below is scoped
+% to those two, and to the standard-selectors-plus-freeform-escape-hatch design.
 % =====================================================================
 \subsection*{Open problem: transport selection}
 
-The topology ABI names \emph{which} transport carries an edge. The transport-plugin
-ABI it drives is fixed, the proof of concept selects per edge over it, and the
-instruction that states a selection now rides a standard described carrier
-(\texttt{control::instr}), readable by any peer rather than the opaque pipe of
-earlier drafts. What is \emph{not} yet specified is the richer per-endpoint
-selection \emph{semantics} that carrier must eventually express. The settled basics
-it must respect are:
+The transport-plugin ABI is fixed and normative (the factory symbols plus the
+vtable, \S\ref{sec:abis}), so an agent already \texttt{dlopen}s a transport it was
+never compiled against and drives it through that vtable alone. Two things,
+though, still cross the seam without a standard form.
+
+First, the \emph{selector}: which transport, and which endpoint it is to carry.
+For the control channel this is already a standard field, the \fssterm{breadcrumb}
+names the transport and the agent loads it, and the vtable already carries
+integrator-assigned node and endpoint \emph{names}. What is not yet standardised is
+the \emph{locator grammar} passed to a transport (\texttt{fss\_transport\_create}'s
+config string, and the peer locator given to \texttt{bind}): today each transport
+speaks its own dialect (\texttt{"create-rr:<name>"} for shared memory,
+\texttt{"key=<k>;<role>=<rv>"} for Zenoh), which the orchestrator must know per
+transport. Second, per-\emph{data}-edge selection in the proof of concept is a
+coarse flag (shared memory versus Zenoh), not a general transport name.
+
+The design these point to, and the one the breadcrumb already embodies, is to
+\textbf{standardise the structural selectors as atoms, and leave the rest a
+free-form escape hatch}: a small fixed vocabulary for the parts that must cross
+the ABI and be understood by any peer (the transport's identity, the endpoint, the
+peer, the role), plus an opaque, transport-defined blob (JSON in the proof of
+concept) for whatever medium-specific setup a particular transport needs and no
+peer should have to interpret. The settled basics such a vocabulary must respect:
 
 \begin{itemize}
 \item \textbf{Selection is per-endpoint, not per-artefact.} A transport may carry
@@ -735,10 +775,12 @@ it must respect are:
 \end{itemize}
 
 \noindent
-v0.1 carries the standard control carrier but keeps selection coarse: the available
-transports are fixed at provision time and full per-endpoint selection is future
-work. The goal for the vocabulary is to be as simple, flexible, and easy to use as
-these basics allow.
+v0.1 draws the line pragmatically: the selectors that must cross the ABI travel as
+standard names (and, for control, the standard breadcrumb), while each transport's
+locator/config grammar stays its own affair and per-data-edge selection stays a
+coarse flag. Promoting that grammar to standard selector atoms plus a free-form
+tail, and generalising the flag to a transport name, is the remaining work. The
+goal is to be as simple, flexible, and easy to use as these basics allow.
 
 % ===================== end working note =====================
 

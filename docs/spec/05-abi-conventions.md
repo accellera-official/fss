@@ -114,6 +114,22 @@ fss_transport_t *fss_transport_create (const char *config); /* config: transport
 void             fss_transport_destroy(fss_transport_t *transport);
 ```
 
+**What is standard here, and what is not.**  The factory symbol names and the
+vtable (struct layout + member names + return codes) ARE normative: an agent
+`dlopen`s a transport it was never compiled against and drives it through the
+vtable alone.  The integrator-assigned node and endpoint *names* that cross the
+vtable (`open`, `get_endpoint`) are likewise standard concepts.  What is NOT yet
+standardised is the **locator/config-string grammar**: the `config` passed to
+`fss_transport_create` and the `peer_locator` passed to `bind` are transport-
+defined opaque strings (e.g. `"create-rr:<name>"` for shm, `"key=<k>;<role>=<rv>"`
+for zenoh).  A caller must therefore know a given transport's private dialect.
+The intended direction (see the paper's *transport selection* open problem) is to
+promote the structural selectors that must cross the ABI (transport identity,
+endpoint, peer, role) to standard **atoms**, keeping a free-form transport-defined
+tail (JSON in the reference) for medium-specific setup no peer should interpret.
+The breadcrumb (below) already has this shape: a standard `transport` selector
+plus an opaque `config`.
+
 Artefacts are in turn instantiated *by* the transport via `open(name)` —
 the **universal create path**: every transport `dlopen`s + `fss_create`s
 the artefact, differing only in *where* (the host's process for
@@ -278,6 +294,13 @@ The orchestrator drives an agent through a standard, self-describing carrier:
 reply pattern as `config::Status` in the config pull).  An independently
 built agent can therefore receive it by Path A (known id, compiled against
 `FSS_CONTROL_ID`) or Path B (meta-resolve from `FSS_CONTROL_META`).
+
+`control::instr` is an ordinary described carrier, chosen, documented, and
+consumed exactly like the others (`atoms/control/`, same form as config/sim/time).
+What sets it apart is its **role, not its form**: every other carrier is *carried
+by* the fabric, whereas `control::instr` is *used by* it, to wire itself into
+being.  A topology transport must understand this one carrier to function at all,
+which makes it foundational rather than merely carried.
 
 The control carrier is delivered to the agent's **control endpoint**, which
 is NOT a reserved `fss/<name>` port; it is the endpoint the agent registers
