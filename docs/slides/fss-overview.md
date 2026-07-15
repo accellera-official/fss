@@ -930,8 +930,8 @@ M-series Apple silicon · RelWithDebInfo · medians of 10 runs · target work: b
 
 **The flow:**
 
-1. Launcher spawns an agent, injecting a **standard breadcrumb**: `{"transport":"<plugin .so>","config":"<create() string>"}` — delivered as `--fss-parent '<json>'` on the CLI (for a forked agent) or via `fss_topology_transport_init(A, breadcrumb)` (for a dlopen'd model).
-2. Agent loads the named transport plugin, calls its `create()` with the config string, and phones home.  The orchestrator drives it over the **standard `control::instr` carrier** (round-trip: `control::Status` is `mutable_by:'target'`; same reply pattern as `config::Status`).
+1. Launcher spawns an agent, injecting a **standard breadcrumb**: `{"transport":"<name>","config":"<create() string>"}` — the transport is a **name** (`fss_transport_name()`, e.g. `"shm"`), resolved to a plugin the same way a data edge is; delivered as `--fss-parent '<json>'` on the CLI (for a forked agent) or via `fss_topology_transport_init(A, breadcrumb)` (for a dlopen'd model).
+2. Agent resolves the transport name to a plugin (`libfss_<name>.<ext>`, confirmed via `fss_transport_name()`), calls its `create()` with the config string, and phones home.  The orchestrator drives it over the **standard `control::instr` carrier** (round-trip: `control::Status` is `mutable_by:'target'`; same reply pattern as `config::Status`).
 3. Over that path the orchestrator **selects a transport per data edge by name** (`control::Transport` carries `fss_transport_name()`: `"inproc"` / `"shm"` / `"zenoh"`); the agent resolves the name to a plugin `libfss_<name>.<ext>` and `dlopen`s it lazily — adding a transport is a new plugin on the path, no recompile.
 
 </div>

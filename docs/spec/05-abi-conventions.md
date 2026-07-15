@@ -259,14 +259,19 @@ back to the orchestrator, and what configuration to pass to that transport's
 exactly those two facts:
 
 ```json
-{"transport":"<path-to-plugin.so>","config":"<transport create() config string>"}
+{"transport":"<name>","config":"<transport create() config string>"}
 ```
 
-The agent is medium-agnostic: it `dlopen`s the named plugin, resolves
-`fss_transport_create`, and calls `create(config)` — it does not interpret
-`config` itself.  The `config` value is the transport's own create-config
-string (e.g. `"attach-rr:ctrl_chan_0"` for an shm transport, or whatever
-the transport's `create()` contract specifies).
+`transport` is a transport **name** (`fss_transport_name()`, e.g. `"shm"`), not a
+plugin path: the agent resolves it to a plugin file (`libfss_<name>.<ext>` on its
+transport-plugin search directory) and confirms the loaded plugin by matching its
+`fss_transport_name()` — the *same* name-to-plugin resolution a data edge uses for
+`control::Transport`, so the control bootstrap and data selection share one code
+path and no path ever crosses the breadcrumb.  The agent is otherwise
+medium-agnostic: it calls the plugin's `create(config)` and does not interpret
+`config`, which is the transport's own create-config string (e.g.
+`"create-rr:ctrl_chan_0"` for an shm transport, or whatever the transport's
+`create()` contract specifies).
 
 **Two standard delivery paths:**
 
@@ -333,12 +338,15 @@ with no agent recompile.  What stays the orchestrator runtime's own affair, and
 is **non-normative**, is only the *plan*: which instructions it issues, and in
 what order, to realise a particular topology.
 
-The reference SHM transport's data slot cap (`SLOT_DATA_CAP`, 512 bytes) is a
-property of that transport (applied uniformly to all carriers crossing it),
-not a `control::instr` constraint — even though the `control::instr` struct is
-288 bytes, it fits with room to spare.  A wider control payload is handled by
-choosing a transport whose slot fits it (widen the shm segment config, or
-use zenoh) — via the breadcrumb, without a recompile.
+When the control channel rides the SHM transport (the reference bootstrap medium
+for a local fork), `control::instr` crosses SHM slots like any other carrier, so
+it must fit the transport's slot cap (`SLOT_DATA_CAP`).  That cap is a property of
+the SHM transport, not of `control::instr`: the reference sizes it to 512 bytes so
+the 288-byte `control::instr` fits with room to spare.  Growing the control carrier
+therefore touches the SHM slot only because control *uses* SHM; it does not couple
+to any data protocol.  A wider control payload is handled by choosing a control
+transport whose slot fits it (widen the shm segment config, or name zenoh in the
+breadcrumb), without a recompile.
 
 ## Consuming a carrier's fields
 
