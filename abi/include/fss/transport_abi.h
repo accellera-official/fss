@@ -165,6 +165,17 @@ struct fss_transport {
 FSS_EXPORT fss_transport_t *fss_transport_create (const char *config);
 FSS_EXPORT void             fss_transport_destroy(fss_transport_t *transport);
 
+/* fss_transport_name(): the transport's own short, stable name — the token by
+ * which a deployment selects it (a `control::Transport` field in the topology
+ * carrier, an entry in a name->plugin registry).  Lowercase, no path and no
+ * file extension (e.g. "inproc", "shm", "zenoh"); a loader that resolves a name
+ * to a plugin file (say `libfss_<name>.so`) MUST be able to confirm the loaded
+ * plugin by matching this against the requested name.  A plugin MUST export it,
+ * and it MUST be constant for the life of the process (independent of any
+ * create() config). */
+FSS_EXPORT const char      *fss_transport_name   (void);
+
+
 #ifdef __cplusplus
 }
 #endif

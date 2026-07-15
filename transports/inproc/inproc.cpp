@@ -174,6 +174,12 @@ int inproc_send_to(void *self, const char *peer_locator, fss_carrier_t *carrier)
 
 } // namespace
 
+extern "C" FSS_EXPORT const char *
+fss_transport_name(void)
+{
+    return "inproc";
+}
+
 extern "C" FSS_EXPORT fss_transport_t *
 fss_transport_create(const char * /*config*/)
 {

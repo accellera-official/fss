@@ -766,6 +766,8 @@ FSS_EXPORT void fss_shm_set_sink(fss_transport_t *transport, fss_endpoint_t *sin
  * The "-rr" variants add a reply ring so a bound send() returns the receiver's
  * status with the (possibly mutated) carrier bytes copied back — the cross-
  * process return-path contract (transport_abi.h). */
+FSS_EXPORT const char *fss_transport_name(void) { return "shm"; }
+
 FSS_EXPORT fss_transport_t *fss_transport_create(const char *config)
 {
     if (!config) {

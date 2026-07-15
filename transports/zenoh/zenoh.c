@@ -637,6 +637,8 @@ static void parse_config(zenoh_state *s, const char *config, z_owned_config_t *z
 
 /* ── factory ──────────────────────────────────────────────────────────────── */
 
+FSS_EXPORT const char *fss_transport_name(void) { return "zenoh"; }
+
 FSS_EXPORT fss_transport_t *fss_transport_create(const char *config)
 {
     zenoh_state *s = (zenoh_state *)calloc(1, sizeof(zenoh_state));
