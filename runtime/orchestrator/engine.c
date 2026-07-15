@@ -31,6 +31,11 @@
 #include <unistd.h>
 #include <sys/wait.h>
 
+/* The control-channel transport for a local fork: the orchestrator<->agent
+ * bootstrap medium, named (not a path) and resolved through the standard
+ * name->plugin resolver.  A networked launch would name a wire transport here. */
+#define FSS_CONTROL_XPORT "shm"
+
 /* One process group: a set of nodes joined by in-proc edges.  Exactly one group
  * (the one holding the root node) is hosted in-proc; the rest are exec'd. */
 typedef struct {
@@ -118,20 +123,23 @@ int fss_orchestrate(const fss_plan_t *plan)
 
     if (ng > 1) {
         if (!plan->agent_binary) { fprintf(stderr, "[FAIL] engine: cross-process needs an agent binary\n"); goto done; }
-        if (fss_load_channel(plan->shm_plugin, &shm)) goto done;
+        /* The orchestrator's control-channel transport is resolved BY NAME
+         * (FSS_CONTROL_XPORT) from the transport dir, the same resolver the agents
+         * and data edges use, so no plugin path crosses the control bootstrap. */
+        if (fss_load_channel_named(plan->transport_dir, FSS_CONTROL_XPORT, &shm)) goto done;
         have_shm = 1;
     }
     for (int k = 0; k < ng; k++) {
         if (g[k].is_p0) continue;
         char ctl_name[64]; snprintf(ctl_name, sizeof(ctl_name), "ctl%ld_%d", runkey, k);
-        /* Breadcrumb: name the control transport (shm here, by plugin path — the
-         * bootstrap medium the agent has no transport dir to resolve a name in
-         * yet) + its create() config.  The agent is medium-agnostic; it just
-         * create()s what we name.  Data-edge transports, by contrast, are named
-         * (control::Transport) and resolved from the transport dir. */
+        /* Breadcrumb: the control transport NAME (not a path) + its create() config.
+         * The agent resolves the name through the SAME path a data edge does
+         * (transport dir + fss_transport_name() confirmation); it is medium-agnostic
+         * and just create()s what we name.  Choosing zenoh for control here would be
+         * a one-word change to FSS_CONTROL_XPORT. */
         char bc[320];
         snprintf(bc, sizeof(bc), "{\"transport\":\"%s\",\"config\":\"create-rr:%s\"}",
-                 plan->shm_plugin, ctl_name);
+                 FSS_CONTROL_XPORT, ctl_name);
         fss_born_with bw = { plan->inproc_plugin, plan->transport_dir,
                              g[k].hosts_ctrl ? "listen" : "connect", plan->zrv,
                              bc, plan->frames, plan->period_us };

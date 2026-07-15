@@ -60,6 +60,39 @@ fss_transport_t *fss_chan_create_retry(fss_chan_lib *lib, const char *cfg)
     return t;
 }
 
+/* Resolve a transport NAME to its plugin file: libfss_<name><suffix> in `dir`
+ * (or on the loader search path when `dir` is NULL/empty).  The suffix is the
+ * platform's dlopen'able MODULE suffix (".so" even on macOS for MODULE plugins);
+ * FSS_MODULE_SUFFIX is set by the build. */
+#ifndef FSS_MODULE_SUFFIX
+#define FSS_MODULE_SUFFIX ".so"
+#endif
+void fss_transport_plugin_path(const char *dir, const char *name, char *out, size_t n)
+{
+    if (dir && dir[0]) snprintf(out, n, "%s/libfss_%s%s", dir, name, FSS_MODULE_SUFFIX);
+    else               snprintf(out, n, "libfss_%s%s", name, FSS_MODULE_SUFFIX);
+}
+
+/* Load a channel transport BY NAME: resolve the plugin (fss_transport_plugin_path),
+ * dlopen its factory symbols (fss_load_channel), then CONFIRM the loaded plugin is
+ * the one asked for by matching its self-reported fss_transport_name() against
+ * `name` (transport_abi.h).  This is the one resolver both a data edge
+ * (control::Transport) and the control bootstrap (breadcrumb `transport`) go
+ * through, so selecting a transport is always name -> plugin, never a path. */
+int fss_load_channel_named(const char *dir, const char *name, fss_chan_lib *lib)
+{
+    char path[512];
+    fss_transport_plugin_path(dir, name, path, sizeof(path));
+    if (fss_load_channel(path, lib)) return 1;
+    const char *(*rep)(void) = (const char *(*)(void))dlsym(lib->dl, "fss_transport_name");
+    if (!rep || strcmp(rep(), name)) {
+        fprintf(stderr, "[FAIL] transport %s: name mismatch/absent (%s)\n",
+                name, rep ? rep() : "(none)");
+        return 1;
+    }
+    return 0;
+}
+
 /* ── kind-aware channel wiring (shm OR zenoh) ─────────────────────────────────
  * For zenoh the SERVER and CLIENT configs are identical (both keyed views); shm
  * distinguishes create/attach. */

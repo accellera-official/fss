@@ -28,7 +28,6 @@
 #include "fss/runtime/orchestrator.h"        /* shared plumbing + taps */
 #include "fss/runtime/control_protocol.h"
 
-#include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -59,7 +58,7 @@ struct fss_agent {
     int              zen_settled;         /* one-shot 1s settle before the first zenoh client bind */
     const char      *zrole, *zrv;         /* this process's zenoh rendezvous role + endpoint */
     fss_transport_t *ctl;                 /* home control channel (remote only; NULL when in-proc) */
-    fss_chan_lib     ctl_lib; int have_ctl_lib; /* control transport plugin (from the breadcrumb) */
+    fss_chan_lib    *ctl_lib;             /* the control transport's lib (a registry entry; NULL when in-proc) */
     fss_endpoint_t   control_ep;          /* persistent control sink (wraps ctrl_interpret) */
     int              frames;              /* completion bound */
     fss_reg_entry    reg[FSS_MAX_NODES]; int nreg;
@@ -87,21 +86,7 @@ static fss_chan_lib *agent_transport(struct fss_agent *A, const char *name)
     if (A->nxport >= MAX_XPORTS) return NULL;
     fss_xport *x = &A->xports[A->nxport];
     snprintf(x->name, sizeof(x->name), "%s", name);
-#ifndef FSS_MODULE_SUFFIX
-#define FSS_MODULE_SUFFIX ".so"
-#endif
-    char path[512];
-    if (A->xport_dir && A->xport_dir[0])
-        snprintf(path, sizeof(path), "%s/libfss_%s%s", A->xport_dir, name, FSS_MODULE_SUFFIX);
-    else
-        snprintf(path, sizeof(path), "libfss_%s%s", name, FSS_MODULE_SUFFIX);   /* fall back to the loader search path */
-    if (fss_load_channel(path, &x->lib)) return NULL;
-    const char *(*rep)(void) = (const char *(*)(void))dlsym(x->lib.dl, "fss_transport_name");
-    if (!rep || strcmp(rep(), name)) {
-        fprintf(stderr, "[FAIL] agent: transport %s: name mismatch/absent (%s)\n",
-                name, rep ? rep() : "(none)");
-        return NULL;
-    }
+    if (fss_load_channel_named(A->xport_dir, name, &x->lib)) return NULL;
     x->loaded = 1; A->nxport++;
     return &x->lib;
 }
@@ -276,7 +261,7 @@ static void agent_teardown(struct fss_agent *A)
     for (int i = 0; i < A->n_inbound; i++)  A->in_lib[i]->destroy(A->inbound[i]);
     for (int i = 0; i < A->nreg; i++)       A->loader->destroy(A->loader->self, A->inproc, A->reg[i].node);
     for (int i = 0; i < A->n_outbound; i++) A->out_lib[i]->destroy(A->outbound[i]);
-    if (A->ctl && A->have_ctl_lib) A->ctl_lib.destroy(A->ctl);
+    if (A->ctl && A->ctl_lib) A->ctl_lib->destroy(A->ctl);
     A->ilib.destroy(A->inproc);
 }
 
@@ -302,25 +287,28 @@ static int fss_bc_get(const char *json, const char *key, char *out, size_t n)
     return (*p == '"') ? 1 : 0;
 }
 
-/* Standard breadcrumb bootstrap: load the control transport plugin the agent was
- * born with, create its channel, and wire the agent's control sink.  This is the
+/* Standard breadcrumb bootstrap: bring up the control transport the agent phones
+ * home over, create its channel, and wire the agent's control sink.  This is the
  * in-proc dual of the launcher's --fss-parent flag; a dlopen'd model calls it
  * after reading its native config.  The breadcrumb is a flat JSON map:
- *   {"transport":"<plugin .so>","config":"<transport create() config>"}
- * The agent is medium-agnostic: it hands `config` straight to the plugin's
- * create() and never interprets it. */
+ *   {"transport":"<name>","config":"<transport create() config>"}
+ * `transport` is a NAME (fss_transport_name(), e.g. "shm"), resolved to a plugin
+ * through the SAME agent_transport() path a data edge uses (transport dir +
+ * fss_transport_name() confirmation + cache), NOT a plugin path.  The agent is
+ * medium-agnostic: it hands `config` straight to the plugin's create() and never
+ * interprets it. */
 int fss_topology_transport_init(struct fss_agent *A, const char *breadcrumb_json)
 {
-    char plugin[256], config[256];
-    if (!fss_bc_get(breadcrumb_json, "transport", plugin, sizeof(plugin)) ||
+    char name[32], config[256];
+    if (!fss_bc_get(breadcrumb_json, "transport", name, sizeof(name)) ||
         !fss_bc_get(breadcrumb_json, "config",    config, sizeof(config))) {
         fprintf(stderr, "[FAIL] agent: bad breadcrumb: %s\n",
                 breadcrumb_json ? breadcrumb_json : "(null)");
         return 1;
     }
-    if (fss_load_channel(plugin, &A->ctl_lib)) return 1;
-    A->have_ctl_lib = 1;
-    A->ctl = fss_chan_create_retry(&A->ctl_lib, config);
+    A->ctl_lib = agent_transport(A, name);
+    if (!A->ctl_lib) { fprintf(stderr, "[FAIL] agent: control transport %s\n", name); return 1; }
+    A->ctl = fss_chan_create_retry(A->ctl_lib, config);
     if (!A->ctl) { fprintf(stderr, "[FAIL] agent: control create(%s)\n", config); return 1; }
     memset(&A->control_ep, 0, sizeof(A->control_ep));
     A->control_ep.self = A; A->control_ep.receive = ctrl_interpret;

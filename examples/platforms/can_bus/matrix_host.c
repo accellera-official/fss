@@ -94,28 +94,25 @@ int main(int argc, char *argv[])
         return 2;
     }
 
-    /* The construction transport is ALWAYS inproc (construct-here); the control
-     * back-channel is ALWAYS shm (a local fork's bootstrap medium), passed by
-     * path.  Both are independent of the data hops — take them explicitly, else
-     * fall back to whichever hop names them. */
+    /* The construction transport is ALWAYS inproc (construct-here), passed by
+     * path.  Every channel transport (data edges AND the control back-channel,
+     * shm for a local fork) is resolved BY NAME from the transport dir, so no
+     * channel-plugin path is passed here. */
     const char *inproc_plugin = inproc_cli ? inproc_cli
                               : (hop1_kind == K_INPROC) ? hop1_plugin
                               : (hop2_kind == K_INPROC) ? hop2_plugin : NULL;
-    const char *shm_plugin = shm_cli ? shm_cli
-                           : (hop1_kind == K_SHM) ? hop1_plugin
-                           : (hop2_kind == K_SHM) ? hop2_plugin : NULL;
     if (!inproc_plugin) { fprintf(stderr, "[FAIL] matrix_host: need --inproc <plugin> (construction)\n"); return 2; }
 
-    /* Data-edge transports are resolved by NAME (control::Transport) from a
-     * single directory (libfss_<name>.<ext>).  Take --transport-dir if given,
-     * else derive it from a hop/plugin path's dirname (all plugins share one
-     * output dir). */
+    /* Channel transports are resolved by NAME (control::Transport / breadcrumb)
+     * from a single directory (libfss_<name>.<ext>).  Take --transport-dir if
+     * given, else derive it from any passed plugin path's dirname (all plugins
+     * share one output dir); --shm is accepted only as a dir hint. */
     static char xdir[512];
     const char *transport_dir = opt_value(argc, argv, "--transport-dir");
     if (!transport_dir) {
         const char *any = (hop1_plugin && *hop1_plugin) ? hop1_plugin
                         : (hop2_plugin && *hop2_plugin) ? hop2_plugin
-                        : shm_plugin ? shm_plugin : inproc_plugin;
+                        : shm_cli ? shm_cli : inproc_plugin;
         snprintf(xdir, sizeof(xdir), "%s", any ? any : "");
         char *slash = strrchr(xdir, '/');
         if (slash) *slash = '\0'; else xdir[0] = '\0';
@@ -126,16 +123,17 @@ int main(int argc, char *argv[])
      * listens here, the others connect).  Unused for shm/inproc-only topologies. */
     char zrv[64]; snprintf(zrv, sizeof(zrv), "tcp/127.0.0.1:%d", 21000 + (int)((long)getpid() % 40000));
 
-    /* Any cross-process topology needs the shm control back-channel + an agent
-     * binary to exec (the model lives in the agent, spawned by the engine). */
+    /* Any cross-process topology execs an agent (the model lives in the agent,
+     * spawned by the engine); the control back-channel transport is resolved by
+     * name from the transport dir. */
     if (hop1_kind != K_INPROC || hop2_kind != K_INPROC) {
-        if (!shm_plugin) { fprintf(stderr, "[FAIL] matrix_host: cross-process needs --shm <plugin> (control back-channel)\n"); return 2; }
+        if (!transport_dir || !transport_dir[0]) { fprintf(stderr, "[FAIL] matrix_host: cross-process needs --transport-dir (or a plugin path to derive it)\n"); return 2; }
         if (!agent_c)    { fprintf(stderr, "[FAIL] matrix_host: cross-process needs --agent-c <binary>\n"); return 2; }
     }
 
     fss_plan_t plan;
     can_build_plan(&plan, xk_of(hop1_kind), xk_of(hop2_kind),
-                   inproc_plugin, shm_plugin, transport_dir, zrv, agent_c,
+                   inproc_plugin, transport_dir, zrv, agent_c,
                    initiator, controller, device, frames, period_us);
     return fss_orchestrate(&plan);
 }

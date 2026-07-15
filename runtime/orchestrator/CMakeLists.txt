@@ -9,6 +9,10 @@ add_library(fss-orchestrator INTERFACE)
 target_include_directories(fss-orchestrator INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_sources(fss-orchestrator INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/orchestrator.c)
 target_link_libraries(fss-orchestrator INTERFACE fss-abi fss-control-protocol fss-lang-c-meta)
+# The dlopen'able MODULE suffix, so a transport NAME resolves to libfss_<name><suffix>
+# (".so" even on macOS for MODULE plugins).  Used by fss_transport_plugin_path.
+target_compile_definitions(fss-orchestrator INTERFACE
+    FSS_MODULE_SUFFIX="${CMAKE_SHARED_MODULE_SUFFIX}")
 if(TARGET fss-sim-id)
     target_link_libraries(fss-orchestrator INTERFACE fss-sim-id)
 endif()

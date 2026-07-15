@@ -38,7 +38,7 @@ static void add_edge(fss_plan_t *p, const char *fn, const char *fe,
 
 int can_build_plan(fss_plan_t *plan,
                    int hop1_kind, int hop2_kind,
-                   const char *inproc_plugin, const char *shm_plugin,
+                   const char *inproc_plugin,
                    const char *transport_dir, const char *zrv, const char *agent_binary,
                    const char *initiator, const char *controller, const char *device,
                    int frames, int period_us)
@@ -53,7 +53,6 @@ int can_build_plan(fss_plan_t *plan,
     plan->ctrl_node = "ctrl";   /* its host process is the zenoh star centre */
 
     plan->inproc_plugin = inproc_plugin;
-    plan->shm_plugin    = shm_plugin;
     plan->transport_dir = transport_dir;
     plan->zrv           = zrv;
     plan->agent_binary  = agent_binary;

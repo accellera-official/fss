@@ -73,6 +73,13 @@ int  fss_load_channel(const char *plugin, fss_chan_lib *lib);
  * created its end of the segment/session. */
 fss_transport_t *fss_chan_create_retry(fss_chan_lib *lib, const char *cfg);
 
+/* Resolve a transport NAME to libfss_<name><suffix> in `dir` (or the loader
+ * search path when NULL/empty). */
+void fss_transport_plugin_path(const char *dir, const char *name, char *out, size_t n);
+/* Load a channel transport by NAME (resolve + dlopen + confirm fss_transport_name()).
+ * The single resolver a data edge and the control bootstrap both go through. */
+int  fss_load_channel_named(const char *dir, const char *name, fss_chan_lib *lib);
+
 /* ── kind-aware channel config / locator strings (shm OR zenoh) ──────────────
  * shm: named segment ("create[-rr]:name" / "attach[-rr]:name", bind "name/ep").
  * zenoh: a keyed view on the process's shared session (a config carrying the

@@ -73,8 +73,8 @@ typedef struct {
     const char *ctrl_node;      /* the node whose host process is the zenoh star centre (role "listen") */
 
     const char *inproc_plugin;  /* construction transport (always) */
-    const char *shm_plugin;     /* control back-channel (orchestrator<->agent bootstrap); NULL if all-inproc */
-    const char *transport_dir;  /* dir where data-edge transport plugins (libfss_<name>.<ext>) live */
+    const char *transport_dir;  /* dir where transport plugins (libfss_<name>.<ext>) live: data edges
+                                 * AND the control back-channel resolve names here */
     const char *zrv;            /* zenoh rendezvous endpoint (NULL if no zenoh edge) */
     const char *agent_binary;   /* the agent to exec per remote group (NULL if all-inproc) */
 
