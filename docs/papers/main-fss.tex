@@ -93,28 +93,11 @@ between-process (shared memory) and Zenoh~\cite{zenohZenohFlow060rc}.
 \section{Basis of interoperability}
 \label{sec:interop}
 
-%Two earlier papers examined \emph{what} must cross the interface between
-%simulators: dynamic, collaboratively-negotiated phases~\cite{burton2024phases},
-%and time synchronisation through a single composable
-%interface~\cite{burton2025time}. This paper addresses \emph{how} such protocols
-%are transmitted.
-
-%A transport cannot be defined in a vacuum: many already exist
-%(\cite{silkit, dds, mqtt}). There is little point adding
-%``yet another''. The intent is the opposite: 
 This paper shows how \emph{any} transport
 can carry communication between \emph{any} simulator maximizing interoperability.
 That requires an agreed
 taxonomy;  without agreement on the meaning of communication, no
-communication is possible~\cite{lewis1969convention}. 
-%We choose the level of taxonomy to be the atoms of communication.
-%A physical protocol, modelled in two environments, is likely to carry the same type of information about the interconnect,
-%describing those 'atoms' will, we suggest, maximize interoperability.
-
-%A transport mechanism is only one layer of a federation standard; the
-%other is an ongoing effort to curate the semantics of what is communicated.
-%It can be no other way: without agreement on the meaning of communication, no
-%communication is possible~\cite{lewis1969convention}. 
+communication is possible~\cite{lewis1969convention}.
 
 Our hypothesis is that agreeing at the level of the \fssterm{atoms}\footnote{%
 Terms of art are bold-italicised at first use and collected in
@@ -137,41 +120,37 @@ guarantee interoperability in every case, but it raises the odds; and over time
 the atoms a community reaches for should converge on those the FSS working group
 has already catalogued, increasing interoperability.
 
-That the atom vocabulary is the prerogative of the \emph{ongoing} effort of the FSS working group is a critical
-statement. The ``FSS'' standard should NOT be set in stone, it should not be a single document describing a selected set of
-interfaces (as, if we are honest, so many interface standards have been before - citations intentionally omitted).
-Standards of this sort must be built to evolve,
-there must be a clear route to covering new interfaces which do not require years of standardization effort and discussion. In short, a standard that
-specifies a specific interface implementation is, in the humble opinion of the author, simply useless. Also notice that the FSS atoms must cover all
-protocols, from all simulators (without favour).
+That vocabulary is the prerogative of the FSS working group's \emph{ongoing}
+effort, and this is a critical claim. An FSS standard must not be set in stone:
+not a single document fixing a chosen set of interfaces (as, if we are honest, so
+many interface standards have been before, citations intentionally omitted). It
+must be built to evolve, with a clear route to new interfaces that does not demand
+years of standardisation effort and discussion; a standard that merely specifies
+one interface implementation is, in the author's humble opinion, useless. The
+atoms must also cover all protocols, from all simulators, without favour.
 
-The single criterion for choosing atoms is \emph{interoperability}. What we want to avoid is that two independent
-simulators that implement the same feature of an interface in the same way, 
-label it in their meta with \emph{different} atoms; interoperability is lost for no reason,
-and avoiding exactly this is the heart of the proposal.
+The single criterion for choosing an atom is \emph{interoperability}. What we
+must avoid is two independent simulators that implement the same feature of an
+interface in the same way labelling it in their meta with \emph{different} atoms:
+interoperability lost for no reason. Avoiding exactly that is the heart of the
+proposal.
 
-While the critical premise of this paper is that \emph{atoms} should be the basis of an interoperability standard, we also believe that
-the standardization should happen in the Accellera FSS working group. Here we propose simply the means by which such communication
-can be transported.
-%Interoperability thus needs two things: the transport (which we define here) and
-%an agreed taxonomy (which we deliberately do \emph{not}). 
-In essence, we merely suggest that all communications
-should be combined with a non-ambiguous \fssterm{meta} description, a compact
-description of the atoms being transported and where each sits in the data, such
-that a receiver
-can find the information they are looking for. We do this using existing standards: CDDL~\cite{rfc8610} for the
-type model, CBOR~\cite{rfc8949} for the meta encoding.
+We propose only the means by which such communication is transported, and
+believe the vocabulary itself belongs in the Accellera FSS working group. The
+means: every message combined with a non-ambiguous \fssterm{meta} description, a
+compact statement of the atoms carried and where each sits in the data, so a
+receiver can find what it needs. We reuse existing standards: CDDL~\cite{rfc8610}
+for the type model, CBOR~\cite{rfc8949} for the meta encoding.
 
 \subsection*{Three layers}
 
-Conceptually the proposal is to separates \emph{what a field means} (the logical layer: atoms)
+Conceptually the proposal separates \emph{what a field means} (the logical layer: atoms)
 from \emph{how its bytes are laid out} (the physical layer: a
 \fssterm{composition} of atoms at fixed offsets, described by a CBOR meta and
 identified by a content hash, the \fssterm{carrier}) from \emph{how those bytes
-move} (the \fssterm{transport}). %FSS standardises only the lower two; it does
-%\emph{not} standardise the logical layer's contents.
+move} (the \fssterm{transport}).
 The three layers are shown
-in Figure~\ref{fig:layers}. This paper focuses on how this can be achieved, without dictating specific atoms of communication of transport mechanisms.
+in Figure~\ref{fig:layers}. This paper focuses on how this can be achieved, without dictating specific atoms of communication or transport mechanisms.
 
 \begin{figure}[h]
   \centering
@@ -205,9 +184,6 @@ in Figure~\ref{fig:layers}. This paper focuses on how this can be achieved, with
 \end{figure}
 
 
-%Atoms are only half of interoperability; the other half is \emph{reuse}. A
-%model's value rises once it can be dropped into a context its author never
-%anticipated, so
 \subsection{Topology}
 \label{sec:topology}
 Topology turns out to be important. It consists of two parts: the construction and placement of artefacts in a
@@ -218,14 +194,7 @@ The \emph{user}, not the artefact author, must decide the topology of their simu
 choose different transports for different parts of the system.
 The question is
 how this information should be relayed to a set of transports.
-%The tempting answer, letting a
-%transport route on the \emph{content} or \emph{type} of each message, has a cost
-%we reject: the transport would then have to understand message types, which
-%reintroduces the very unbounded, simulator-dependent catalogue that using atoms
-%as the basis of communication was meant to avoid, now in the transport layer
-%itself.
 
-%Instead, 
 The proposal is to have one "special" interface, following the same lines as the other interfaces, using carriers and atoms, but this \fssterm{topology ABI} would specifically be part of the foundational standard, and be relied upon to build simulation topologies. Again, the idea is to be independent of any specific transport mechanism, but through the topology ABI an integrator states the bindings they want
 and transports realise them however they wish. Also note, the transport that carries the topology ABI may not be the same transport that is then bound between other interfaces.
 
@@ -233,66 +202,15 @@ and transports realise them however they wish. Also note, the transport that car
 This leads to a `bootstrapping' problem. How does a simulator know what transport to use to connect to others? For this we propose some degree of standardisation around the ``placement'' of simulators: namely, we propose that simulator artefacts (wrapped in an FSS-compliant manner) must expose a command-line option to allow a \fssterm{breadcrumb} to be passed to inform this initial behaviour. The breadcrumb may simply be some JSON, or other data needed to identify the transport being used and make the initial connection. The proposal is that a similar API should be provided for the case where the artefact is loaded as a shared library. In effect we are using the command line (or shared-library API) as a form of transport itself, one that can be guaranteed to exist.
 
 
-% It is called a topology ABI, not
-% a transport ABI, deliberately: it exists to abstract \emph{away} from any specific
-% transport. Any number of transports may implement it, and the transport that
-% implements it need not be the one that carries the data, one transport can own the
-% topology while others move the traffic. Wrapping a transport to present this ABI
-% is relatively trivial, and it keeps routing entirely the transport's own affair.
-% For this to work the interface is layered: the topology ABI proper, by which
-% a transport is told the bindings to achieve; the artefact ABI, by which artefacts
-% are constructed and their endpoints resolved; and the endpoint ABI (a
-% \texttt{send}/\texttt{receive} pair) by which carriers move to and from a model.
-
 Hence \fssterm{artefacts} (a loadable component wrapping a simulation model,
 and, to this degree, transports are artefacts too) declare named
 \fssterm{endpoints}, the points at which a carrier is sent or received, which
-are then \fssterm{bound} by a transport: bind resolves a
-\fssterm{locator} (the name identifying a peer endpoint) and wires the local
-endpoint to it.
-What to bind is provided through the Topology ABI.
-Many transports will use these locators directly to achieve routing.
-Others may locate the endpoints and organize to connect to them directly:
-in the simplest case, an in-process 1:1 bind, the
-mapping collapses to the identity \texttt{local->send~=~peer->receive} and there
-is no routing left to perform at all: the two endpoints exchange carriers
-directly, which is also why the in-process path is so cheap.
-What is important is that the mapping is chosen by the
-integrator.
-
-%the integrator, who must determine the routing in any case, supplies the
-%mapping up front through a standard ABI. A model declares named
-%\textbf{endpoints} and says nothing about destinations; a separate act,
-%\emph{binding}, tells the transport that a given local endpoint is wired to a
-%named peer (\texttt{bind(local, peer\_locator)}). The routing key is thus a
-%\emph{name the integrator assigned}, resolved once at bind time, never the
-%content of a message. A transport may still route in whatever way it likes, Zenoh
-%resolves its key and forwards across a network, but it does so on the bound name,
-%%so it never inspects a carrier to decide where the carrier goes and never needs
-%to know a single message type. In the simplest case, an in-process 1:1 bind, the
-%mapping collapses to the identity \texttt{local->send~=~peer->receive} and there
-%is no routing left to perform at all: the two endpoints exchange carriers
-%directly, which is also why the in-process path is so cheap. Binding is thus the
-%second pillar of the proposal: atoms keep the transport ignorant of
-%\emph{meaning}, binding keeps it ignorant of \emph{topology}.
-
-
-
-% For this to work, we need to specify a known endpoint that 
-% just not as a description a
-% transport must read. Three things are fixed: the topology ABI (the control endpoint
-% through which bindings are stated), the \texttt{control::instr} carrier and its
-% \texttt{control::} atoms (the vocabulary in which each binding is stated), and the
-% \fssterm{breadcrumb} that bootstraps an agent (a fixed JSON form, injected by a
-% standard CLI flag or the in-process \texttt{fss\_topology\_transport\_init} entry).
-% What is \emph{not} fixed is the whole-federation \emph{plan}, the declarative set of
-% participants and edges: the orchestrator (the role that loads the components and
-% drives their binding and lifecycle) holds that however it likes (C code in the
-% proof of concept) and turns it into standard per-edge instructions. A future
-% working group could standardize declarative topology atoms for the plan too, which
-% may simplify authoring; they would be consumed by an orchestrator and turned into
-% the same per-edge mappings, never handed to a transport to interpret. The transport
-% layer stays oblivious to the plan; only the orchestrator reads it.
+a transport then \fssterm{binds}: bind resolves a \fssterm{locator} (the name
+identifying a peer endpoint) and wires the local endpoint to it. What to bind is
+stated through the topology ABI, and the mapping is the integrator's choice, not
+the artefact's. How a transport then realises a binding, routing on the locator,
+or collapsing an in-process 1:1 bind to a direct \texttt{local->send~=~peer->receive}
+identity, is its own affair (Section~\ref{sec:object-model}).
 
 A single transport carrying everything is the easy case. The hard case, and the
 one that makes a topology ABI worthwhile, is heterogeneity: SilKit for an SPI
@@ -302,14 +220,6 @@ No single transport carries all of these, so the choice of transport is
 stated, and how a transport is loaded and driven to realise it, is the subject of
 the ABIs developed in Section~\ref{sec:abis}; the artefact itself names no
 transport, the choice is made \emph{for} it, from outside.
-
-%Today every simulator pairing is a custom bridge: an $N\times M$ matrix. The
-%matrix collapses once every tool speaks one shared language, but they do not. The
-%trick is to describe the languages they already speak precisely enough that the
-%bridges become unnecessary, or trivial. This needs a self-describing, typed data
-%\lword{carrier}. The carrier is
-%not a new wire format; it is a thin accounting layer over bytes the tool already
-%has, expressed entirely in existing standards:
 
 
 \section{The proposal in brief}
@@ -336,14 +246,8 @@ endpoints, which are held by artefacts, loadable simulation
 components. An orchestrator (a role, not a privileged component: an
 artefact may itself play it, orchestrating a whole sub-federation) starts the
 artefacts and asks a transport to \emph{bind} their endpoints. A
-transport is essentially a special artefact able to bind two endpoints
-%%by name:
-%either two of its own, so that it performs the carriage between them, or two
-%belonging to other artefacts directly. An endpoint is in fact the \emph{same
-%object} whether it sits on an artefact or on a transport, which is why a
-%transport is little more than an artefact plus the one thing an artefact never
-%does, bind.
-
+transport is essentially a special artefact whose one extra verb is to bind two
+endpoints.
 Once bound, the carrier moves endpoint-to-endpoint, and how it gets there is the
 transport's own affair: it may \emph{relay} the carrier (\eg~Zenoh across a
 network), or, where the peers share an address space, install a direct
@@ -357,8 +261,6 @@ creates a transport and asks it to \emph{bind}, which installs an endpoint's
 the transport off the data path) or into the transport (the relay); and the
 \emph{topology ABI}, by which those bindings are stated from outside the artefact
 (Section~\ref{sec:abis}).
-%The carrier and those two ABIs are the standard; only the atom
-%vocabulary is open-ended.
 
 
 \begin{figure}[t]
@@ -440,23 +342,6 @@ the transport off the data path) or into the transport (the relay); and the
 
 
 While there can and should be a discussion about the exact nature of the ABI's being proposed and how they should function, the purpose here is to provide a worked framework that can provably provide a proof of concept. The rest of this paper will go into the details of the implemented framework, using a number of example languages, simulator environments and transport protocols.
-
-%A \emph{carrier} is a 40-byte header pointing at two byte regions. The \emph{data} region is the user's flat data struct, no wrapping, no re-encoding. The \emph{meta} region is a CBOR array, each element describing one named, versioned semantic role (an \emph{atom}) by its byte offset and size in the data region. The header's first eight bytes are an FNV-1a-64 hash of the canonical CBOR meta. Because CBOR's deterministic encoding fixes the bytes, two endpoints compiling the same atom composition get the same meta and the same id independently, hence there is no schema registry, no version negotiation, and often no per-call string lookup.
-
-% The receiver's hot path is one integer compare: on a known id, cast \texttt{data\_ptr} to its struct type and read fields at pre-computed offsets. The full cost of the transport in this case is a well predicted branch. On an unknown id, the receiver resolves fields by qualified name from the meta. Having done so, it can reliably use the ``id'' to cache the results, thus avoiding the meta data search in future.
-
-
-%The same path serves every kind of content. A phase request is a \texttt{sim::event} carrier delivered to the reserved \texttt{fss/sim} port. A time-window update is a \texttt{time::window} carrier on \texttt{fss/time}. Bus traffic, configuration queries, and discovery notifications are carriers on user-named ports. One mechanism; no special cases.
-
-%Transports are peer-equal. A carrier rides an in-process plugin C~ABI, a SystemC TLM-2.0 socket, an FMI~3.0~\cite{FMI} \texttt{Binary} variable, a Zenoh~\cite{zenohZenohFlow060rc} query, or anything that carries a byte buffer. We have built and measured these four, including cross-boundary combinations.
-
-%The remainder covers the carrier and its data model
-%(Sections~\ref{sec:carrier}--\ref{sec:live-flat}); how atoms compose into
-%protocols and how directionality is derived
-%%(Sections~\ref{sec:protocols}--\ref{sec:extensions}); the object model and
-%wiring (Sections~\ref{sec:object-model}--\ref{sec:wiring}); what we measured
-%(Section~\ref{sec:results}); and what we found and left open
-%(Sections~\ref{sec:learned}--\ref{sec:conclusion}).
 
 
 \section{The ABIs}
@@ -661,44 +546,22 @@ running.
 
 \paragraph{What is standard, and what is not.}
 The four ABIs are the whole of the standard: endpoint, artefact,
-transport-plugin, and topology. Everything about \emph{how} a federation is
-assembled lies outside it and is deployment business. The \fssterm{launcher}
-(fork, \texttt{exec}, \texttt{ssh}, a scheduler, a container runtime) and where a
-participant is placed are not standardised; but FSS now fixes both \emph{what}
-must reach an agent and the \emph{form} in which it arrives: a \fssterm{breadcrumb}
-naming the control transport and the phone-home locator, injected by inheritance
-or through the standard \texttt{fss\_topology\_transport\_init} entry. The
-instruction the topology front door then carries is likewise standard: a described
-\texttt{control::instr} carrier, self-describing like any other, not the opaque
-\texttt{meta = NULL} pipe of earlier drafts. What stays outside the standard is the
-agent and the launcher themselves: anyone may write an agent, so long as it speaks
-the standard breadcrumb and control carrier, and place it however they like. A
-transport is loadable precisely because that boundary is drawn: an
-agent loads a transport it was never compiled against through the factory
-symbols and the vtable alone, so a new transport is a new plugin and no agent is
-recompiled.
+transport-plugin, and topology. To them FSS adds two standard surfaces already
+described: the \fssterm{breadcrumb} that bootstraps an agent, and the
+\texttt{control::instr} carrier the topology front door then carries. Everything
+about \emph{how} a federation is assembled lies outside: the launcher, where a
+participant is placed, and the agent itself are all deployment business, and
+anyone may write an agent so long as it speaks the standard breadcrumb and
+control carrier. Drawing the boundary there is exactly what makes a transport
+loadable: an agent drives one it was never compiled against through the factory
+symbols and vtable alone, so a new transport is a new plugin and no agent is
+recompiled. The control transport is itself an ordinary FSS transport, chosen by
+how the agent is launched (shared memory for a co-located fork, Zenoh for a
+networked launch); once it has carried the first \emph{connect this edge}
+instruction, the same control path selects a transport per data edge. Bootstrap
+medium and data-edge media are thus independent choices, made by the deployment
+and stated over the control path, never compiled into an artefact or an agent.
 
-The control transport is itself an ordinary FSS transport, chosen by how the
-agent is launched: shared memory for a co-located fork, Zenoh for a networked
-launch. Its role is to bootstrap the orchestrator-to-agent link; once it has
-carried the first \emph{connect this edge} instruction, the same control path
-selects a transport per data edge, and each selected transport is loaded and
-driven purely through the transport-plugin ABI. The bootstrap medium and the
-data-edge media are thus independent choices, made by the deployment and stated
-over the control path, never compiled into an artefact or an agent.
-
-% =====================================================================
-% WORKING NOTE (2026-07-13): the MECHANISM and the MESSAGE FORM have both
-% landed in the PoC. The agent dlopens transports and drives them through the
-% normative transport-plugin vtable (transport_abi.h); the control instruction
-% is a standard described carrier (control::instr), bootstrapped via a standard
-% breadcrumb (--fss-parent / fss_topology_transport_init). What remains open is
-% narrower than earlier drafts said: NOT the carrier form, but (a) the per-
-% transport locator/config-string grammar handed to create()/bind (still an
-% opaque per-transport dialect), and (b) per-data-edge selection (a coarse
-% shm-vs-zenoh flag, not a general transport name). The passage below is scoped
-% to those two, and to the standard-selectors-plus-freeform-escape-hatch design.
-% =====================================================================
 \subsection*{Open problem: transport selection}
 
 The transport-plugin ABI is fixed and normative (the factory symbols plus the
@@ -746,8 +609,6 @@ coarse flag. Promoting that grammar to standard selector atoms plus a free-form
 tail, and generalising the flag to a transport name, is the remaining work. The
 goal is to be as simple, flexible, and easy to use as these basics allow.
 
-% ===================== end working note =====================
-
 \subsection*{A survey of transports}
 
 The topology ABI only earns its keep if real transports differ in what they can
@@ -785,14 +646,8 @@ from the transport (Section~\ref{sec:abis}). in-process and shared memory carry
 anything and merely register, which is why the proof of concept rests on them and
 defers the harder cases.
 
-% =====================================================================
-% PROPOSED REPLACEMENT (tighter) for \section{The carrier} through the end
-% of \section{Atoms: the logical layer}. Kept alongside the originals for
-% comparison; labels suffixed "-new" so both compile. Delete one side once
-% chosen.
-% =====================================================================
 \section{The carrier and its atoms}
-\label{sec:carrier-new}
+\label{sec:carrier}
 
 A \fssterm{carrier} is a 40-byte C struct: an \texttt{id} and two
 \texttt{(pointer, size)} regions.
@@ -817,7 +672,7 @@ that recognises it need not read the meta at all.
 
 The two regions are encoded differently on purpose. The meta is CBOR because it
 is small, fixed once per protocol, and needs a canonical form both ends hash
-identically; the data stays raw because re-encoding it would force an extra copy and/or serialization step in the transport path.  Figure~\ref{fig:carrier-new} shows the two
+identically; the data stays raw because re-encoding it would force an extra copy and/or serialization step in the transport path.  Figure~\ref{fig:carrier} shows the two
 regions for a simplified TLM transaction.
 
 \begin{figure}[h]
@@ -847,7 +702,7 @@ regions for a simplified TLM transaction.
   entry maps one atom to a byte span in the flat data. The shaded
   \texttt{txn::Status} is a \texttt{mutable\_by:'target'} write-back atom, which
   is what makes this protocol round-trip (Section~\ref{sec:directionality}).}
-  \label{fig:carrier-new}
+  \label{fig:carrier}
 \end{figure}
 
 \subsection*{Atoms describe the meta}
@@ -884,7 +739,7 @@ Write:1, Ignore:2\}}) that a composition may override per carrier, so two
 encodings of the same atom still bridge through the shared meaning names.
 Because the meta is a CBOR map, a reader ignores keys it does not know, so the
 optional set is extensible without breaking older readers or perturbing any
-\texttt{id}. Table~\ref{tab:meta-keys-new} lists the keys we have found
+\texttt{id}. Table~\ref{tab:meta-keys} lists the keys we have found
 necessary, grouped by whether they are required to decode, optional, or resolved
 off the wire.
 
@@ -894,7 +749,7 @@ off the wire.
   comes from, the reusable \texttt{atom} or the per-\texttt{protocol}
   composition that places it. \emph{Meta} is whether it appears in the
   transmitted CBOR, and so can feed the \texttt{id}.}
-  \label{tab:meta-keys-new}
+  \label{tab:meta-keys}
   \begin{tabularx}{\linewidth}{@{}l l l X@{}}
     \toprule
     Key & From & Meta & Role \\
@@ -946,221 +801,6 @@ Two rules keep the id stable under extension: a \texttt{sub-meta} entry hashes
 its \texttt{qname}, \texttt{version}, and \texttt{layout} but not its nested
 submeta, and an \texttt{in\_hash:false} entry is transmitted but excluded
 entirely.
-
-% =====================================================================
-% END PROPOSED REPLACEMENT. Original sections follow, unchanged.
-% =====================================================================
-\section{The carrier}
-\label{sec:carrier}
-
-The \emph{carrier} is the unit of FSS communication referencing two data regions, and an ID.
-It is implemented as a ``C'' struct:
-
-\begin{verbatim}
-typedef struct fss_carrier {
-    uint64_t  id;
-    void     *data_ptr;
-    uint64_t  data_size;
-    void     *meta_ptr;
-    uint64_t  meta_size;
-} fss_carrier_t;
-\end{verbatim}
-
-\noindent
-The \texttt{id} is primarily for efficiency. It will enable a receiver to quickly establish the nature
-of the carrier. The \texttt{data\_ptr} and \texttt{meta\_ptr} hold pointers to the data structure that is being transported, and the
-meta description of that data, such that a receiver may interpret the data correctly.
-
-Figure~\ref{fig:carrier} shows an example carrier and the two regions it points at: the untouched user's data
-(in this case a simplified tlm transaction) and the meta data that describes it.
-
-\begin{figure}[h]
-  \centering
-  \begin{tikzpicture}[font=\footnotesize\ttfamily, every node/.style={inner sep=2pt}]
-    % header
-    \node[draw, align=left, fill=black!8] (hdr) at (0,0) {%
-      id = 0x2d78..a10d\\ data\_ptr $\bullet$\\ meta\_ptr $\bullet$};
-    \node[font=\scriptsize\sffamily, above=1pt of hdr] {carrier (\texttt{fss\_carrier\_t})};
-    % data region
-    \node[draw, right=1.3cm of hdr, minimum height=2.2cm, minimum width=1.0cm] (data) {};
-    \node[font=\scriptsize\sffamily, above=1pt of data] {data region (flat struct)};
-    \node[draw, fill=black!5, minimum width=1.0cm, minimum height=0.5cm] at ([yshift=0.85cm]data.center) (d0) {Locator};
-    \node[draw, fill=black!5, minimum width=1.0cm, minimum height=0.5cm] at ([yshift=0.30cm]data.center) (d1) {Op};
-    \node[draw, fill=black!5, minimum width=1.0cm, minimum height=0.5cm] at ([yshift=-0.25cm]data.center) (d2) {Data};
-    \node[draw, fill=black!15, minimum width=1.0cm, minimum height=0.5cm] at ([yshift=-0.80cm]data.center) (d3) {Status};
-    % meta
-    \node[draw, align=left, right=1.6cm of data, fill=black!3, font=\scriptsize\ttfamily] (meta) {%
-      [\{txn::Locator, off:0,  sz:8\},\\
-      \ \{txn::Operation,off:8, sz:4\},\\
-      \ \{txn::Data,    off:12, sz:24\},\\
-      \ \{txn::Status,  off:36, sz:4\}]};
-    \node[font=\scriptsize\sffamily, above=1pt of meta] {meta (canonical CBOR)};
-    % arrows
-    \draw[-{Latex}] (hdr.east) to[out=0,in=180] (data.west);
-    \draw[-{Latex}, densely dashed] (meta.west|-d0) -- (d0.east);
-    \draw[-{Latex}, densely dashed] (meta.west|-d3) -- (d3.east);
-  \end{tikzpicture}
-  \caption{Anatomy of a carrier (the \texttt{tlm::transaction} example). The
-  carrier struct dispatches by \texttt{id} and points at the two regions; the
-  meta maps each atom's \texttt{qname} to a
-  byte span in the flat data region. The shaded \texttt{txn::Status} is a
-  \texttt{mutable\_by:'target'} write-back atom, which is what makes this
-  protocol round-trip (Section~\ref{sec:directionality}).}
-  \label{fig:carrier}
-\end{figure}
-
-Constructing a carrier is
-cheap and allocation-free on the in-process path. The data region
-\texttt{data\_ptr} points at is the caller's own live struct, borrowed
-unchanged: the carrier neither copies nor owns it, it may be transported in-process with zero-copy.
-
-The meta \texttt{meta\_ptr} points at a static per-protocol constant generated simply by concatenating and specializing the information in the 
-atoms that make up the data. The result is a CBOR~\cite{rfc8949} (RFC~8949 §4.2)
-array of maps, one per atom instance.
-
-The two regions are encoded differently on purpose. The meta is CBOR because it
-is small, described once per protocol, and needs a canonical form two ends can
-hash identically; the data is left as the caller's raw flat struct precisely
-because it is \emph{not} re-encoded. CBOR-ing the data would force a copy and a
-decode on every carrier and destroy the zero-copy borrow that makes the
-in-process path a direct read. The meta pays a one-time canonical encoding so the
-data never has to.
-
-\subsection{atoms}
-
-Atoms describe components of the protocol data being transported. An atom may be used in many different protocols,
-but it's semantics and binary encoding are defined. The work of defining all of the possible atoms will never end, and is the prerogative
-of the FSS working group.
-
-Atoms, at the very least, must contain some specific information, which will be used to construct the CBOR meta data. However other information
-may also be required to enable the atoms to be sensibly handled. The list of all the keys and values is also, of course, the work of a standards
-body, here we list those that we have found to be important.
-
-
-Table~\ref{tab:meta-keys} lists the keys we have found necessary, where each
-originates, and how it contributes to constructing or interpreting the carrier.
-A meta entry is a \emph{merge} of two sources: fields intrinsic to the reusable
-atom (its \texttt{qname}, \texttt{version}, \texttt{wire} type) and fields the
-per-protocol composition supplies when it places that atom (\texttt{byte\_offset},
-\texttt{byte\_size}, and any \texttt{layout}/\texttt{attrs}). The same atom placed
-at a different offset in another protocol yields a different entry, which is why
-placement cannot live in the atom.
-
-\begin{table}[h]
-  \centering
-  \caption{Meta-entry keys: origin and role. \emph{From} is where the value
-  comes from, the reusable \texttt{atom} or the per-\texttt{protocol}
-  composition that places it. \emph{Meta} is whether it appears in the
-  transmitted CBOR, and so can feed the \texttt{id}.}
-  \label{tab:meta-keys}
-  \begin{tabularx}{\linewidth}{@{}l l l X@{}}
-    \toprule
-    Key & From & Meta & Role \\
-    \midrule
-    \multicolumn{4}{@{}l}{\emph{Required: a field cannot be located or decoded without these}}\\
-    \texttt{qname}        & atom     & always      & Names the atom; the key a receiver resolves in the registry. \\
-    \texttt{version}      & atom     & always      & Atom version; a change to it changes the \texttt{id}. \\
-    \texttt{wire}         & atom     & always      & CDDL type fragment (Section~\ref{sec:encodings}) giving the byte decode. \\
-    \texttt{byte\_offset} & protocol & always      & Where the field sits in the flat data region. \\
-    \texttt{byte\_size}   & protocol & always      & Its width (derived from \texttt{wire} for fixed-size types). \\
-    \midrule
-    \multicolumn{4}{@{}l}{\emph{Optional: present only when the field needs them; the set is extensible}}\\
-    \texttt{encoding}     & either   & when enum   & Symbolic-name to wire-value map; the protocol may override the atom's default. \\
-    \texttt{layout}       & either   & when set    & Marks a non-plain slot: \texttt{fss:local-ptr} (pointer to bytes outside the region) or \texttt{sub-meta} (nested meta). \\
-    \texttt{attrs}        & protocol & with layout & Layout parameters, \eg~\texttt{length\_at} naming the companion length field. \\
-    \texttt{serializable} & atom     & if \texttt{false} & \texttt{false}: a wire transport drops the field and re-hashes to the flat \texttt{id} (\eg~\texttt{core::TypeId}). \\
-    \texttt{in\_hash}     & atom     & if \texttt{false} & \texttt{false}: transmitted but excluded from the \texttt{id}. \\
-    \midrule
-    \multicolumn{4}{@{}l}{\emph{Registry-only: per-role, resolved by \texttt{qname}, never transmitted}}\\
-    \texttt{mutable\_by}  & atom     & never       & Which side may write; \texttt{'target'} makes the protocol round-trip (Section~\ref{sec:directionality}). \\
-    \texttt{read\_by}     & atom     & never       & Which side reads the field. \\
-    \texttt{phase}        & atom     & never       & Lifecycle phase(s) in which the field applies. \\
-    \texttt{description}  & atom     & never       & Human-readable prose. \\
-    \bottomrule
-  \end{tabularx}
-\end{table}
-
-Three properties of the meta follow from the table. Its keys sit on
-\emph{independent axes}: how a slot is interpreted (\texttt{wire},
-\texttt{layout}), whether the field crosses the wire (\texttt{serializable}),
-and whether it feeds the \texttt{id} (\texttt{in\_hash}) are separate decisions.
-The optional set is \emph{extensible}: because the meta is a CBOR map a reader
-ignores keys it does not recognise, so a future revision can add a key without
-breaking older readers or perturbing any existing \texttt{id} (only keys
-actually present are hashed). And the registry-only keys are \emph{never
-denormalised} into the meta: they are constant per \texttt{qname}\,+\,%
-\texttt{version}, so the meta, which describes only \emph{this} carrier's bytes,
-resolves them by \texttt{qname} instead. \texttt{core::TypeId} exercises the
-subtle case, a marker that \texttt{data\_ptr} references a live C++ object,
-\texttt{in\_hash} (the live form has a distinct \texttt{id}) yet
-\texttt{serializable:false} (a wire transport drops the process-local vtable and
-re-hashes to the flat \texttt{id}); see Section~\ref{sec:atoms}.
-
-\subsection*{Identity}
-
-The carrier id is a 64-bit hash of the canonical meta bytes,
-$\texttt{id} = \mathrm{hash}(\mathrm{canonicalize}(\mathit{meta\_bytes}))$;
-FNV-1a-64 is the working candidate (Section~\ref{sec:future}), and
-implementations MUST treat the id as opaque except for equality. The consequence
-is content-addressed dispatch with no coordination: two ends agreeing on a
-protocol agree automatically on its id, while two that have drifted
-(different atom versions or field widths) produce distinct ids and detect the
-mismatch at the id-check gate rather than as a crash inside the data region.
-
-Two identity-stabilisation rules apply during hashing. A \emph{sub-meta entry}
-(\texttt{layout = "sub-meta"}) contributes its \texttt{qname}, \texttt{version},
-and \texttt{layout} but excludes its nested \texttt{submeta} value, so
-attaching extensions does not perturb the id. An entry with \texttt{in\_hash:
-false} is excluded entirely: transmitted in the meta, but not identity-defining.
-
-\section{Atoms: the logical layer}
-\label{sec:atoms}
-
-An \emph{atom} is a named, versioned semantic \textit{role}, what a field
-\textit{means} (a locator, an operation, a length, a status), independent of
-its byte layout. Atoms are the \textbf{logical} layer; the composition is the
-\textbf{physical} layer pinning each atom to a \texttt{byte\_offset},
-\texttt{byte\_size}, and wire encoding. Qnames take the form
-\texttt{namespace::Name} (lowercase namespace, CamelCase \texttt{Name} naming the
-role not the width: \texttt{txn::Locator}, not \texttt{txn::Uint64}). The
-\texttt{core::} namespace is reserved for the standard itself, which ships no
-domain atoms, those live in versioned community packages. Atoms are
-normative: their canonical definitions are Jsonnet \texttt{.libsonnet} files
-under \texttt{atoms/}, one per atom.
-
-\subsection*{The key split}
-
-The logical/physical separation is the conceptual core of FSS. One atom,
-\texttt{txn::Locator}, is a 64-bit memory address in a TLM carrier and a
-32-bit message id in a CAN frame, the same qname at different \texttt{byte\_size}
-values; \texttt{txn::Operation} means Read/Write/Ignore whether it occupies a
-4-byte TLM field or a 1-byte CAN field. A consumer or bridge resolves fields by
-qname across protocols regardless of wire width, which is what lets a TLM carrier
-and a CAN frame be bridged without bespoke hand-written conversion.
-
-\subsection*{Sharing principle}
-
-A field \textit{should} reuse an existing shared role atom when the role and
-meaning vocabulary match; wire width and encoding may differ per carrier.
-Fields that are genuinely protocol-specific, with no reusable semantic content,
-\textit{must} be defined inline in the composition, not promoted to the
-registry.  For example, \texttt{tlm::GpOption} (a TLM memory-management artefact with
-no meaning on \texttt{b\_transport}) and \texttt{can::Ide} (the CAN
-identifier-extension flag) are inline fields in their respective compositions.
-The CAN frame composition consequently adds no shared registry atoms beyond
-\texttt{txn::\{Locator, Operation, Length, Data\}} plus inline \texttt{can::Ide}
-and \texttt{core::Extensions}.
-
-\subsection*{Enum atoms and deferred encoding}
-
-An enum atom declares a \texttt{default\_encoding}: a meaning-name to
-wire-value map (\eg\ \texttt{\{Read:~0, Write:~1, Ignore:~2\}} for
-\texttt{txn::Operation}).  A composition may override this with an
-\texttt{encoding} entry to match a foreign struct's byte values while
-retaining the shared meaning vocabulary.  The effective encoding is recorded
-in the carrier meta and therefore contributes to the carrier id.  Two carriers
-with different encodings of the same atom are still bridgeable: a bridge
-translates through the meaning names without loss.
 
 \section{Encodings: the physical layer}
 \label{sec:encodings}
@@ -1468,35 +1108,23 @@ peer\_locator)}: resolve the locator \emph{once} and install \texttt{local->send
 / \texttt{local->send\_ctx} (the \texttt{connect()} analog). \texttt{get\_endpoint}
 (the \texttt{socket()} analog) and \texttt{bind} both \emph{make} the channel a
 carrier rides, so neither can itself be a carrier: there is no
-\texttt{transport->send}. What \texttt{bind} installs decides whether the
-transport stays on the path: in-process it wires \texttt{local->send} straight to
-the peer's \texttt{receive} (identity, the transport vanishes), while a wire
-transport installs its own relay there, and that relay is itself artefact-shaped,
-receiving on one endpoint and sending on another. Delivery is
-\texttt{local->send(local->send\_ctx, carrier)} in both cases. A one-shot
+\texttt{transport->send}. What \texttt{bind} installs, an identity wiring that
+lets the transport vanish or its own relay that stays on the path, is the hot-path
+story of Section~\ref{sec:wiring}. A one-shot
 \texttt{send\_to(peer\_locator, carrier)} delivers without a standing channel,
 for occasional traffic such as lifecycle pings. Because a transport is itself a
 \texttt{dlopen} plugin (\texttt{fss\_transport\_create} /
 \texttt{fss\_transport\_destroy}), swapping in-process for shared-memory or Zenoh
 is a configuration change, not a recompile.
 
-Two choices in this design are worth their rationale. \emph{Why an ABI at all},
-rather than a pure wire or data specification: the model and the transport are
-independently authored and independently loaded, so something must be their
-rendez-vous, and a C function-pointer ABI is the one such contract every language
-can present and call. Specifying anything richer than an ABI would bake in
-assumptions about the transport and silently narrow which transports could ever
-participate; the fnptr contract is what keeps the transport genuinely
-open-ended, and it is what makes the in-process path a direct call rather than a
-serialise. \emph{Why three ABIs} and not one: the endpoint ABI moves a carrier
-and the artefact ABI constructs a node and hands out its endpoints, so the
-transport is left with just what only it can supply, the verb \texttt{bind} and
-the decision of where a node is placed; keeping node construction in the artefact
-ABI is what lets \texttt{bind} be the one channel primitive a transport adds and
-lets placement stay a thin wrapper over that same construction (the \emph{why} of
-bind itself, routing decided once by
-the integrator rather than per-message by the transport, is
-Section~\ref{sec:interop}).
+The decomposition into separate ABIs (Section~\ref{sec:abis}) is what leaves the
+transport with only what it alone can supply: the endpoint ABI moves a carrier and
+the artefact ABI constructs a node and hands out its endpoints, so the transport
+adds just the verb \texttt{bind} and the decision of where a node is placed.
+Keeping construction in the artefact ABI lets \texttt{bind} be the one channel
+primitive a transport adds and placement stay a thin wrapper over that same
+construction (the \emph{why} of bind itself, routing decided once by the
+integrator rather than per-message by the transport, is Section~\ref{sec:interop}).
 
 An artefact exports three well-known C symbols (\texttt{fss\_create},
 \texttt{fss\_get\_endpoint}, \texttt{fss\_destroy}). \texttt{fss\_create} parks
