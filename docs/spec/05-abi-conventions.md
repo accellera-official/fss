@@ -112,7 +112,16 @@ change, not a recompile.
 ```c
 fss_transport_t *fss_transport_create (const char *config); /* config: transport-defined, may be NULL */
 void             fss_transport_destroy(fss_transport_t *transport);
+const char      *fss_transport_name   (void);               /* short, stable, lowercase; no path/extension */
 ```
+
+A plugin MUST also export a third factory symbol, `fss_transport_name()`,
+which returns the transport's short, stable, lowercase name (e.g. `"shm"`,
+`"zenoh"`), with no path or file extension.  This is the name a host uses to
+select the plugin: a name→plugin loader maps `<name>` to the plugin file
+`libfss_<name>.<ext>`, `dlopen`s it, and confirms it loaded the intended
+transport by matching the plugin's exported `fss_transport_name()` against
+the requested name.
 
 **What is standard here, and what is not.**  The factory symbol names and the
 vtable (struct layout + member names + return codes) ARE normative: an agent
@@ -279,9 +288,13 @@ instead of shm for a networked launch) is a change to those two JSON strings;
 no recompile is required.
 
 The breadcrumb is an **opaque string** from the agent's point of view: the
-agent loads the plugin and passes the config verbatim.  Per-endpoint transport
-selection semantics (e.g. choosing a different transport per data interface)
-remain future work; only the control-channel bootstrap is standardised here.
+agent loads the plugin and passes the config verbatim.  Per-data-edge transport
+selection is now standardised as a carried **name**: an OP_SERVER / OP_CLIENT
+`control::instr` names the edge's transport via its `control::Transport` field
+(see §Topology control below), which the agent resolves to a plugin and loads
+lazily.  What REMAINS future work is finer-grained per-*interface* selection, a
+transport's right to refuse an edge, and the locator/config-string grammar (the
+opaque `config` and `peer_locator` dialects).
 
 ## Topology control — the `control::instr` carrier
 
@@ -307,14 +320,23 @@ is NOT a reserved `fss/<name>` port; it is the endpoint the agent registers
 on the transport it loaded from the breadcrumb.
 
 The operation set (Construct, Server, Client, Bind, Arm, Stop, Done) is the
-standard `control::OpCode` encoding, so any conforming agent speaks it.  What
-stays the orchestrator runtime's own affair, and is **non-normative**, is only
-the *plan*: which instructions it issues, and in what order, to realise a
-particular topology.
+standard `control::OpCode` encoding, so any conforming agent speaks it.  A
+`control::instr` also carries a `control::Transport` field: an OP_SERVER /
+OP_CLIENT instruction names the data-edge transport by that carried name (the
+value returned by the transport plugin's `fss_transport_name()`, e.g. `"shm"`,
+`"zenoh"`), rather than by any coarse shm-vs-zenoh flag.  The agent resolves
+that name to a plugin file `libfss_<name>.<ext>` on its transport-plugin search
+directory and `dlopen`s it lazily on first use, confirming the loaded plugin by
+matching its exported `fss_transport_name()` against the requested name.
+Adding a transport is therefore "drop a plugin on the search path and name it",
+with no agent recompile.  What stays the orchestrator runtime's own affair, and
+is **non-normative**, is only the *plan*: which instructions it issues, and in
+what order, to realise a particular topology.
 
-The 256-byte limit on the SHM transport's data slot (`SLOT_DATA_CAP`) is a
+The reference SHM transport's data slot cap (`SLOT_DATA_CAP`, 512 bytes) is a
 property of that transport (applied uniformly to all carriers crossing it),
-not a `control::instr` constraint.  A wide control payload is handled by
+not a `control::instr` constraint — even though the `control::instr` struct is
+288 bytes, it fits with room to spare.  A wider control payload is handled by
 choosing a transport whose slot fits it (widen the shm segment config, or
 use zenoh) — via the breadcrumb, without a recompile.
 

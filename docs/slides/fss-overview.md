@@ -426,7 +426,7 @@ Three-tier layering: **field types (CDDL) → atoms → protocols** — split in
   </div>
   <div class="layer layer-standard">
     <strong>Atoms</strong> <em style="color:#94a3b8">(logical layer)</em> — named, versioned semantic roles + meaning vocabulary<br/>
-    <small>registry under <code>atoms/</code>; six namespaces: <code>core::</code> <code>txn::</code> <code>config::</code> <code>sim::</code> <code>time::</code> <code>control::</code> — <code>core::</code> holds cross-cutting Extensions (the sub-meta marker); e.g. <code>txn::Operation</code> = Read/Write/Ignore meaning, width-agnostic</small>
+    <small>registry under <code>atoms/</code>; six namespaces: <code>core::</code> <code>txn::</code> <code>config::</code> <code>sim::</code> <code>time::</code> <code>control::</code> — <code>core::</code> holds cross-cutting Extensions (the sub-meta marker); e.g. <code>txn::Operation</code> = Read/Write/Ignore meaning, width-agnostic; <code>control::Transport</code> = the per-edge transport name</small>
   </div>
   <div class="layer layer-transport">
     <strong>Field types (CDDL profile)</strong> — mechanical byte interpretation<br/>
@@ -932,7 +932,7 @@ M-series Apple silicon · RelWithDebInfo · medians of 10 runs · target work: b
 
 1. Launcher spawns an agent, injecting a **standard breadcrumb**: `{"transport":"<plugin .so>","config":"<create() string>"}` — delivered as `--fss-parent '<json>'` on the CLI (for a forked agent) or via `fss_topology_transport_init(A, breadcrumb)` (for a dlopen'd model).
 2. Agent loads the named transport plugin, calls its `create()` with the config string, and phones home.  The orchestrator drives it over the **standard `control::instr` carrier** (round-trip: `control::Status` is `mutable_by:'target'`; same reply pattern as `config::Status`).
-3. Over that path the orchestrator **selects a transport per data edge** (inproc / shm / Zenoh); the agent stands it up through the transport-plugin ABI — no recompile for a new transport.
+3. Over that path the orchestrator **selects a transport per data edge by name** (`control::Transport` carries `fss_transport_name()`: `"inproc"` / `"shm"` / `"zenoh"`); the agent resolves the name to a plugin `libfss_<name>.<ext>` and `dlopen`s it lazily — adding a transport is a new plugin on the path, no recompile.
 
 </div>
 </div>
@@ -980,7 +980,7 @@ Refactor to display the model: done — 576-cell agent matrix green
 **Working demo — the CAN platform matrix:**
 - ✅ Data-driven orchestrator engine (`runtime/orchestrator/engine.c`) + generic agents (`runtime/agent-core`); launcher injects a standard breadcrumb (`--fss-parent`) to select the control transport; standard `control::instr` carrier (FSS_CONTROL_ID/META) replaces the old private raw carrier
 - ✅ Full **576-cell** matrix green: init × ctrl × dev ∈ {SystemC, Rust, Python, FMI} × hop1 × hop2 ∈ {inproc, shm, zenoh}
-- ✅ Control transport bootstraps orchestrator↔agent via breadcrumb; per-edge data transport is then chosen over the control path
+- ✅ Control transport bootstraps orchestrator↔agent via breadcrumb; per-edge data transport is then chosen **by name** over the control path (`control::Transport` → lazy `dlopen`) — all 3 transports (inproc/shm/zenoh) selectable per edge, e.g. shm on one hop and zenoh on another in one run
 - ✅ Reference `platform_host.c` oracle 256/256, untouched
 - ✅ Minimal path also intact: `load_probe` in-proc round-trip, RTLD_LOCAL kernel isolation
 

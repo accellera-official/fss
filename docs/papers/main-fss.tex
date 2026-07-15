@@ -572,13 +572,17 @@ though, still cross the seam without a standard form.
 First, the \emph{selector}: which transport, and which endpoint it is to carry.
 For the control channel this is already a standard field, the \fssterm{breadcrumb}
 names the transport and the agent loads it, and the vtable already carries
-integrator-assigned node and endpoint \emph{names}. What is not yet standardised is
-the \emph{locator grammar} passed to a transport (\texttt{fss\_transport\_create}'s
-config string, and the peer locator given to \texttt{bind}): today each transport
-speaks its own dialect (\texttt{"create-rr:<name>"} for shared memory,
-\texttt{"key=<k>;<role>=<rv>"} for Zenoh), which the orchestrator must know per
-transport. Second, per-\emph{data}-edge selection in the proof of concept is a
-coarse flag (shared memory versus Zenoh), not a general transport name.
+integrator-assigned node and endpoint \emph{names}. For a \emph{data} edge the
+selector is likewise a standard name now: the control instruction carries a
+\texttt{control::Transport} field (the transport's own \texttt{fss\_transport\_name()},
+\eg~\texttt{"shm"}, \texttt{"zenoh"}), which the agent resolves to a plugin and loads
+lazily, so the transport is chosen per edge rather than by a coarse flag, and a new
+transport is a new plugin on the search path with no agent recompiled. What is not yet
+standardised is the \emph{locator grammar} passed to a transport
+(\texttt{fss\_transport\_create}'s config string, and the peer locator given to
+\texttt{bind}): today each transport speaks its own dialect (\texttt{"create-rr:<name>"}
+for shared memory, \texttt{"key=<k>;<role>=<rv>"} for Zenoh), which the orchestrator
+must know per transport.
 
 The design these point to, and the one the breadcrumb already embodies, is to
 \textbf{standardise the structural selectors as atoms, and leave the rest a
@@ -603,11 +607,12 @@ peer should have to interpret. The settled basics such a vocabulary must respect
 
 \noindent
 v0.1 draws the line pragmatically: the selectors that must cross the ABI travel as
-standard names (and, for control, the standard breadcrumb), while each transport's
-locator/config grammar stays its own affair and per-data-edge selection stays a
-coarse flag. Promoting that grammar to standard selector atoms plus a free-form
-tail, and generalising the flag to a transport name, is the remaining work. The
-goal is to be as simple, flexible, and easy to use as these basics allow.
+standard names, the transport per data edge (\texttt{control::Transport}) and, for
+control, the standard breadcrumb, while each transport's locator/config grammar stays
+its own affair. Promoting that grammar to standard selector atoms plus a free-form
+tail, and moving from per-edge to per-\emph{interface} selection with a transport's
+right to refuse, is the remaining work. The goal is to be as simple, flexible, and
+easy to use as these basics allow.
 
 \subsection*{A survey of transports}
 
