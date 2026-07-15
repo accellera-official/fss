@@ -11,6 +11,7 @@ target_include_directories(fss_zenoh PUBLIC
 target_link_libraries(fss_zenoh PUBLIC ${CMAKE_DL_LIBS} fss-abi fss-lang-c-meta zenohc::lib)
 
 set_target_properties(fss_zenoh PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY "${FSS_TRANSPORT_OUTPUT_DIR}"
     POSITION_INDEPENDENT_CODE ON
     C_STANDARD 11
     C_STANDARD_REQUIRED ON)

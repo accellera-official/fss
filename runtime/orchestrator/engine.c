@@ -54,19 +54,19 @@ static int node_index(const fss_plan_t *p, const char *name)
 static int uf_find(int *uf, int x) { while (uf[x] != x) { uf[x] = uf[uf[x]]; x = uf[x]; } return x; }
 
 /* Drive one control instruction into a group's agent, uniformly: a direct call
- * for the in-proc agent, a round-trip over the control channel for a remote one. */
+ * for the in-proc agent, a round-trip over the control channel for a remote one.
+ * `xport` names the data-edge transport (SERVER/CLIENT; "" or NULL otherwise). */
 static int drive(group_t *g, uint32_t op, uint32_t rt, uint32_t flags,
-                 const char *a0, const char *a1, const char *a2)
+                 const char *a0, const char *a1, const char *a2, const char *xport)
 {
-    if (g->is_p0) {
-        fss_ctrl_instr in; memset(&in, 0, sizeof(in));
-        in.op = op; in.roundtrip = rt; in.flags = flags;
-        if (a0) snprintf(in.arg0, sizeof(in.arg0), "%s", a0);
-        if (a1) snprintf(in.arg1, sizeof(in.arg1), "%s", a1);
-        if (a2) snprintf(in.arg2, sizeof(in.arg2), "%s", a2);
-        return fss_agent_ctrl(g->local, &in);
-    }
-    return fss_ctrl_send(&g->cep, op, rt, flags, a0, a1, a2);
+    fss_ctrl_instr in; memset(&in, 0, sizeof(in));
+    in.op = op; in.roundtrip = rt; in.flags = flags;
+    if (a0) snprintf(in.arg0, sizeof(in.arg0), "%s", a0);
+    if (a1) snprintf(in.arg1, sizeof(in.arg1), "%s", a1);
+    if (a2) snprintf(in.arg2, sizeof(in.arg2), "%s", a2);
+    if (xport) snprintf(in.transport, sizeof(in.transport), "%s", xport);
+    if (g->is_p0) return fss_agent_ctrl(g->local, &in);
+    return fss_ctrl_send(&g->cep, &in);
 }
 
 int fss_orchestrate(const fss_plan_t *plan)
@@ -111,7 +111,7 @@ int fss_orchestrate(const fss_plan_t *plan)
 
     /* ── bring up each group's agent ───────────────────────────────────────── */
     g[p0].local = fss_agent_open(&fss_model_cdylib, plan->inproc_plugin,
-                                 plan->shm_plugin, plan->zenoh_plugin,
+                                 plan->transport_dir,
                                  g[p0].hosts_ctrl ? "listen" : "connect", plan->zrv,
                                  plan->frames, plan->period_us);
     if (!g[p0].local) { fprintf(stderr, "[FAIL] engine: in-proc agent open\n"); return 1; }
@@ -124,14 +124,15 @@ int fss_orchestrate(const fss_plan_t *plan)
     for (int k = 0; k < ng; k++) {
         if (g[k].is_p0) continue;
         char ctl_name[64]; snprintf(ctl_name, sizeof(ctl_name), "ctl%ld_%d", runkey, k);
-        /* Breadcrumb: name the control transport (shm here) + its create() config.
-         * The agent is medium-agnostic; it just create()s what we name.  Choosing
-         * zenoh for control would be only a change to these two strings. */
+        /* Breadcrumb: name the control transport (shm here, by plugin path — the
+         * bootstrap medium the agent has no transport dir to resolve a name in
+         * yet) + its create() config.  The agent is medium-agnostic; it just
+         * create()s what we name.  Data-edge transports, by contrast, are named
+         * (control::Transport) and resolved from the transport dir. */
         char bc[320];
         snprintf(bc, sizeof(bc), "{\"transport\":\"%s\",\"config\":\"create-rr:%s\"}",
                  plan->shm_plugin, ctl_name);
-        fss_born_with bw = { plan->inproc_plugin, plan->shm_plugin,
-                             g[k].uses_zenoh ? plan->zenoh_plugin : NULL,
+        fss_born_with bw = { plan->inproc_plugin, plan->transport_dir,
                              g[k].hosts_ctrl ? "listen" : "connect", plan->zrv,
                              bc, plan->frames, plan->period_us };
         g[k].pid = fss_launch_agent(plan->agent_binary, &bw);
@@ -146,7 +147,7 @@ int fss_orchestrate(const fss_plan_t *plan)
 
     /* ── construct every node (sink-first: reverse plan order) ─────────────── */
     for (int i = N - 1; i >= 0; i--)
-        if (drive(&g[gof[i]], FSS_OP_CONSTRUCT, 0, 0, plan->nodes[i].name, plan->nodes[i].model, NULL) != 0) {
+        if (drive(&g[gof[i]], FSS_OP_CONSTRUCT, 0, 0, plan->nodes[i].name, plan->nodes[i].model, NULL, NULL) != 0) {
             fprintf(stderr, "[FAIL] engine: construct %s\n", plan->nodes[i].name); goto done; }
 
     /* the readiness latch on the root node's fss/sim (root is always in p0). */
@@ -161,14 +162,16 @@ int fss_orchestrate(const fss_plan_t *plan)
         char fromloc[96]; snprintf(fromloc, sizeof(fromloc), "%s/%s", ed->from_node, ed->from_ep);
         char toloc[96];   snprintf(toloc,   sizeof(toloc),   "%s/%s", ed->to_node,   ed->to_ep);
         if (fg == tg) {   /* same group: in-process bind (COUNT taps the data edge) */
-            if (drive(fg, FSS_OP_BIND, 0, ed->flags, fromloc, toloc, NULL) != 0) {
+            if (drive(fg, FSS_OP_BIND, 0, ed->flags, fromloc, toloc, NULL, NULL) != 0) {
                 fprintf(stderr, "[FAIL] engine: bind %s -> %s\n", fromloc, toloc); goto done; }
-        } else {          /* cross edge: server at the receiver, client at the sender */
-            uint32_t zf = (ed->kind == FSS_XK_ZENOH) ? FSS_CFLAG_ZENOH : 0u;
+        } else {          /* cross edge: server at the receiver, client at the sender.
+                           * The data-edge transport is NAMED (control::Transport);
+                           * the agent resolves it to a plugin and loads it lazily. */
+            const char *xport = fss_xk_name(ed->kind);
             char ch[64]; snprintf(ch, sizeof(ch), "e%ld_%d", runkey, e);
-            if (drive(tg, FSS_OP_SERVER, ed->roundtrip, zf | (ed->flags & FSS_CFLAG_COUNT), toloc, ch, NULL) != 0) {
+            if (drive(tg, FSS_OP_SERVER, ed->roundtrip, ed->flags & FSS_CFLAG_COUNT, toloc, ch, NULL, xport) != 0) {
                 fprintf(stderr, "[FAIL] engine: server %s\n", toloc); goto done; }
-            if (drive(fg, FSS_OP_CLIENT, ed->roundtrip, zf | (ed->flags & FSS_CFLAG_OPTIONAL), fromloc, ch, ed->to_ep) != 0) {
+            if (drive(fg, FSS_OP_CLIENT, ed->roundtrip, ed->flags & FSS_CFLAG_OPTIONAL, fromloc, ch, ed->to_ep, xport) != 0) {
                 fprintf(stderr, "[FAIL] engine: client %s\n", fromloc); goto done; }
         }
     }
@@ -184,7 +187,7 @@ int fss_orchestrate(const fss_plan_t *plan)
       for (int k = 0; k < ng; k++) {
           group_t *gk = &g[order[k]];
           if (gk->is_p0) fss_agent_arm(gk->local);
-          else if (drive(gk, FSS_OP_DONE, 0, 0, NULL, NULL, NULL) != 0) {
+          else if (drive(gk, FSS_OP_DONE, 0, 0, NULL, NULL, NULL, NULL) != 0) {
               fprintf(stderr, "[FAIL] engine: DONE\n"); goto done; }
       } }
 
@@ -217,7 +220,7 @@ done:
      * orchestrator's control channels. */
     for (int k = 0; k < ng; k++) {
         if (g[k].is_p0 || g[k].pid <= 0) continue;
-        if (g[k].cep.send) drive(&g[k], FSS_OP_STOP, 0, 0, NULL, NULL, NULL);
+        if (g[k].cep.send) drive(&g[k], FSS_OP_STOP, 0, 0, NULL, NULL, NULL, NULL);
         int ws; waitpid(g[k].pid, &ws, 0); g[k].pid = -1;
     }
     if (g[p0].local) { fss_agent_stop_and_close(g[p0].local); g[p0].local = NULL; }

@@ -159,6 +159,10 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/languages/core-c/CMakeLists.txt)
 endif()
 
 # Transports — one per wire (in-proc today; zenoh, shm later).
+# All transport plugins land in ONE directory so an agent can resolve a bare
+# transport NAME (carried in control::instr) to libfss_<name>.<ext> on a single
+# search path (FSS_TRANSPORT_DIR), rather than being handed a full path per edge.
+set(FSS_TRANSPORT_OUTPUT_DIR "${CMAKE_BINARY_DIR}/transports")
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/transports/inproc/CMakeLists.txt)
     add_subdirectory(transports/inproc)
 endif()

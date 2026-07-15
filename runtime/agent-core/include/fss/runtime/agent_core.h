@@ -58,15 +58,16 @@ typedef struct { const char *name; fss_node_t *node; } fss_reg_entry;
 fss_node_t *fss_reg_find(fss_reg_entry *reg, int n, const char *name);
 
 /* The uniform agent entry point.  Born with a construction transport (inproc),
- * a back-channel medium (shm) + a home locator, and a completion bound (frames);
- * if any data edge rides zenoh, also the zenoh plugin + this process's
- * rendezvous role/endpoint (control always stays on shm).  It loads its
- * transports by the standard ABI, creates its control endpoint, executes the
- * instructions that arrive, then arms + runs + waits + tears down.  Construction
- * of every node goes through `loader`.  Returns 0 on success. */
+ * a directory in which to resolve data-edge transport plugins by name
+ * (libfss_<name>.<ext>), a home breadcrumb (the control transport + phone-home
+ * locator), and a completion bound (frames); plus this process's zenoh
+ * rendezvous role/endpoint for any zenoh edge.  Data-edge transports load
+ * LAZILY: an OP_SERVER/OP_CLIENT names one (control::Transport) and the agent
+ * dlopens + confirms it (fss_transport_name) on first use.  Construction of
+ * every node goes through `loader`.  Returns 0 on success. */
 int fss_agent_run(const fss_model_loader_t *loader,
-                  const char *inproc_plugin, const char *shm_plugin,
-                  const char *zenoh_plugin, const char *zrole, const char *zrv,
+                  const char *inproc_plugin, const char *xport_dir,
+                  const char *zrole, const char *zrv,
                   const char *breadcrumb, int frames, int period_us);
 
 /* ── in-proc agent lifecycle (the orchestrator's own process-0 agent) ─────────
@@ -74,9 +75,9 @@ int fss_agent_run(const fss_model_loader_t *loader,
  * it in its own process and feeds it instructions by direct call
  * (fss_agent_ctrl) rather than over shm.  This is what makes node handling
  * uniform — a co-located node runs through exactly the same agent-core as a
- * remote one, so there is no privileged "direct-hosted" path.  shm_plugin /
- * zenoh_plugin may be NULL when no hosted edge needs that channel kind (e.g. an
- * all-inproc process wires every edge with OP_BIND and opens no channel).
+ * remote one, so there is no privileged "direct-hosted" path.  Data-edge
+ * transports load lazily by name from `xport_dir` (an all-inproc process names
+ * no cross transport and opens none, wiring every edge with OP_BIND).
  *
  * Lifecycle: open -> {ctrl}* (construct/bind/server/client) -> arm -> [the
  * orchestrator waits for the federation] -> stop_and_close.  fss_agent_endpoint
@@ -86,8 +87,8 @@ typedef struct fss_agent fss_agent_t;
 int fss_topology_transport_init(fss_agent_t *A, const char *breadcrumb_json); /* standard breadcrumb bootstrap */
 
 fss_agent_t    *fss_agent_open(const fss_model_loader_t *loader,
-                               const char *inproc_plugin, const char *shm_plugin,
-                               const char *zenoh_plugin, const char *zrole, const char *zrv,
+                               const char *inproc_plugin, const char *xport_dir,
+                               const char *zrole, const char *zrv,
                                int frames, int period_us);
 int             fss_agent_ctrl(fss_agent_t *A, fss_ctrl_instr *in);  /* interpret one instruction */
 fss_endpoint_t *fss_agent_endpoint(fss_agent_t *A, const char *node, const char *ep);

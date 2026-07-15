@@ -37,6 +37,14 @@ extern "C" {
  * boundary (a served channel at the receiver, an attached client at the sender). */
 enum { FSS_XK_INPROC = 0, FSS_XK_SHM = 1, FSS_XK_ZENOH = 2 };
 
+/* The transport NAME (fss_transport_name(), resolved to libfss_<name>.<ext>) an
+ * agent loads for a cross edge of the given kind.  In-proc edges never cross a
+ * process, so they name no channel transport (they wire with OP_BIND). */
+static inline const char *fss_xk_name(int kind)
+{
+    return kind == FSS_XK_ZENOH ? "zenoh" : kind == FSS_XK_SHM ? "shm" : "";
+}
+
 #define FSS_PLAN_MAX_NODES 8
 #define FSS_PLAN_MAX_EDGES 32
 
@@ -65,8 +73,8 @@ typedef struct {
     const char *ctrl_node;      /* the node whose host process is the zenoh star centre (role "listen") */
 
     const char *inproc_plugin;  /* construction transport (always) */
-    const char *shm_plugin;     /* control back-channel + shm data channels (NULL if unused) */
-    const char *zenoh_plugin;   /* zenoh data channels (NULL if unused) */
+    const char *shm_plugin;     /* control back-channel (orchestrator<->agent bootstrap); NULL if all-inproc */
+    const char *transport_dir;  /* dir where data-edge transport plugins (libfss_<name>.<ext>) live */
     const char *zrv;            /* zenoh rendezvous endpoint (NULL if no zenoh edge) */
     const char *agent_binary;   /* the agent to exec per remote group (NULL if all-inproc) */
 

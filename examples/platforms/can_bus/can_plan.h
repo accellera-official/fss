@@ -19,12 +19,14 @@
 
 #include "fss/runtime/engine.h"
 
-/* Fill `plan` from the parsed CLI.  hop1_kind / hop2_kind are FSS_XK_*; the
- * plugins are looked up by kind by the caller.  Returns 0 on success. */
+/* Fill `plan` from the parsed CLI.  hop1_kind / hop2_kind are FSS_XK_*.  The
+ * construction (inproc) and control back-channel (shm) plugins are passed by
+ * path; data-edge transports are resolved by name from `transport_dir`.  Returns
+ * 0 on success. */
 int can_build_plan(fss_plan_t *plan,
                    int hop1_kind, int hop2_kind,
                    const char *inproc_plugin, const char *shm_plugin,
-                   const char *zenoh_plugin, const char *zrv, const char *agent_binary,
+                   const char *transport_dir, const char *zrv, const char *agent_binary,
                    const char *initiator, const char *controller, const char *device,
                    int frames, int period_us);
 

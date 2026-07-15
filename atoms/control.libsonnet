@@ -6,4 +6,5 @@
   Node:      import 'control/Node.libsonnet',
   Locator:   import 'control/Locator.libsonnet',
   PeerEp:    import 'control/PeerEp.libsonnet',
+  Transport: import 'control/Transport.libsonnet',
 }

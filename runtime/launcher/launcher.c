@@ -27,19 +27,19 @@ pid_t fss_launch_agent(const char *agent_path, const fss_born_with *bw)
     snprintf(frames, sizeof(frames), "%d", bw->frames);
     snprintf(period, sizeof(period), "%d", bw->period_us);
 
-    /* Fixed-slot argv; the zenoh plugin is optional (omitted when no edge rides
-     * zenoh).  NULL-terminated for execv. */
+    /* Fixed-slot argv; data-edge transports are resolved by name from the
+     * transport dir, so no per-transport plugin path is passed (only the
+     * construction plugin and the control breadcrumb).  NULL-terminated for execv. */
     const char *argv[24];
     int n = 0;
     argv[n++] = agent_path;
-    argv[n++] = "--inproc";  argv[n++] = bw->inproc_plugin;
-    argv[n++] = "--shm";     argv[n++] = bw->shm_plugin;
-    if (bw->zenoh_plugin) { argv[n++] = "--zenoh"; argv[n++] = bw->zenoh_plugin; }
-    argv[n++] = "--zrole";   argv[n++] = bw->zrole ? bw->zrole : "connect";
-    argv[n++] = "--zrv";     argv[n++] = bw->zrv ? bw->zrv : "";
-    argv[n++] = "--fss-parent"; argv[n++] = bw->breadcrumb;
-    argv[n++] = "--frames";  argv[n++] = frames;
-    argv[n++] = "--period-us"; argv[n++] = period;
+    argv[n++] = "--inproc";        argv[n++] = bw->inproc_plugin;
+    argv[n++] = "--transport-dir"; argv[n++] = bw->transport_dir ? bw->transport_dir : "";
+    argv[n++] = "--zrole";         argv[n++] = bw->zrole ? bw->zrole : "connect";
+    argv[n++] = "--zrv";           argv[n++] = bw->zrv ? bw->zrv : "";
+    argv[n++] = "--fss-parent";    argv[n++] = bw->breadcrumb;
+    argv[n++] = "--frames";        argv[n++] = frames;
+    argv[n++] = "--period-us";     argv[n++] = period;
     argv[n]   = NULL;
 
     pid_t pid = fork();

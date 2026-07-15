@@ -95,18 +95,32 @@ int main(int argc, char *argv[])
     }
 
     /* The construction transport is ALWAYS inproc (construct-here); the control
-     * back-channel is ALWAYS shm (a local fork's bootstrap medium).  Both are
-     * independent of the data hops — take them explicitly, else fall back to
-     * whichever hop names them (a zenoh-only cross has neither on a hop). */
+     * back-channel is ALWAYS shm (a local fork's bootstrap medium), passed by
+     * path.  Both are independent of the data hops — take them explicitly, else
+     * fall back to whichever hop names them. */
     const char *inproc_plugin = inproc_cli ? inproc_cli
                               : (hop1_kind == K_INPROC) ? hop1_plugin
                               : (hop2_kind == K_INPROC) ? hop2_plugin : NULL;
     const char *shm_plugin = shm_cli ? shm_cli
                            : (hop1_kind == K_SHM) ? hop1_plugin
                            : (hop2_kind == K_SHM) ? hop2_plugin : NULL;
-    const char *zenoh_plugin = (hop1_kind == K_ZENOH) ? hop1_plugin
-                             : (hop2_kind == K_ZENOH) ? hop2_plugin : NULL;
     if (!inproc_plugin) { fprintf(stderr, "[FAIL] matrix_host: need --inproc <plugin> (construction)\n"); return 2; }
+
+    /* Data-edge transports are resolved by NAME (control::Transport) from a
+     * single directory (libfss_<name>.<ext>).  Take --transport-dir if given,
+     * else derive it from a hop/plugin path's dirname (all plugins share one
+     * output dir). */
+    static char xdir[512];
+    const char *transport_dir = opt_value(argc, argv, "--transport-dir");
+    if (!transport_dir) {
+        const char *any = (hop1_plugin && *hop1_plugin) ? hop1_plugin
+                        : (hop2_plugin && *hop2_plugin) ? hop2_plugin
+                        : shm_plugin ? shm_plugin : inproc_plugin;
+        snprintf(xdir, sizeof(xdir), "%s", any ? any : "");
+        char *slash = strrchr(xdir, '/');
+        if (slash) *slash = '\0'; else xdir[0] = '\0';
+        transport_dir = xdir;
+    }
 
     /* One zenoh rendezvous endpoint per run, pid-keyed (the ctrl-hosting process
      * listens here, the others connect).  Unused for shm/inproc-only topologies. */
@@ -121,7 +135,7 @@ int main(int argc, char *argv[])
 
     fss_plan_t plan;
     can_build_plan(&plan, xk_of(hop1_kind), xk_of(hop2_kind),
-                   inproc_plugin, shm_plugin, zenoh_plugin, zrv, agent_c,
+                   inproc_plugin, shm_plugin, transport_dir, zrv, agent_c,
                    initiator, controller, device, frames, period_us);
     return fss_orchestrate(&plan);
 }

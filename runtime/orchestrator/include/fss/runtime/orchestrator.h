@@ -39,6 +39,7 @@
 #define FSS_RUNTIME_ORCHESTRATOR_H
 
 #include "fss/transport_abi.h"
+#include "fss/runtime/control_protocol.h"   /* fss_ctrl_instr */
 
 #include <stddef.h>   /* size_t */
 #include <stdint.h>   /* uint32_t */
@@ -104,12 +105,13 @@ void fss_build_config_json(int frames, int period_us, char *out, size_t n);
 /* The config responder: answers a config pull in place (self = the JSON). */
 int  fss_config_responder(void *self, fss_carrier_t *c);
 
-/* Send one control instruction to a remote agent, round-trip; returns the
- * agent's status (or -1 on transport failure).  A cross edge is served/attached
- * inside whichever agent owns its endpoint (OP_SERVER / OP_CLIENT), so the
- * orchestrator drives agents and never builds a channel itself. */
-int  fss_ctrl_send(fss_endpoint_t *cep, uint32_t op, uint32_t rt, uint32_t flags,
-                   const char *a0, const char *a1, const char *a2);
+/* Send one prepared control instruction to a remote agent, round-trip; returns
+ * the agent's status (or -1 on transport failure).  A cross edge is
+ * served/attached inside whichever agent owns its endpoint (OP_SERVER /
+ * OP_CLIENT), so the orchestrator drives agents and never builds a channel
+ * itself.  The instruction (including its data-edge transport name) is built by
+ * the caller; on return `in->status` holds the agent's verdict. */
+int  fss_ctrl_send(fss_endpoint_t *cep, fss_ctrl_instr *in);
 
 /* Small sleep helper (ms). */
 void fss_msleep(long ms);

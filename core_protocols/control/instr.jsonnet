@@ -19,6 +19,7 @@ local core    = import '../../atoms/core.libsonnet';
     { atom: control.Node,      byte_offset: 16,  byte_size: 64  },
     { atom: control.Locator,   byte_offset: 80,  byte_size: 128 },
     { atom: control.PeerEp,    byte_offset: 208, byte_size: 48  },
+    { atom: control.Transport, byte_offset: 256, byte_size: 32  },
     { atom: core.Extensions },
   ],
 }

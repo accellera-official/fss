@@ -51,10 +51,12 @@ enum {
 enum {
     FSS_CFLAG_COUNT    = 1u,   /* OP_SERVER/OP_BIND: wrap the sink with the frame-count oracle */
     FSS_CFLAG_OPTIONAL = 2u,   /* OP_CLIENT: skip (status ok) if the local endpoint is absent */
-    FSS_CFLAG_ZENOH    = 4u,   /* OP_SERVER/OP_CLIENT: this channel rides zenoh, not shm */
+    /* (bit 4 was FSS_CFLAG_ZENOH: the data-edge transport is now named in the
+     * `transport` field below, resolved to a plugin by the agent.) */
 };
 
-/* One control instruction.  16 + 64 + 128 + 48 = 256 == the shm slot cap. */
+/* One control instruction.  16 + 64 + 128 + 48 + 32 = 288 (the control
+ * transport's slot must fit it; the reference shm slot cap tracks this). */
 typedef struct {
     uint32_t op;
     uint32_t status;      /* written back by the agent: 0 = ok */
@@ -63,6 +65,7 @@ typedef struct {
     char     arg0[64];    /* node name, or node/ep */
     char     arg1[128];   /* model locator (dll path), or channel name */
     char     arg2[48];    /* CLIENT: peer endpoint name (the bind locator's ep) */
+    char     transport[32]; /* SERVER/CLIENT: data-edge transport name (fss_transport_name()); "" = default channel */
 } fss_ctrl_instr;
 
 #ifdef __cplusplus

@@ -11,6 +11,7 @@ target_link_libraries(fss_inproc PUBLIC ${CMAKE_DL_LIBS} fss-abi)
 
 
 set_target_properties(fss_inproc PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY "${FSS_TRANSPORT_OUTPUT_DIR}"
     POSITION_INDEPENDENT_CODE ON
     CXX_STANDARD 17
     CXX_STANDARD_REQUIRED ON)

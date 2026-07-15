@@ -32,6 +32,7 @@ struct, byte-compatible with the v0.1 inline composition) lives in
 | 16     | 64   | `control::Node`      |
 | 80     | 128  | `control::Locator`   |
 | 208    | 48   | `control::PeerEp`    |
+| 256    | 32   | `control::Transport` |
 | —      | —    | `core::Extensions` (sub-meta; no data bytes) |
 
 Atom definitions: [`atoms/control/`](../../atoms/control/) and
@@ -70,11 +71,12 @@ Single round-trip; `control::Status` is written on the return path.
 
 ## Design-pending
 
-- **Selection semantics** — v0.1 states which transport carries a data
-  edge with a coarse `control::Flags` bit (shm vs zenoh).  Per-endpoint
-  transport selection (a transport *name*, per-interface binding,
-  registration refusal) is the transport-selection open problem; see the
-  paper's *Open problem: transport selection*.
+- **Per-endpoint selection & registration refusal** — the transport is now
+  named per data edge (`control::Transport`, resolved to a plugin and loaded
+  lazily by the agent), so selection is per-edge rather than a coarse
+  shm-vs-zenoh bit.  What remains is richer per-*interface* binding (one node's
+  endpoints split across transports) and a transport's right to *refuse* to
+  carry an endpoint; see the paper's *Open problem: transport selection*.
 - **Locator grammar** — `control::Locator` carries a transport-defined
   string (e.g. `"create-rr:<name>"`).  Promoting the structural
   selectors to standard atoms, with a free-form transport-defined tail,

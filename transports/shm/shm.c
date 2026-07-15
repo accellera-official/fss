@@ -57,9 +57,11 @@
 #define FSS_SHM_MAGIC      0x46535348u   /* "FSSH" */
 #define FSS_SHM_VERSION    3u             /* v3: + a published-meta table (carry the carrier meta) */
 #define FSS_SHM_RING_SIZE  256u          /* default slot count (power of two)   */
-#define SLOT_DATA_CAP      256u          /* per-slot payload capacity (inline OR
+#define SLOT_DATA_CAP      512u          /* per-slot payload capacity (inline OR
                                           * a serialised pointer-carrier, e.g. a
-                                          * TLM txn with its txn::Data inlined)  */
+                                          * TLM txn with its txn::Data inlined).
+                                          * Must fit the widest control carrier
+                                          * (fss_ctrl_instr, 288 B) too.         */
 
 /* Published-meta table (design: a carrier IS id + meta + data, so SHM must
  * carry the meta to be conformant — see docs/spec/01-carrier.md).  But the meta

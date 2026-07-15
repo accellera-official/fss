@@ -33,8 +33,7 @@ extern "C" {
 /* The born-with facts an agent is spawned with (everything but the model). */
 typedef struct {
     const char *inproc_plugin;   /* construction transport (always) */
-    const char *shm_plugin;      /* back-channel medium (always for a spawned agent) */
-    const char *zenoh_plugin;    /* zenoh plugin, or NULL if no edge rides zenoh */
+    const char *transport_dir;   /* dir to resolve data-edge transport plugins (libfss_<name>.<ext>) in */
     const char *zrole;           /* "listen" (star centre) or "connect" (leaf) */
     const char *zrv;             /* the process's zenoh rendezvous endpoint */
     const char *breadcrumb;      /* JSON: which control transport to load + its config (phone-home) */

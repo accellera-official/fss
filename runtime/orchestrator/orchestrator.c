@@ -158,17 +158,11 @@ int fss_config_responder(void *self, fss_carrier_t *c)
  * kind-aware channel building both an orchestrator and an agent need lives in
  * fss_chan_* above, so a cross edge is now served/attached inside whichever
  * agent owns its endpoint, not by the orchestrator directly.) */
-int fss_ctrl_send(fss_endpoint_t *cep, uint32_t op, uint32_t rt, uint32_t flags,
-                  const char *a0, const char *a1, const char *a2)
+int fss_ctrl_send(fss_endpoint_t *cep, fss_ctrl_instr *in)
 {
-    fss_ctrl_instr in; memset(&in, 0, sizeof(in));
-    in.op = op; in.roundtrip = rt; in.flags = flags;
-    if (a0) snprintf(in.arg0, sizeof(in.arg0), "%s", a0);
-    if (a1) snprintf(in.arg1, sizeof(in.arg1), "%s", a1);
-    if (a2) snprintf(in.arg2, sizeof(in.arg2), "%s", a2);
     fss_carrier_t c; memset(&c, 0, sizeof(c));
-    c.id = FSS_CONTROL_ID; c.data_ptr = &in; c.data_size = sizeof(in);
+    c.id = FSS_CONTROL_ID; c.data_ptr = in; c.data_size = sizeof(*in);
     c.meta_ptr = (void *)FSS_CONTROL_META; c.meta_size = FSS_CONTROL_META_LEN;
     if (cep->send(cep->send_ctx, &c) != FSS_SEND_OK) return -1;
-    return (int)in.status;
+    return (int)in->status;
 }

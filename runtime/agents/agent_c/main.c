@@ -40,21 +40,20 @@ static const char *opt(int argc, char **argv, const char *key)
 int main(int argc, char **argv)
 {
     const char *inproc = opt(argc, argv, "--inproc");
-    const char *shm    = opt(argc, argv, "--shm");
-    const char *zenoh  = opt(argc, argv, "--zenoh");     /* may be absent */
+    const char *xdir   = opt(argc, argv, "--transport-dir");  /* data-edge plugins resolved by name here */
     const char *zrole  = opt(argc, argv, "--zrole");
     const char *zrv    = opt(argc, argv, "--zrv");
     const char *parent = opt(argc, argv, "--fss-parent");
     const char *frames = opt(argc, argv, "--frames");
     const char *period = opt(argc, argv, "--period-us");
 
-    if (!inproc || !shm || !parent) {
-        fprintf(stderr, "fss-agent-c: need --inproc --shm --fss-parent "
-                        "(and --zrole --zrv --frames --period-us)\n");
+    if (!inproc || !parent) {
+        fprintf(stderr, "fss-agent-c: need --inproc --fss-parent "
+                        "(and --transport-dir --zrole --zrv --frames --period-us)\n");
         return 2;
     }
 
-    return fss_agent_run(&fss_model_cdylib, inproc, shm, zenoh,
+    return fss_agent_run(&fss_model_cdylib, inproc, xdir,
                          zrole, zrv, parent,
                          frames ? atoi(frames) : 0,
                          period ? atoi(period) : 0);
