@@ -2,8 +2,9 @@
 #
 # The Rust counterpart of fss_can_target_paced_systemc: a CAN rx target with a
 # windowed invented clock (fss::TimeSync) so it participates in time-sync on
-# fss/time.  Built via cargo; self-skips cleanly when cargo is absent.  Parses
-# the flat can::frame with fixed offsets (no generated constants needed).
+# fss/time.  Built via cargo; self-skips cleanly when cargo is absent.  A pure
+# consumer: it META-RESOLVES any CAN frame's fields by qname (no generated
+# carrier constants needed — only the fss crate's meta reader).
 
 find_program(CARGO_EXE cargo)
 if(NOT CARGO_EXE)

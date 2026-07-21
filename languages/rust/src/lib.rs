@@ -227,9 +227,13 @@ impl<'a> MetaCur<'a> {
     }
 }
 
-/// Resolve `qname` in a CBOR `meta`, returning (byte_offset, byte_size), or None
-/// if absent / a sub-meta (no data bytes) / malformed.  Mirrors `fss_meta_find`.
-fn meta_find(meta: &[u8], qname: &str) -> Option<(u32, u32)> {
+/// Resolve `qname` in a CBOR `meta`, returning (byte_offset, byte_size, is_inline),
+/// or None if absent / a sub-meta (no data bytes) / malformed.  `is_inline` is true
+/// when the field carries its value DIRECTLY in the data region (a plain scalar or
+/// inline bstr — no "layout" attribute), false when it is carried BY REFERENCE
+/// (layout "fss:local-ptr" — the live TLM Data slot holds the payload's address).
+/// Mirrors `fss_meta_find` + the C binding's `data_is_inline` (empty layout = inline).
+fn meta_find_full(meta: &[u8], qname: &str) -> Option<(u32, u32, bool)> {
     let mut c = MetaCur { b: meta, i: 0, ok: true };
     let (major, n_entries) = c.head();
     if !c.ok || major != 4 {
@@ -246,6 +250,7 @@ fn meta_find(meta: &[u8], qname: &str) -> Option<(u32, u32)> {
         let mut found = false;
         let mut off: Option<u64> = None;
         let mut size: Option<u64> = None;
+        let mut layout_len: u64 = 0; // >0 → carried by reference (fss:local-ptr)
         for _ in 0..n_pairs {
             if !c.ok {
                 return None;
@@ -283,18 +288,34 @@ fn meta_find(meta: &[u8], qname: &str) -> Option<(u32, u32)> {
                     }
                     size = Some(v);
                 }
-                _ => c.skip(), // wire / version / encoding / layout / attrs / sub-meta
+                b"layout" => {
+                    // A tstr layout ("fss:local-ptr[-nul]" / "sub-meta"); its presence
+                    // (non-empty) means the value is NOT carried inline.
+                    let (vm, vlen) = c.head();
+                    if !c.ok || vm != 3 || c.b.len() - c.i < vlen as usize {
+                        return None;
+                    }
+                    layout_len = vlen;
+                    c.i += vlen as usize;
+                }
+                _ => c.skip(), // wire / version / encoding / attrs / sub-meta
             }
         }
         if c.ok && found {
             // A sub-meta entry has no byte_offset/byte_size — not a data field.
             return match (off, size) {
-                (Some(o), Some(s)) => Some((o as u32, s as u32)),
+                (Some(o), Some(s)) => Some((o as u32, s as u32, layout_len == 0)),
                 _ => None,
             };
         }
     }
     None
+}
+
+/// Resolve `qname` in a CBOR `meta`, returning (byte_offset, byte_size), or None.
+/// Thin wrapper over [`meta_find_full`] dropping the layout flag (the common case).
+fn meta_find(meta: &[u8], qname: &str) -> Option<(u32, u32)> {
+    meta_find_full(meta, qname).map(|(o, s, _)| (o, s))
 }
 
 /// The binding's field-resolution primitive: locate `qname` in the carrier's own
@@ -310,6 +331,24 @@ pub unsafe fn carrier_field(c: &Carrier, qname: &str) -> Option<(u32, u32)> {
     }
     let meta = std::slice::from_raw_parts(c.meta_ptr as *const u8, c.meta_size as usize);
     meta_find(meta, qname)
+}
+
+/// As [`carrier_field`], but also reports whether the field is carried INLINE
+/// (value in the data region) or BY REFERENCE (the slot holds a pointer —
+/// layout "fss:local-ptr", e.g. the live TLM `bus::Data`).  The receive shim of a
+/// non-C++ consumer needs this to read a foreign carrier's payload the right way:
+/// an inline `bus::Data` (a register carrier's ≤8 bytes) is the value; a by-pointer
+/// `bus::Data` (a live TLM GP) is the payload's address to dereference.  This is the
+/// Rust analogue of the C binding's `fss_meta_field_at().layout` / `data_is_inline`.
+///
+/// # Safety
+/// As [`carrier_field`].
+pub unsafe fn carrier_field_inline(c: &Carrier, qname: &str) -> Option<(u32, u32, bool)> {
+    if c.meta_ptr.is_null() || c.meta_size == 0 {
+        return None; // meta MUST be present by the time it reaches the artefact
+    }
+    let meta = std::slice::from_raw_parts(c.meta_ptr as *const u8, c.meta_size as usize);
+    meta_find_full(meta, qname)
 }
 
 /// A small (id, qname) → (offset, size) cache over [`carrier_field`], so a hot
@@ -1355,6 +1394,22 @@ mod tests {
         assert_eq!(meta_find(FSS_TIME_META, "time::Upper"), Some((16, 8)));
         assert_eq!(meta_find(FSS_TIME_META, "core::Extensions"), None); // sub-meta
         assert_eq!(meta_find(FSS_SIM_META, "no::Such"), None);
+    }
+
+    /// The inline flag distinguishes a value carried in the data region from one
+    /// carried by pointer (layout "fss:local-ptr[-nul]").  A plain scalar is inline;
+    /// config::ParamName (an fss:local-ptr-nul char*) is not.  This is what lets a
+    /// consumer read a foreign carrier's bus::Data correctly (inline reg bytes vs a
+    /// live-TLM payload pointer).
+    #[test]
+    fn field_layout_inline_flag() {
+        assert_eq!(meta_find_full(FSS_TIME_META, "time::Lower"), Some((8, 8, true)));
+        // config::ParamName is a by-reference char* (fss:local-ptr-nul).
+        let (_, _, inline) = meta_find_full(FSS_CONFIG_META, "config::ParamName").unwrap();
+        assert!(!inline, "ParamName is carried by pointer, not inline");
+        // config::ParamValue is an inline blob.
+        let (_, _, inline_pv) = meta_find_full(FSS_CONFIG_META, "config::ParamValue").unwrap();
+        assert!(inline_pv, "ParamValue is carried inline");
     }
 
     // The ABI layout must match the C headers exactly (64-bit).

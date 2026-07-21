@@ -147,33 +147,33 @@ def _tlm_with_extension() -> str:
     TLM id.
     """
     return f"""
-local txn  = import '{_ATOMS_DIR}/txn.libsonnet';
+local bus  = import '{_ATOMS_DIR}/bus.libsonnet';
 local core = import '{_ATOMS_DIR}/core.libsonnet';
 
 {{
   name: 'test::tlm_ext',
   atoms: [
     {{ atom: core.TypeId,          byte_offset:  0, byte_size: 8 }},
-    {{ atom: txn.Locator,          byte_offset:  8, byte_size: 8 }},
-    {{ atom: txn.Operation,        byte_offset: 16, byte_size: 4 }},
-    {{ atom: txn.Data,             byte_offset: 24,
+    {{ atom: bus.Locator,          byte_offset:  8, byte_size: 8 }},
+    {{ atom: bus.Operation,        byte_offset: 16, byte_size: 4 }},
+    {{ atom: bus.Data,             byte_offset: 24,
        layout: 'fss:local-ptr',
-       attrs:    {{ length_at: 'txn::Length' }} }},
-    {{ atom: txn.Length,           byte_offset: 32, byte_size: 4 }},
-    {{ atom: txn.Status,           byte_offset: 36, byte_size: 4 }},
-    {{ atom: txn.DmiAllowed,       byte_offset: 40 }},
-    {{ atom: txn.ByteEnable,       byte_offset: 48,
+       attrs:    {{ length_at: 'bus::Length' }} }},
+    {{ atom: bus.Length,           byte_offset: 32, byte_size: 4 }},
+    {{ atom: bus.Status,           byte_offset: 36, byte_size: 4 }},
+    {{ atom: bus.DmiAllowed,       byte_offset: 40 }},
+    {{ atom: bus.ByteEnable,       byte_offset: 48,
        layout: 'fss:local-ptr',
-       attrs:  {{ length_at: 'txn::ByteEnableLength' }} }},
-    {{ atom: txn.ByteEnableLength, byte_offset: 56 }},
-    {{ atom: txn.StreamingWidth,   byte_offset: 60 }},
+       attrs:  {{ length_at: 'bus::ByteEnableLength' }} }},
+    {{ atom: bus.ByteEnableLength, byte_offset: 56 }},
+    {{ atom: bus.StreamingWidth,   byte_offset: 60 }},
     {{ atom: {{ qname: 'tlm::GpOption', version: 1, wire: 'uint',
                 default_encoding: {{ MinPayload: 0, FullPayload: 1, FullPayloadAccepted: 2 }},
                 mutable_by: 'initiator', read_by: 'target', phase: 'request' }},
        byte_offset: 64, byte_size: 4 }},
     {{ atom: core.Extensions, submeta: [
        // An extension field in the SAME data region, beyond the GP object.
-       {{ atom: txn.Locator, byte_offset: 72, byte_size: 8 }},
+       {{ atom: bus.Locator, byte_offset: 72, byte_size: 8 }},
     ] }},
   ],
 }}
@@ -181,23 +181,23 @@ local core = import '{_ATOMS_DIR}/core.libsonnet';
 
 def _tlm_shifted_address(address_offset: int) -> str:
     """
-    Synthetic shape: the real TLM core but with txn::Locator at a
+    Synthetic shape: the real TLM core but with bus::Locator at a
     different byte_offset.
     """
     return f"""
-local txn  = import '{_ATOMS_DIR}/txn.libsonnet';
+local bus  = import '{_ATOMS_DIR}/bus.libsonnet';
 local core = import '{_ATOMS_DIR}/core.libsonnet';
 
 {{
   name: 'test::tlm_shifted',
   atoms: [
-    {{ atom: txn.Locator,    byte_offset: {address_offset}, byte_size: 8 }},
-    {{ atom: txn.Operation,  byte_offset: 8, byte_size: 4 }},
-    {{ atom: txn.Length,     byte_offset: 12, byte_size: 4 }},
-    {{ atom: txn.Data,       byte_offset: 16,
+    {{ atom: bus.Locator,    byte_offset: {address_offset}, byte_size: 8 }},
+    {{ atom: bus.Operation,  byte_offset: 8, byte_size: 4 }},
+    {{ atom: bus.Length,     byte_offset: 12, byte_size: 4 }},
+    {{ atom: bus.Data,       byte_offset: 16,
        layout: 'fss:local-ptr',
-       attrs:    {{ length_at: 'txn::Length' }} }},
-    {{ atom: txn.Status,     byte_offset: 24, byte_size: 4 }},
+       attrs:    {{ length_at: 'bus::Length' }} }},
+    {{ atom: bus.Status,     byte_offset: 24, byte_size: 4 }},
     {{ atom: core.Extensions }},
   ],
 }}
@@ -347,25 +347,25 @@ def test_implicit_byte_size_local_ptr():
     record('test_implicit_byte_size_local_ptr', True)
 
 # ---------------------------------------------------------------------------
-# Test 7 — deferred encoding: txn::Operation at byte_size 1 with an encoding
+# Test 7 — deferred encoding: bus::Operation at byte_size 1 with an encoding
 # override produces a meta entry that carries the encoding dict, and a
 # different id than a shape that uses the default encoding.
 # ---------------------------------------------------------------------------
 
 def _operation_with_encoding_override() -> str:
     """
-    Tiny shape: txn::Operation at byte_size 1 with encoding {Write:0, Read:1}.
+    Tiny shape: bus::Operation at byte_size 1 with encoding {Write:0, Read:1}.
     Must produce a meta entry that carries that encoding (not the default
     {Read:0, Write:1, Ignore:2}) and a distinct carrier id from a shape that
     uses the default encoding.
     """
     return f"""
-local txn = import '{_ATOMS_DIR}/txn.libsonnet';
+local bus = import '{_ATOMS_DIR}/bus.libsonnet';
 
 {{
   name: 'test::op_enc_override',
   atoms: [
-    {{ atom: txn.Operation, byte_offset: 0, byte_size: 1,
+    {{ atom: bus.Operation, byte_offset: 0, byte_size: 1,
        encoding: {{ Write: 0, Read: 1 }} }},
   ],
 }}
@@ -373,16 +373,16 @@ local txn = import '{_ATOMS_DIR}/txn.libsonnet';
 
 def _operation_default_encoding() -> str:
     """
-    Tiny shape: txn::Operation at byte_size 1 with no encoding override
+    Tiny shape: bus::Operation at byte_size 1 with no encoding override
     (uses default_encoding {Read:0, Write:1, Ignore:2}).
     """
     return f"""
-local txn = import '{_ATOMS_DIR}/txn.libsonnet';
+local bus = import '{_ATOMS_DIR}/bus.libsonnet';
 
 {{
   name: 'test::op_default_enc',
   atoms: [
-    {{ atom: txn.Operation, byte_offset: 0, byte_size: 1 }},
+    {{ atom: bus.Operation, byte_offset: 0, byte_size: 1 }},
   ],
 }}
 """
@@ -409,10 +409,10 @@ def test_encoding_deferral():
         return
 
     # Check encoding appears in layout output.
-    enc_lines = [l for l in out1.splitlines() if 'txn::Operation' in l and 'enc=' in l]
+    enc_lines = [l for l in out1.splitlines() if 'bus::Operation' in l and 'enc=' in l]
     if not enc_lines:
         record('test_encoding_deferral', False,
-               "override shape layout does not show enc= for txn::Operation")
+               "override shape layout does not show enc= for bus::Operation")
         return
     enc_line = enc_lines[0]
     if 'Write=0' not in enc_line or 'Read=1' not in enc_line:
@@ -471,26 +471,26 @@ def test_emits_id_meta():
 
 def _shape_plain() -> str:
     return f"""
-local txn = import '{_ATOMS_DIR}/txn.libsonnet';
+local bus = import '{_ATOMS_DIR}/bus.libsonnet';
 {{ name: 'test::attrs_base', atoms: [
-    {{ atom: txn.Locator, byte_offset: 0, byte_size: 8 }},
+    {{ atom: bus.Locator, byte_offset: 0, byte_size: 8 }},
 ] }}
 """
 
 def _shape_serializable_false() -> str:
     return f"""
-local txn = import '{_ATOMS_DIR}/txn.libsonnet';
+local bus = import '{_ATOMS_DIR}/bus.libsonnet';
 {{ name: 'test::attrs_ser', atoms: [
-    {{ atom: txn.Locator, byte_offset: 0, byte_size: 8, serializable: false }},
+    {{ atom: bus.Locator, byte_offset: 0, byte_size: 8, serializable: false }},
 ] }}
 """
 
 def _shape_extra_in_hash_false() -> str:
     return f"""
-local txn = import '{_ATOMS_DIR}/txn.libsonnet';
+local bus = import '{_ATOMS_DIR}/bus.libsonnet';
 {{ name: 'test::attrs_excl', atoms: [
-    {{ atom: txn.Locator, byte_offset: 0, byte_size: 8 }},
-    {{ atom: txn.Status,  byte_offset: 8, byte_size: 4, in_hash: false }},
+    {{ atom: bus.Locator, byte_offset: 0, byte_size: 8 }},
+    {{ atom: bus.Status,  byte_offset: 8, byte_size: 4, in_hash: false }},
 ] }}
 """
 

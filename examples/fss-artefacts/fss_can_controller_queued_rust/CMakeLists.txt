@@ -2,15 +2,17 @@
 #
 # Rust port of fss_can_controller_queued_systemc: bounded FIFO (cap=4) drained
 # via TimeSync::on_tick every 10 quanta.  Two timing peers: initiator (fss/time)
-# + device (fss/time/dev).  Needs both flat-form Rust constant sets.
+# + device (fss/time/dev).  Consumes any hop1 register-write by meta-resolve (no
+# carrier constants needed); EMITS its own rustcan::frame, so it needs the
+# generated rustcan::frame Rust constants (FSS_RUSTCAN_RS).
 
 find_program(CARGO_EXE cargo)
 if(NOT CARGO_EXE)
     message(STATUS "examples/fss-artefacts/fss_can_controller_queued_rust skipped — cargo not found")
     return()
 endif()
-if(NOT FSS_TLM_FLAT_RS OR NOT FSS_CAN_FLAT_RS)
-    message(STATUS "examples/fss-artefacts/fss_can_controller_queued_rust skipped — flat-form Rust constants not generated (jsonnet/python3)")
+if(NOT FSS_RUSTCAN_RS)
+    message(STATUS "examples/fss-artefacts/fss_can_controller_queued_rust skipped — rustcan::frame Rust constants not generated (jsonnet/python3)")
     return()
 endif()
 
@@ -30,8 +32,7 @@ set(FSS_CAN_CONTROLLER_QUEUED_RUST_LIB ${CMAKE_CURRENT_BINARY_DIR}/${_RUST_LIB_N
 
 add_custom_command(
     OUTPUT ${FSS_CAN_CONTROLLER_QUEUED_RUST_LIB}
-    COMMAND ${CMAKE_COMMAND} -E env
-            FSS_TLM_FLAT_RS=${FSS_TLM_FLAT_RS} FSS_CAN_FLAT_RS=${FSS_CAN_FLAT_RS}
+    COMMAND ${CMAKE_COMMAND} -E env FSS_RUSTCAN_RS=${FSS_RUSTCAN_RS}
             ${CARGO_EXE} build --offline --release
             --manifest-path ${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml
             --target-dir ${RUST_TARGET_DIR}
@@ -40,12 +41,11 @@ add_custom_command(
     DEPENDS
         ${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml
         ${CMAKE_CURRENT_SOURCE_DIR}/src/lib.rs
-        ${FSS_TLM_FLAT_RS}
-        ${FSS_CAN_FLAT_RS}
+        ${FSS_RUSTCAN_RS}
         ${CMAKE_SOURCE_DIR}/languages/rust/src/lib.rs
     COMMENT "cargo build fss_can_controller_queued_rust cdylib"
     VERBATIM)
 
 add_custom_target(fss_can_controller_queued_rust ALL
     DEPENDS ${FSS_CAN_CONTROLLER_QUEUED_RUST_LIB})
-add_dependencies(fss_can_controller_queued_rust fss-tlm-id-rs-gen fss-can-id-rs-gen)
+add_dependencies(fss_can_controller_queued_rust fss-canbus-id-gen)

@@ -5,12 +5,12 @@
 ## Where the codebase is
 
 - **Spec**: `docs/spec/` (7 flat files: README + `01-carrier.md` through `06-conformance.md`).  Normative.
-- **Atoms**: `atoms/` (top-level).  6 namespaces: `core::`, `txn::`, `config::`, `sim::`, `time::`, `control::`.  Each atom is a Jsonnet data record (`*.libsonnet`).
+- **Atoms**: `atoms/` (top-level).  6 namespaces: `core::`, `bus::`, `config::`, `sim::`, `time::`, `control::`.  Each atom is a Jsonnet data record (`*.libsonnet`).
 - **Carrier shapes**:
   - `known_carriers/` — externally-defined protocols where FSS just packages the carrier.  Currently: `tlm/transaction.jsonnet` (IEEE 1666.1), `can/frame.jsonnet`.
   - `core_protocols/` — FSS-defined protocols.  Currently: `config/param_request.jsonnet`, `sim-events/event.jsonnet`, `time-sync/window.jsonnet`, `control/instr.jsonnet`.
 - **Tooling**: `tools/fss_compile.py` resolves a carrier shape to the canonical CBOR meta and computes the FNV-1a-64 carrier id.  Standalone.
-- **Code**: `abi/` (header-only C ABI: carrier, endpoint, transport_abi, artefact_abi — vtable `open`/`close`/`get_endpoint`/`bind`/`set_sink`/`send_to`; endpoint `{self, receive, send, send_ctx}`); `transports/inproc/`, `transports/shm/`, `transports/zenoh/` (in-process, shared-memory, and network transports); `languages/core-c/` (carrier meta resolver + wire serialiser + runtime hash); `languages/systemc-tlm/`, `languages/rust/`, `languages/python-loader/`, and the FMI artefacts (the four language bindings).  The full 576-cell cross-language transport matrix is green.
+- **Code**: `abi/` (header-only C ABI: carrier, endpoint, transport_abi, artefact_abi — vtable `channel`/`attach`/`send_to`; endpoint `{self, receive, send, send_ctx}`); `transports/inproc/`, `transports/shm/`, `transports/zenoh/` (in-process, shared-memory, and network transports); `languages/core-c/` (carrier meta resolver + wire serialiser + runtime hash); `languages/systemc-tlm/`, `languages/rust/`, `languages/python-loader/`, and the FMI artefacts (the four language bindings).  The full 576-cell cross-language transport matrix is green.
 
 ## Normative carrier ids (working candidate)
 
@@ -18,9 +18,9 @@ Computed by `tools/fss_compile.py`:
 
 | Carrier shape           | Id                  |
 |-------------------------|---------------------|
-| `tlm::transaction` (live) | `2d78b3549c3da10d` |
+| `tlm::transaction` (live) | `b22e5166992195b9` |
 | `tlm::transaction` (flat/wire) | `a16da8f9ada715fe` |
-| `can::frame`            | `c2bea46f0b9e3d46`  |
+| `can::frame`            | `18c2d2e46a9a45c2`  |
 | `config::param_request` | `1f3dd8fae7161678`  |
 | `sim::event`            | `893d9179e7c99450`  |
 | `time::window`          | `f13a7a68c87a6127`  |
@@ -68,7 +68,7 @@ nothing.  That asymmetry is what makes it a standard.
 
 ## Atom registries (semantics, evolve independently)
 
-The atom namespaces beyond `core::` (`txn::`, `config::`, `sim::`,
+The atom namespaces beyond `core::` (`bus::`, `config::`, `sim::`,
 `time::`, and any community namespace) are catalogues of named field
 shapes.  They use
 the normative atom shape but are not themselves frozen — anyone may
@@ -78,7 +78,7 @@ over all of them.
 ## Carrier shapes (compositions)
 
 `atoms/` is the **logical layer**: reusable semantic roles and meaning
-vocabulary (`txn::Operation`, `core::Extensions`, …), width-agnostic, each
+vocabulary (`bus::Operation`, `core::Extensions`, …), width-agnostic, each
 declaring a `default_encoding`.  `known_carriers/` and `core_protocols/` are
 the **physical layer**: concrete compositions that fix byte offset, width, and
 the effective encoding (a composition MAY override an atom's `default_encoding`
@@ -108,7 +108,7 @@ exchange, no negotiation.
 ## Runtime / transports / language bindings
 
 - `abi/` — normative C ABI for the binary-loader transport family
-  (carrier, endpoint, transport vtable `open`/`close`/`get_endpoint`/`bind`/`set_sink`/`send_to`, artefact entry points).
+  (carrier, endpoint, transport vtable `channel`/`attach`/`send_to`, artefact entry points).
 - `transports/<name>/` — one per wire (inproc + shm + zenoh built;
   FMI-binary planned).
 - `languages/<lang>/` — one per language binding (SystemC, Rust,

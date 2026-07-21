@@ -32,7 +32,7 @@ is closed: a conforming compiler rejects anything else.
 **Width-agnostic role types.** Plain `uint` and `int` (without `.size`) are
 **width-agnostic**: the byte width is not fixed by the atom but is REQUIRED in
 the composition entry's `byte_size`.  This lets one shared role atom serve
-different widths per carrier — for example `txn::Locator` is `byte_size 8` in
+different widths per carrier — for example `bus::Locator` is `byte_size 8` in
 TLM (a 64-bit memory address) and `byte_size 4` in a CAN frame (a 32-bit
 message id), under the same qname.  Use `uint .size N` / `int .size N` only
 when the width is an intrinsic property of the field, not of the protocol.
@@ -56,14 +56,14 @@ carrier id.
 Two carriers that share an atom's meaning names but differ in wire encoding are
 still bridgeable: a bridge translates through the meaning names without loss.
 
-Example: `txn::Operation` declares `default_encoding: { Read: 0, Write: 1,
+Example: `bus::Operation` declares `default_encoding: { Read: 0, Write: 1,
 Ignore: 2 }`.  The CAN frame composition overrides to `encoding: { Write: 0,
 Read: 1 }` to match the FMI-LS-BUS rtr byte value, while retaining the
 `Read`/`Write` meaning vocabulary shared across protocols.
 
 > **Reading the effective encoding.** A composition entry shows an
 > `encoding:` only when it *overrides* the default, so a carrier that
-> inherits (e.g. TLM keeps `txn::Operation`'s default) shows nothing in
+> inherits (e.g. TLM keeps `bus::Operation`'s default) shows nothing in
 > its `.jsonnet`.  The effective encoding is never absent from the
 > *compiled meta*, though: the compiler always writes it in.  To see the
 > resolved layout + encoding for any shape, run
@@ -123,8 +123,8 @@ The two are orthogonal:
 
 | atom kind | `in_hash` | `serializable` |
 |-----------|-----------|----------------|
-| ordinary field (`txn::Locator`) | true | true |
-| pointer field (`txn::Data`, `fss:local-ptr`) | true | true (inlined — see above) |
+| ordinary field (`bus::Locator`) | true | true |
+| pointer field (`bus::Data`, `fss:local-ptr`) | true | true (inlined — see above) |
 | TLM extension | **false** | true |
 | `core::TypeId` (native-handle marker) | true | **false** |
 

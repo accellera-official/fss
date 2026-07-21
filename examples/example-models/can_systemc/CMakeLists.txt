@@ -17,3 +17,13 @@ target_include_directories(sc_can_demo PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(sc_can_demo PRIVATE SystemC::systemc)
 
 add_test(NAME can_systemc_roundtrip COMMAND sc_can_demo)
+
+# "SystemC on its own, no FSS" baseline: the SAME three paced/queued CAN models
+# as the combined FSS artefact, one kernel, wired with NATIVE TLM binds (no FSS,
+# no CCI).  The perf run is manual (pass a frame count); the ctest checks only
+# correctness at the default count.
+add_executable(sc_can_native_bench can_native_bench.cpp)
+target_include_directories(sc_can_native_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(sc_can_native_bench PRIVATE SystemC::systemc)
+
+add_test(NAME can_systemc_native_bench COMMAND sc_can_native_bench)

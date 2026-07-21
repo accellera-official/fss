@@ -26,7 +26,7 @@
  *   fss_create(name) -> object
  * and the object MAY expose:
  *   object.endpoints() -> [(name, "in"|"out"), ...]   # default [("can_rx","in")]
- *   object.receive(carrier_id:int, data:bytes)        # for each "in" endpoint
+ *   object.receive(carrier_id:int, data:bytes, meta:bytes)  # for each "in" endpoint
  *        -> int                                         #   terminal status (0=OK), OR
  *        -> (out_name:str, id:int, data:bytes, meta:bytes)  # forward on an "out" ep
  *   object.start() -> iterable[(out_name, id, data, meta)]  # fired on sim Started
@@ -210,10 +210,16 @@ static int send_spec(py_node *n, PyObject *spec)
     return rc;
 }
 
-/* Inbound: hand (carrier_id, flat data) to the python model's receive().  The
- * model returns either an int status (terminal device) or a send spec to
+/* Inbound: hand (carrier_id, flat data, meta) to the python model's receive().
+ * The model returns either an int status (terminal device) or a send spec to
  * forward on an outbound endpoint (controller).  Runs on a possibly-foreign
- * transport thread — reacquire the GIL. */
+ * transport thread — reacquire the GIL.
+ *
+ * The carrier's own CBOR meta travels with it (a transport strips/restores it on
+ * the wire), so the model's receive is the endpoint SHIM: it meta-resolves the
+ * carrier's fields by qname (fss.meta_find) and hands its own logic a native
+ * value — the id-agnostic reuse path that lets ANY framework's carrier be read
+ * with no bridge.  The loader stays carrier-agnostic (it ferries the bytes). */
 static int py_receive(void *self, fss_carrier_t *c)
 {
     ep_ctx  *e = (ep_ctx *)self;
@@ -224,16 +230,23 @@ static int py_receive(void *self, fss_carrier_t *c)
     int rc = FSS_SEND_NO_RECEIVER;
     /* Hand the model a WRITABLE memoryview over the carrier buffer (not a bytes
      * copy): in-proc this IS the producer's flat gp, so a round-trip target can
-     * write a response back — e.g. txn::Status=Ok for a poll/ack (the analogue of
+     * write a response back — e.g. bus::Status=Ok for a poll/ack (the analogue of
      * the Rust controller's c.data_mut()).  Read-only models are unaffected
      * (struct.unpack_from / len / indexing all accept a memoryview).  The view is
      * valid only for this call; the model must not retain it. */
     PyObject *mv = PyMemoryView_FromMemory((char *)c->data_ptr,
                                            (Py_ssize_t)c->data_size, PyBUF_WRITE);
-    PyObject *res = mv ? PyObject_CallMethod(n->obj, "receive", "KO",
-                                             (unsigned long long)c->id, mv)
-                       : NULL;
+    /* The carrier's meta as a READ-ONLY view so the model can meta-resolve fields
+     * by qname; empty bytes if absent (the contract requires it present, but never
+     * trust the sender). */
+    PyObject *meta = (c->meta_ptr && c->meta_size)
+        ? PyMemoryView_FromMemory((char *)c->meta_ptr, (Py_ssize_t)c->meta_size, PyBUF_READ)
+        : PyBytes_FromStringAndSize(NULL, 0);
+    PyObject *res = (mv && meta) ? PyObject_CallMethod(n->obj, "receive", "KOO",
+                                                       (unsigned long long)c->id, mv, meta)
+                                 : NULL;
     Py_XDECREF(mv);
+    Py_XDECREF(meta);
     if (res) {
         if (PyLong_Check(res))      rc = (int)PyLong_AsLong(res);
         else if (res == Py_None)    rc = FSS_SEND_OK;
@@ -358,6 +371,9 @@ static void add_sys_path(void)
             FSS_PY_DIR,
 #ifdef FSS_PY_GEN_DIR
             FSS_PY_GEN_DIR,   /* generated flat-carrier constants (tlm_flat.py, …) */
+#endif
+#ifdef FSS_PY_LIB_DIR
+            FSS_PY_LIB_DIR,   /* shared Python binding (fss.py: meta_find, …)      */
 #endif
         };
         for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {

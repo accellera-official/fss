@@ -12,7 +12,7 @@ add_executable(transport_bench transport_bench.c)
 
 target_link_libraries(transport_bench PRIVATE
     ${CMAKE_DL_LIBS}
-    fss-abi)
+    fss-abi fss-placement)
 
 set_target_properties(transport_bench PROPERTIES
     C_STANDARD 11

@@ -52,6 +52,7 @@
  *   (kind ∈ inproc|shm|zenoh)
  */
 #include "fss/transport_abi.h"
+#include "fss/runtime/placement.h"
 #include "fss/core_protocols/sim.h"        /* FSS_SIM_ID, FSS_SIM_ROUND_TRIP */
 #include "fss/core_protocols/config.h"     /* FSS_CONFIG_ID, FSS_CONFIG_ROUND_TRIP */
 #include "fss/core_protocols/time_sync.h"  /* FSS_TIME_ID, FSS_TIME_ROUND_TRIP */
@@ -160,30 +161,15 @@ typedef struct {
  * opened the TCP link). */
 static const char *g_zrole = NULL;
 
-/* server (creator/listener) cfg for a channel.  For zenoh the listen/connect is the
- * PROCESS rendezvous role (g_zrole) at the one endpoint `zrv`, not a per-channel
- * port; the key + pubsub flag stay per channel. */
-static void server_config(int kind, int roundtrip, const char *shm, const char *zkey,
-                          const char *zrv, char *out, size_t n)
+/* Session config a transport is create()d with.  create-vs-attach (owner) and
+ * round-trip-vs-one-way are now channel() parameters, not a config dialect; the
+ * only create() input left is the SESSION config — empty for shm/inproc, the
+ * process rendezvous (role + endpoint) for zenoh's shared session.  The channel
+ * NAME + shape then go to t->channel(). */
+static void session_config(int kind, const char *zrv, char *out, size_t n)
 {
-    if (kind == K_SHM)
-        snprintf(out, n, "%s:%s", roundtrip ? "create-rr" : "create", shm);
-    else
-        snprintf(out, n, "key=%s;%s%s=%s", zkey, roundtrip ? "" : "pubsub;", g_zrole, zrv);
-}
-static void client_config(int kind, int roundtrip, const char *shm, const char *zkey,
-                          const char *zrv, char *out, size_t n)
-{
-    if (kind == K_SHM)
-        snprintf(out, n, "%s:%s", roundtrip ? "attach-rr" : "attach", shm);
-    else
-        snprintf(out, n, "key=%s;%s%s=%s", zkey, roundtrip ? "" : "pubsub;", g_zrole, zrv);
-}
-static void bind_locator(int kind, const char *shm, const char *zkey, const char *ep,
-                         char *out, size_t n)
-{
-    if (kind == K_SHM) snprintf(out, n, "%s/%s", shm, ep);
-    else               snprintf(out, n, "%s", zkey);
+    if (kind == K_ZENOH && g_zrole && zrv) snprintf(out, n, "%s=%s", g_zrole, zrv);
+    else if (n)                           out[0] = '\0';
 }
 
 static fss_transport_t *create_retry(transport_lib *lib, int kind, const char *cfg)
@@ -195,27 +181,42 @@ static fss_transport_t *create_retry(transport_lib *lib, int kind, const char *c
     return t;
 }
 
+/* Open a named channel on a transport, retrying for an attacher (owner = 0)
+ * until the owner has provisioned the medium; a single try for an owner. */
+static fss_channel_t *channel_open_retry(fss_transport_t *t, const char *name,
+                                         int roundtrip, int owner)
+{
+    if (!t || !t->channel) return NULL;
+    fss_channel_t *ch = t->channel(t->self, name, roundtrip, owner, NULL, 0);
+    if (ch || owner) return ch;
+    for (int i = 0; i < 400 && !ch; i++) { msleep(5); ch = t->channel(t->self, name, roundtrip, owner, NULL, 0); }
+    return ch;
+}
+
 /* The two channel-creation primitives every cross-process hop repeats.  A SERVER
- * channel creates a listener/creator transport and installs its inbound sink; a
- * CLIENT channel creates a connector transport and binds a local endpoint's send
- * to the peer's locator.  Both return NULL on any failure (create OR bind); the
- * caller prints its own per-channel diagnostic and tears down.  These fold the
- * time/sim/config channels only — the data channels (tlm/can) stay hand-written
- * because they interleave open/get_endpoint, the frame oracle, and the zenoh
- * settle delay.  set_sink is never NULL here: only cross-process paths build
- * these, and inproc co-hosting wires both directions with bind instead. */
+ * channel creates a transport, OWNS the named channel, and installs its inbound
+ * sink (attach TARGET); a CLIENT channel creates a transport, attaches to the
+ * named channel, and installs a local endpoint's send (attach INITIATOR).  Both
+ * return NULL on any failure; the caller prints its own per-channel diagnostic
+ * and tears down.  These fold the time/sim/config channels only — the data
+ * channels (tlm/can) stay hand-written because they interleave the frame oracle
+ * and the zenoh settle delay.  For shm the channel name is the segment name; for
+ * zenoh it is the key. */
 static fss_transport_t *make_server_channel(transport_lib *lib, int kind, int roundtrip,
                                             const char *shm, const char *zkey, const char *zrv,
                                             fss_endpoint_t *sink)
 {
     char cfg[256];
-    server_config(kind, roundtrip, shm, zkey, zrv, cfg, sizeof(cfg));
+    session_config(kind, zrv, cfg, sizeof(cfg));
     fss_transport_t *t = create_retry(lib, kind, cfg);
     if (!t) return NULL;
-    lib->set_sink(t, sink);
+    const char *name = (kind == K_SHM) ? shm : zkey;
+    fss_channel_t *ch = channel_open_retry(t, name, roundtrip, 1 /*owner*/);
+    if (!ch) { lib->destroy(t); return NULL; }
+    t->attach(t->self, ch, sink, FSS_ROLE_TARGET);
     return t;
 }
-/* Binds local->send to <ep> at the peer.  A NULL local (an endpoint the node did
+/* Binds local->send on the named channel.  A NULL local (an endpoint the node did
  * not expose) is a failure, matching the hand-written `!ep ||` guards it folds. */
 static fss_transport_t *make_client_channel(transport_lib *lib, int kind, int roundtrip,
                                             const char *shm, const char *zkey, const char *zrv,
@@ -223,11 +224,14 @@ static fss_transport_t *make_client_channel(transport_lib *lib, int kind, int ro
 {
     if (!local) return NULL;
     char cfg[256];
-    client_config(kind, roundtrip, shm, zkey, zrv, cfg, sizeof(cfg));
+    session_config(kind, zrv, cfg, sizeof(cfg));
     fss_transport_t *t = create_retry(lib, kind, cfg);
     if (!t) return NULL;
-    char bl[128]; bind_locator(kind, shm, zkey, ep, bl, sizeof(bl));
-    if (t->bind(t->self, local, bl) != FSS_SEND_OK) return NULL;
+    (void)ep;   /* endpoint selection is per-channel now, not a bind locator */
+    const char *name = (kind == K_SHM) ? shm : zkey;
+    fss_channel_t *ch = channel_open_retry(t, name, roundtrip, 0 /*attacher*/);
+    if (!ch) { lib->destroy(t); return NULL; }
+    if (t->attach(t->self, ch, local, FSS_ROLE_INITIATOR) != FSS_SEND_OK) return NULL;
     return t;
 }
 
@@ -350,17 +354,19 @@ static int run_device_child(int hop2_kind, const char *hop2_plugin, const char *
     if (load_transport(hop2_plugin, &lib)) _exit(1);
 
     char cfg[256];
-    server_config(hop2_kind, FSS_CAN_ROUND_TRIP, nm->shm_d2, nm->zkey_d2, nm->zrv, cfg, sizeof(cfg));
+    session_config(hop2_kind, nm->zrv, cfg, sizeof(cfg));
     fss_transport_t *t_data = create_retry(&lib, hop2_kind, cfg);
     if (!t_data) { fprintf(stderr, "[FAIL] dev child: data create(%s)\n", cfg); _exit(1); }
+    const char *data_name = (hop2_kind == K_SHM) ? nm->shm_d2 : nm->zkey_d2;
+    fss_channel_t *data_ch = channel_open_retry(t_data, data_name, FSS_CAN_ROUND_TRIP, 1 /*owner*/);
+    if (!data_ch) { fprintf(stderr, "[FAIL] dev child: data channel %s\n", data_name); _exit(1); }
 
-    char opend[600]; snprintf(opend, sizeof(opend), "dev=%s", device);
-    fss_node_t *dev = t_data->open(t_data->self, opend);
+    fss_node_t *dev = fss_place_construct("dev", device);
     if (!dev) { fprintf(stderr, "[FAIL] dev child: open\n"); _exit(1); }
-    fss_endpoint_t *can_rx   = t_data->get_endpoint(t_data->self, dev, "can_rx");
-    fss_endpoint_t *dev_time = t_data->get_endpoint(t_data->self, dev, "fss/time");
-    fss_endpoint_t *sim      = t_data->get_endpoint(t_data->self, dev, "fss/sim");
-    fss_endpoint_t *dev_cfg  = t_data->get_endpoint(t_data->self, dev, "fss/config");
+    fss_endpoint_t *can_rx   = fss_place_endpoint(dev, "can_rx");
+    fss_endpoint_t *dev_time = fss_place_endpoint(dev, "fss/time");
+    fss_endpoint_t *sim      = fss_place_endpoint(dev, "fss/sim");
+    fss_endpoint_t *dev_cfg  = fss_place_endpoint(dev, "fss/config");
     if (!can_rx || !dev_time) { fprintf(stderr, "[FAIL] dev child: endpoints\n"); _exit(1); }
 
     /* data sink: count frames into the device's can_rx. */
@@ -368,8 +374,7 @@ static int run_device_child(int hop2_kind, const char *hop2_plugin, const char *
     counting_ctx cs = { can_rx, &count };
     fss_endpoint_t sink; memset(&sink, 0, sizeof(sink));
     sink.self = &cs; sink.receive = counting_receive;
-    if (!lib.set_sink) { fprintf(stderr, "[FAIL] dev child: no set_sink\n"); _exit(1); }
-    lib.set_sink(t_data, &sink);
+    t_data->attach(t_data->self, data_ch, &sink, FSS_ROLE_TARGET);
 
     /* TIME inbound: a one-way server; sink = dev/fss/time directly (windows only —
      * sim-status rides its OWN channel now, never the time link). */
@@ -421,7 +426,7 @@ static int run_device_child(int hop2_kind, const char *hop2_plugin, const char *
      *    AFTER close.  (close also joins t_data's own reader first.)
      * So: destroy inbound → close(node) → destroy outbound → destroy data. */
     lib.destroy(t_time_in);
-    t_data->close(t_data->self, dev);
+    fss_place_destroy(dev);
     lib.destroy(t_time_out);
     lib.destroy(t_sim_out);
     lib.destroy(t_cfg);     /* config client: dev sent through it at wiring; idle since */
@@ -446,20 +451,22 @@ static int run_controller_child(int hop1_kind, const char *hop1_plugin,
 
     /* hop1 DATA server (round-trip), sink = ctrl/tx. */
     char cfg1[256];
-    server_config(hop1_kind, FSS_TLM_ROUND_TRIP, nm->shm_d1, nm->zkey_d1, nm->zrv, cfg1, sizeof(cfg1));
+    session_config(hop1_kind, nm->zrv, cfg1, sizeof(cfg1));
     fss_transport_t *t1 = create_retry(&l1, hop1_kind, cfg1);
     if (!t1) { fprintf(stderr, "[FAIL] ctrl child: data create(%s)\n", cfg1); _exit(1); }
+    const char *d1_name = (hop1_kind == K_SHM) ? nm->shm_d1 : nm->zkey_d1;
+    fss_channel_t *d1_ch = channel_open_retry(t1, d1_name, FSS_TLM_ROUND_TRIP, 1 /*owner*/);
+    if (!d1_ch) { fprintf(stderr, "[FAIL] ctrl child: data channel %s\n", d1_name); _exit(1); }
 
-    char openc[600]; snprintf(openc, sizeof(openc), "ctrl=%s", controller);
-    fss_node_t *ctrl = t1->open(t1->self, openc);
+    fss_node_t *ctrl = fss_place_construct("ctrl", controller);
     if (!ctrl) { fprintf(stderr, "[FAIL] ctrl child: open ctrl\n"); _exit(1); }
-    fss_endpoint_t *tx        = t1->get_endpoint(t1->self, ctrl, "tx");
-    fss_endpoint_t *can_tx    = t1->get_endpoint(t1->self, ctrl, "can_tx");
-    fss_endpoint_t *ctrl_t0   = t1->get_endpoint(t1->self, ctrl, "fss/time");      /* init peer */
-    fss_endpoint_t *ctrl_t1   = t1->get_endpoint(t1->self, ctrl, "fss/time/dev");  /* dev peer */
-    fss_endpoint_t *ctrl_sim  = t1->get_endpoint(t1->self, ctrl, "fss/sim");          /* UP report */
-    fss_endpoint_t *ctrl_sim_dev = t1->get_endpoint(t1->self, ctrl, "fss/sim/dev");   /* dev's Elaborated sink */
-    fss_endpoint_t *ctrl_cfg  = t1->get_endpoint(t1->self, ctrl, "fss/config");
+    fss_endpoint_t *tx        = fss_place_endpoint(ctrl, "tx");
+    fss_endpoint_t *can_tx    = fss_place_endpoint(ctrl, "can_tx");
+    fss_endpoint_t *ctrl_t0   = fss_place_endpoint(ctrl, "fss/time");      /* init peer */
+    fss_endpoint_t *ctrl_t1   = fss_place_endpoint(ctrl, "fss/time/dev");  /* dev peer */
+    fss_endpoint_t *ctrl_sim  = fss_place_endpoint(ctrl, "fss/sim");          /* UP report */
+    fss_endpoint_t *ctrl_sim_dev = fss_place_endpoint(ctrl, "fss/sim/dev");   /* dev's Elaborated sink */
+    fss_endpoint_t *ctrl_cfg  = fss_place_endpoint(ctrl, "fss/config");
     if (!tx || !can_tx || !ctrl_t0 || !ctrl_t1) { fprintf(stderr, "[FAIL] ctrl child: endpoints\n"); _exit(1); }
     /* The run JSON (frames/period inherited via fork) — this child is the config
      * SOURCE for its co-hosted node(s) and, when the device is its own child
@@ -472,8 +479,7 @@ static int run_controller_child(int hop1_kind, const char *hop1_plugin,
     counting_ctx cs = { tx, &count };
     fss_endpoint_t sink; memset(&sink, 0, sizeof(sink));
     sink.self = &cs; sink.receive = counting_receive;
-    if (!l1.set_sink) { fprintf(stderr, "[FAIL] ctrl child: no set_sink\n"); _exit(1); }
-    l1.set_sink(t1, &sink);
+    t1->attach(t1->self, d1_ch, &sink, FSS_ROLE_TARGET);
 
     /* hop1 TIME inbound: server, sink = ctrl/fss/time (init -> ctrl windows).
      * init->ctrl TIME link: windows only → ctrl/fss/time (sim-status is on its own
@@ -503,25 +509,24 @@ static int run_controller_child(int hop1_kind, const char *hop1_plugin,
         if (load_transport(hop2_plugin, &l2)) _exit(1);
         t2 = l2.create(NULL);
         if (!t2) { fprintf(stderr, "[FAIL] ctrl child: inproc create\n"); _exit(1); }
-        char opend[600]; snprintf(opend, sizeof(opend), "dev=%s", device);
-        fss_node_t *dev = t2->open(t2->self, opend);
+        fss_node_t *dev = fss_place_construct("dev", device);
         if (!dev) { fprintf(stderr, "[FAIL] ctrl child: open dev\n"); _exit(1); }
-        fss_endpoint_t *dev_can_rx = t2->get_endpoint(t2->self, dev, "can_rx");
-        fss_endpoint_t *dev_time   = t2->get_endpoint(t2->self, dev, "fss/time");
-        fss_endpoint_t *dev_sim    = t2->get_endpoint(t2->self, dev, "fss/sim");
+        fss_endpoint_t *dev_can_rx = fss_place_endpoint(dev, "can_rx");
+        fss_endpoint_t *dev_time   = fss_place_endpoint(dev, "fss/time");
+        fss_endpoint_t *dev_sim    = fss_place_endpoint(dev, "fss/sim");
         if (!dev_can_rx || !dev_time) { fprintf(stderr, "[FAIL] ctrl child: dev eps\n"); _exit(1); }
         /* device co-hosted here: it PULLs config from this child's local responder
          * (the same in-proc fan-in install the parent uses for its co-hosted nodes). */
-        wire_local_config(t2->get_endpoint(t2->self, dev, "fss/config"), cfg_json_c);
-        if (t2->bind(t2->self, can_tx, "dev/can_rx") != FSS_SEND_OK) {
-            fprintf(stderr, "[FAIL] ctrl child: bind can_tx -> dev/can_rx\n"); _exit(1);
-        }
-        /* inproc fss/time both directions, windows only.  ctrl→dev via t2 (knows
-         * dev).  dev→ctrl: ctrl lives on t1 (the cross hop1 transport, no local
-         * inproc delivery), so wire the identity send=peer->receive by hand. */
-        if (t2->bind(t2->self, ctrl_t1, "dev/fss/time") != FSS_SEND_OK) {
-            fprintf(stderr, "[FAIL] ctrl child: bind ctrl/fss/time/dev -> dev\n"); _exit(1);
-        }
+        wire_local_config(fss_place_endpoint(dev, "fss/config"), cfg_json_c);
+        /* inproc bind: can_tx.send -> dev/can_rx.receive (direct wire) */
+        { fss_endpoint_t *peer = fss_place_resolve("dev/can_rx");
+          if (!peer) { fprintf(stderr, "[FAIL] ctrl child: bind can_tx -> dev/can_rx\n"); _exit(1); }
+          can_tx->send = peer->receive; can_tx->send_ctx = peer->self; }
+        /* inproc fss/time both directions, windows only.  ctrl→dev via placement.
+         * dev→ctrl: wire the identity send=peer->receive by hand. */
+        { fss_endpoint_t *peer = fss_place_resolve("dev/fss/time");
+          if (!peer) { fprintf(stderr, "[FAIL] ctrl child: bind ctrl/fss/time/dev -> dev\n"); _exit(1); }
+          ctrl_t1->send = peer->receive; ctrl_t1->send_ctx = peer->self; }
         dev_time->send = ctrl_t1->receive;  dev_time->send_ctx = ctrl_t1->self;   /* dev->ctrl time */
         /* inproc SIM dev->ctrl (UP), separate channel: dev/fss/sim.send → ctrl's
          * downstream sink ctrl/fss/sim/dev (identity send=receive). */
@@ -534,13 +539,15 @@ static int run_controller_child(int hop1_kind, const char *hop1_plugin,
         /* Cross hop2: data one-way client + two time channels. */
         if (load_transport(hop2_plugin, &l2)) _exit(1);
         char cfg2[256];
-        client_config(hop2_kind, FSS_CAN_ROUND_TRIP, nm->shm_d2, nm->zkey_d2, nm->zrv, cfg2, sizeof(cfg2));
+        session_config(hop2_kind, nm->zrv, cfg2, sizeof(cfg2));
         t2 = create_retry(&l2, hop2_kind, cfg2);
         if (!t2) { fprintf(stderr, "[FAIL] ctrl child: hop2 data client\n"); _exit(1); }
-        char bl[128]; bind_locator(hop2_kind, nm->shm_d2, nm->zkey_d2, "can_rx", bl, sizeof(bl));
         if (hop2_kind == K_ZENOH) msleep(1000);
-        if (t2->bind(t2->self, can_tx, bl) != FSS_SEND_OK) {
-            fprintf(stderr, "[FAIL] ctrl child: bind can_tx -> %s\n", bl); _exit(1);
+        const char *d2_name = (hop2_kind == K_SHM) ? nm->shm_d2 : nm->zkey_d2;
+        fss_channel_t *d2_ch = channel_open_retry(t2, d2_name, FSS_CAN_ROUND_TRIP, 0 /*attacher*/);
+        if (!d2_ch) { fprintf(stderr, "[FAIL] ctrl child: hop2 data channel %s\n", d2_name); _exit(1); }
+        if (t2->attach(t2->self, d2_ch, can_tx, FSS_ROLE_INITIATOR) != FSS_SEND_OK) {
+            fprintf(stderr, "[FAIL] ctrl child: attach can_tx -> %s\n", d2_name); _exit(1);
         }
 
         l2t = l2; l2t_loaded = 1;  /* same plugin, reuse fns */
@@ -589,7 +596,7 @@ static int run_controller_child(int hop1_kind, const char *hop1_plugin,
     if (t2b) l2t.destroy(t2b);
     if (s2sv) l2t.destroy(s2sv);
     if (cfgsv_c) l2t.destroy(cfgsv_c);
-    t1->close(t1->self, ctrl);
+    fss_place_destroy(ctrl);
     l1.destroy(t1b);
     if (t2a) l2t.destroy(t2a);
     if (s1) l1.destroy(s1);
@@ -704,21 +711,20 @@ int main(int argc, char *argv[])
         tu = up.create(NULL);
     } else {
         char cfg1[256];
-        client_config(hop1_kind, FSS_TLM_ROUND_TRIP, nm.shm_d1, nm.zkey_d1, nm.zrv, cfg1, sizeof(cfg1));
+        session_config(hop1_kind, nm.zrv, cfg1, sizeof(cfg1));
         tu = create_retry(&up, hop1_kind, cfg1);
     }
     if (!tu) { fprintf(stderr, "[FAIL] principle: hop1 data create\n"); goto pdone; }
 
     {
-        char openi[600]; snprintf(openi, sizeof(openi), "init=%s", initiator);
-        init_node = tu->open(tu->self, openi);
+        init_node = fss_place_construct("init", initiator);
     }
     if (!init_node) { fprintf(stderr, "[FAIL] principle: open initiator\n"); goto pdone; }
 
-    fss_endpoint_t *init_socket = tu->get_endpoint(tu->self, init_node, "socket");
-    fss_endpoint_t *init_time   = tu->get_endpoint(tu->self, init_node, "fss/time");
-    init_sim = tu->get_endpoint(tu->self, init_node, "fss/sim");
-    init_sim_ctrl = tu->get_endpoint(tu->self, init_node, "fss/sim/ctrl");  /* ctrl's Elaborated sink */
+    fss_endpoint_t *init_socket = fss_place_endpoint(init_node, "socket");
+    fss_endpoint_t *init_time   = fss_place_endpoint(init_node, "fss/time");
+    init_sim = fss_place_endpoint(init_node, "fss/sim");
+    init_sim_ctrl = fss_place_endpoint(init_node, "fss/sim/ctrl");  /* ctrl's Elaborated sink */
     if (!init_socket || !init_time) { fprintf(stderr, "[FAIL] principle: init eps\n"); goto pdone; }
     /* The initiator is the federation SOURCE: it reports UP on its fss/sim SEND
      * straight to the orchestrator's status latch (Elaborated => running, Stopped
@@ -731,20 +737,19 @@ int main(int argc, char *argv[])
      * hop2 round-trip config channel (server on whichever process hosts its
      * controller: this one when the controller is co-hosted, else the ctrl child). */
     char cfg_json[64]; build_config_json(frames, period_us, cfg_json, sizeof(cfg_json));
-    wire_local_config(tu->get_endpoint(tu->self, init_node, "fss/config"), cfg_json);
+    wire_local_config(fss_place_endpoint(init_node, "fss/config"), cfg_json);
 
     if (!cross1) {
         /* hop1 inproc: co-host controller. */
-        char openc[600]; snprintf(openc, sizeof(openc), "ctrl=%s", controller);
-        ctrl_node = tu->open(tu->self, openc);
+        ctrl_node = fss_place_construct("ctrl", controller);
         if (!ctrl_node) { fprintf(stderr, "[FAIL] principle: open controller\n"); goto pdone; }
-        fss_endpoint_t *can_tx  = tu->get_endpoint(tu->self, ctrl_node, "can_tx");
-        fss_endpoint_t *ctrl_t0 = tu->get_endpoint(tu->self, ctrl_node, "fss/time");
-        fss_endpoint_t *ctrl_t1 = tu->get_endpoint(tu->self, ctrl_node, "fss/time/dev");
-        ctrl_sim = tu->get_endpoint(tu->self, ctrl_node, "fss/sim");
-        ctrl_sim_dev = tu->get_endpoint(tu->self, ctrl_node, "fss/sim/dev");  /* dev's Elaborated sink */
+        fss_endpoint_t *can_tx  = fss_place_endpoint(ctrl_node, "can_tx");
+        fss_endpoint_t *ctrl_t0 = fss_place_endpoint(ctrl_node, "fss/time");
+        fss_endpoint_t *ctrl_t1 = fss_place_endpoint(ctrl_node, "fss/time/dev");
+        ctrl_sim = fss_place_endpoint(ctrl_node, "fss/sim");
+        ctrl_sim_dev = fss_place_endpoint(ctrl_node, "fss/sim/dev");  /* dev's Elaborated sink */
         if (!can_tx || !ctrl_t0 || !ctrl_t1) { fprintf(stderr, "[FAIL] principle: ctrl eps\n"); goto pdone; }
-        wire_local_config(tu->get_endpoint(tu->self, ctrl_node, "fss/config"), cfg_json);
+        wire_local_config(fss_place_endpoint(ctrl_node, "fss/config"), cfg_json);
 
         if (!cross2) {
             /* device co-hosted inproc. */
@@ -752,27 +757,27 @@ int main(int argc, char *argv[])
             have_down = 1;
             td = down.create(NULL);
             if (!td) { fprintf(stderr, "[FAIL] principle: hop2 inproc create\n"); goto pdone; }
-            char opend[600]; snprintf(opend, sizeof(opend), "dev=%s", device);
-            dev_node = td->open(td->self, opend);
+            dev_node = fss_place_construct("dev", device);
             if (!dev_node) { fprintf(stderr, "[FAIL] principle: open device\n"); goto pdone; }
-            fss_endpoint_t *dev_can_rx = td->get_endpoint(td->self, dev_node, "can_rx");
-            fss_endpoint_t *dev_time   = td->get_endpoint(td->self, dev_node, "fss/time");
-            dev_sim = td->get_endpoint(td->self, dev_node, "fss/sim");
+            fss_endpoint_t *dev_can_rx = fss_place_endpoint(dev_node, "can_rx");
+            fss_endpoint_t *dev_time   = fss_place_endpoint(dev_node, "fss/time");
+            dev_sim = fss_place_endpoint(dev_node, "fss/sim");
             if (!dev_can_rx || !dev_time) { fprintf(stderr, "[FAIL] principle: dev eps\n"); goto pdone; }
-            wire_local_config(td->get_endpoint(td->self, dev_node, "fss/config"), cfg_json);
+            wire_local_config(fss_place_endpoint(dev_node, "fss/config"), cfg_json);
             dev_cs.inner = dev_can_rx; dev_cs.count = &dev_count;
             can_tx->send = counting_receive; can_tx->send_ctx = &dev_cs;
-            /* hop2 inproc fss/time both ways (windows only).  A bind resolves its
-             * TARGET on the transport that OPENED the target: dev is on td, ctrl on tu. */
-            if (td->bind(td->self, ctrl_t1, "dev/fss/time") != FSS_SEND_OK ||
-                tu->bind(tu->self, dev_time, "ctrl/fss/time/dev") != FSS_SEND_OK) {
-                fprintf(stderr, "[FAIL] principle: bind inproc hop2 fss/time\n"); goto pdone;
-            }
-            /* inproc SIM dev->ctrl (UP), separate channel: dev/fss/sim.send →
-             * ctrl/fss/sim/dev (tu knows ctrl, the target). */
-            if (!ctrl_sim_dev || tu->bind(tu->self, dev_sim, "ctrl/fss/sim/dev") != FSS_SEND_OK) {
-                fprintf(stderr, "[FAIL] principle: bind dev/fss/sim -> ctrl/fss/sim/dev\n"); goto pdone;
-            }
+            /* hop2 inproc fss/time both ways (windows only).  Direct wire via placement. */
+            { fss_endpoint_t *peer = fss_place_resolve("dev/fss/time");
+              if (!peer) { fprintf(stderr, "[FAIL] principle: bind inproc hop2 fss/time\n"); goto pdone; }
+              ctrl_t1->send = peer->receive; ctrl_t1->send_ctx = peer->self; }
+            { fss_endpoint_t *peer = fss_place_resolve("ctrl/fss/time/dev");
+              if (!peer) { fprintf(stderr, "[FAIL] principle: bind inproc hop2 dev->ctrl time\n"); goto pdone; }
+              dev_time->send = peer->receive; dev_time->send_ctx = peer->self; }
+            /* inproc SIM dev->ctrl (UP), separate channel. */
+            if (!ctrl_sim_dev) { fprintf(stderr, "[FAIL] principle: no ctrl/fss/sim/dev\n"); goto pdone; }
+            { fss_endpoint_t *peer = fss_place_resolve("ctrl/fss/sim/dev");
+              if (!peer) { fprintf(stderr, "[FAIL] principle: bind dev/fss/sim -> ctrl/fss/sim/dev\n"); goto pdone; }
+              dev_sim->send = peer->receive; dev_sim->send_ctx = peer->self; }
             /* Sink: "wired" runs the device now; it announces Elaborated UP to the
              * controller on the dedicated fss/sim link — the foot of the wave. */
             local_sim(dev_sim, SIM_BOUND);
@@ -781,13 +786,15 @@ int main(int argc, char *argv[])
             if (load_transport(hop2_plugin, &down)) goto pdone;
             have_down = 1;
             char cfg2[256];
-            client_config(hop2_kind, FSS_CAN_ROUND_TRIP, nm.shm_d2, nm.zkey_d2, nm.zrv, cfg2, sizeof(cfg2));
+            session_config(hop2_kind, nm.zrv, cfg2, sizeof(cfg2));
             td = create_retry(&down, hop2_kind, cfg2);
             if (!td) { fprintf(stderr, "[FAIL] principle: hop2 data client\n"); goto pdone; }
-            char bl[128]; bind_locator(hop2_kind, nm.shm_d2, nm.zkey_d2, "can_rx", bl, sizeof(bl));
             if (hop2_kind == K_ZENOH) msleep(1000);
-            if (td->bind(td->self, can_tx, bl) != FSS_SEND_OK) {
-                fprintf(stderr, "[FAIL] principle: bind can_tx -> %s\n", bl); goto pdone;
+            const char *d2n = (hop2_kind == K_SHM) ? nm.shm_d2 : nm.zkey_d2;
+            fss_channel_t *d2c = channel_open_retry(td, d2n, FSS_CAN_ROUND_TRIP, 0 /*attacher*/);
+            if (!d2c) { fprintf(stderr, "[FAIL] principle: hop2 data channel %s\n", d2n); goto pdone; }
+            if (td->attach(td->self, d2c, can_tx, FSS_ROLE_INITIATOR) != FSS_SEND_OK) {
+                fprintf(stderr, "[FAIL] principle: attach can_tx -> %s\n", d2n); goto pdone;
             }
             /* TIME inbound (dev->ctrl): server, sink = ctrl/fss/time/dev (ctrl
              * co-hosted here; windows only → ctrl/fss/time/dev). */
@@ -813,26 +820,30 @@ int main(int argc, char *argv[])
         }
 
         /* hop1 data bind (init/socket -> ctrl/tx). */
-        if (tu->bind(tu->self, init_socket, "ctrl/tx") != FSS_SEND_OK) {
-            fprintf(stderr, "[FAIL] principle: bind init/socket -> ctrl/tx\n"); goto pdone;
-        }
-        /* hop1 inproc fss/time both ways (windows only — both nodes on tu). */
-        if (tu->bind(tu->self, init_time, "ctrl/fss/time") != FSS_SEND_OK ||
-            tu->bind(tu->self, ctrl_t0, "init/fss/time") != FSS_SEND_OK) {
-            fprintf(stderr, "[FAIL] principle: bind inproc hop1 fss/time\n"); goto pdone;
-        }
-        /* inproc SIM ctrl->init (UP), separate channel: ctrl/fss/sim.send →
-         * init/fss/sim/ctrl (the source's downstream sink for this controller). */
-        if (!ctrl_sim || !init_sim_ctrl ||
-            tu->bind(tu->self, ctrl_sim, "init/fss/sim/ctrl") != FSS_SEND_OK) {
+        { fss_endpoint_t *peer = fss_place_resolve("ctrl/tx");
+          if (!peer) { fprintf(stderr, "[FAIL] principle: bind init/socket -> ctrl/tx\n"); goto pdone; }
+          init_socket->send = peer->receive; init_socket->send_ctx = peer->self; }
+        /* hop1 inproc fss/time both ways (windows only — both nodes on placement registry). */
+        { fss_endpoint_t *p1 = fss_place_resolve("ctrl/fss/time");
+          fss_endpoint_t *p2 = fss_place_resolve("init/fss/time");
+          if (!p1 || !p2) { fprintf(stderr, "[FAIL] principle: bind inproc hop1 fss/time\n"); goto pdone; }
+          init_time->send = p1->receive; init_time->send_ctx = p1->self;
+          ctrl_t0->send   = p2->receive; ctrl_t0->send_ctx   = p2->self; }
+        /* inproc SIM ctrl->init (UP), separate channel. */
+        if (!ctrl_sim || !init_sim_ctrl) {
             fprintf(stderr, "[FAIL] principle: bind ctrl/fss/sim -> init/fss/sim/ctrl\n"); goto pdone;
         }
+        { fss_endpoint_t *peer = fss_place_resolve("init/fss/sim/ctrl");
+          if (!peer) { fprintf(stderr, "[FAIL] principle: bind ctrl/fss/sim -> init/fss/sim/ctrl\n"); goto pdone; }
+          ctrl_sim->send = peer->receive; ctrl_sim->send_ctx = peer->self; }
     } else {
         /* hop1 cross: controller in its child.  Bind init/socket -> remote tx. */
-        char bl[128]; bind_locator(hop1_kind, nm.shm_d1, nm.zkey_d1, "tx", bl, sizeof(bl));
         if (hop1_kind == K_ZENOH) msleep(1000);
-        if (tu->bind(tu->self, init_socket, bl) != FSS_SEND_OK) {
-            fprintf(stderr, "[FAIL] principle: bind init/socket -> %s\n", bl); goto pdone;
+        const char *d1n = (hop1_kind == K_SHM) ? nm.shm_d1 : nm.zkey_d1;
+        fss_channel_t *d1c = channel_open_retry(tu, d1n, FSS_TLM_ROUND_TRIP, 0 /*attacher*/);
+        if (!d1c) { fprintf(stderr, "[FAIL] principle: hop1 data channel %s\n", d1n); goto pdone; }
+        if (tu->attach(tu->self, d1c, init_socket, FSS_ROLE_INITIATOR) != FSS_SEND_OK) {
+            fprintf(stderr, "[FAIL] principle: attach init/socket -> %s\n", d1n); goto pdone;
         }
         /* hop1 TIME: inbound (ctrl->init) server, sink = init/fss/time;
          *            outbound (init->ctrl) client, bind init/fss/time.send -> ctrl. */
@@ -918,9 +929,9 @@ pdone:
     if (sv1) upt.destroy(sv1);
     if (sv2 && have_down) down.destroy(sv2);
     if (cfgsv && have_down) down.destroy(cfgsv);
-    if (init_node && tu) tu->close(tu->self, init_node);
-    if (ctrl_node && tu) tu->close(tu->self, ctrl_node);
-    if (dev_node  && td) td->close(td->self, dev_node);
+    if (init_node) fss_place_destroy(init_node);
+    if (ctrl_node) fss_place_destroy(ctrl_node);
+    if (dev_node)  fss_place_destroy(dev_node);
     if (ta) upt.destroy(ta);
     if (tu) up.destroy(tu);
     if (have_down && td) down.destroy(td);

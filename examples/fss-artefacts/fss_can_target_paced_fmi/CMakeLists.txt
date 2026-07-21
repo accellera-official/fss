@@ -8,10 +8,6 @@ if(NOT (FMI_HEADERS_DIR AND FMI_LS_BUS_HEADERS_DIR))
     message(STATUS "examples/fss_can_target_paced_fmi: skipped — FMI headers not available")
     return()
 endif()
-if(NOT TARGET fss-known-carrier-can)
-    message(STATUS "examples/fss_can_target_paced_fmi: skipped — fss-known-carrier-can not available")
-    return()
-endif()
 if(NOT TARGET fss-fmi)
     message(STATUS "examples/fss_can_target_paced_fmi: skipped — fss-fmi not built (languages/fmi)")
     return()
@@ -36,8 +32,10 @@ set_target_properties(fss_can_target_paced_fmi PROPERTIES
     PREFIX ""
     OUTPUT_NAME fss_can_target_paced_fmi)
 target_include_directories(fss_can_target_paced_fmi PRIVATE ${FMI_LS_BUS_HEADERS_DIR})
+# R12: this device is a pure CONSUMER — it meta-resolves any CAN carrier by qname,
+# so it needs the C meta walker (fss-lang-c-meta) but NO specific carrier header.
 target_link_libraries(fss_can_target_paced_fmi PRIVATE
-    fss-fmi fss-known-carrier-can fss-lang-c-meta fss-config-id fss-sim-id fss-time-id fss-abi Threads::Threads)
+    fss-fmi fss-lang-c-meta fss-config-id fss-sim-id fss-time-id fss-abi Threads::Threads)
 target_compile_definitions(fss_can_target_paced_fmi PRIVATE
     FSS_FMU_PATH="$<TARGET_FILE:can_target>")
 add_dependencies(fss_can_target_paced_fmi can_target fss-config-id-gen fss-sim-id-gen fss-time-id-gen)

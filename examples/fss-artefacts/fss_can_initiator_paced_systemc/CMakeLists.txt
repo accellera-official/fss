@@ -12,6 +12,12 @@ if(NOT FSS_TLM_ID_HEADER_AVAILABLE)
     return()
 endif()
 
+set(_SC_CAN_DIR "${CMAKE_SOURCE_DIR}/examples/example-models/can_systemc")
+
 fss_systemc_tlm_add_module(fss_can_initiator_paced_systemc
     SOURCES
         initiator_paced.cpp)
+
+# The extracted can_initiator_paced.h header lives in the can_systemc dir.
+target_include_directories(fss_can_initiator_paced_systemc PRIVATE
+    "${_SC_CAN_DIR}")

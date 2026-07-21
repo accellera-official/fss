@@ -15,16 +15,23 @@
  * longer than the 1 µs federation quantum, so the FMU is driven by a SEPARATE
  * `fmu_time` accumulator (advanced by FMU_STEP_SIZE, NOT now_ps).  The clock
  * thread is the sole FMU driver — every PRODUCE_EVERY quanta it does ONE FMU
- * event-step at fmu_time, harvests the CanTransmit op, and emits a flat-TLM WRITE
+ * event-step at fmu_time, harvests the CanTransmit op, and emits a REGISTER WRITE
  * on "socket".  Production stops at 16 frames; after that the clock keeps ticking
  * as a live timing peer until the controller detaches (stop_on_detach = true for
  * a source/relay: the downstream detach cascades the teardown upstream).
+ *
+ * R12: hop1 is a REGISTER WRITE into the controller, and this initiator emits its
+ * OWN native carrier for it — fmireg::write ({bus::Locator u32@0, bus::Operation
+ * u32@4, bus::Length u32@8, bus::Status i32@12, bus::Data@16(8)}), NOT a repacked
+ * flat TLM.  All fmireg fields are bus:: atoms, so the controller reads it by
+ * meta-resolving qnames with no bridge.  The emitter owns its layout (fixed
+ * offsets below); a consumer never needs them.
  *
  * Contrast with the device (can_fmi_rx_paced.c) which CLAMPS the FMU step (the
  * sink-role flavour): both honour the time::window, but a sink's FMU must not
  * step past the window while a source's FMU is purely an internal generator.
  *
- *   "socket"   outbound — flat tlm::transaction TX-write
+ *   "socket"   outbound — fmireg::write register-write (FMI's own hop1 carrier)
  *   "fss/time" timing peer (single, idx 0)
  *   "fss/sim"  upward readiness wave; starts clock when gate opens
  */
@@ -36,7 +43,7 @@
 #include "fss/carrier.h"
 #include "fss/endpoint.h"
 #include "fss/transport_abi.h"
-#include "fss/known_carriers/tlm_id.h"   /* FSS_TLM_ID / FSS_TLM_META */
+#include "fss/known_carriers/fmireg_write.h"  /* FSS_FMIREG_ID / FSS_FMIREG_META (FMI's own hop1 carrier) */
 #include "fss/core_protocols/config.h"   /* FSS_CONFIG_ID */
 #include "fss/c/meta.h"                  /* fss_meta_flatten / fss_meta_resolve */
 #include "fss/c/cfg_json.h"              /* fss_cfg_json_get_u64 */
@@ -73,9 +80,18 @@
 #define SIM_STARTED     2u  /* sim::EventCode::Started    */
 #define SIM_STOPPED     5u  /* sim::EventCode::Stopped    */
 
-#define FLAT_META_CAP   2048
 #define MAX_SIM_DOWN    4    /* inbound fss/sim/<tag> downstream sinks */
-#define GP_BYTES        72
+
+/* fmireg::write layout — the carrier THIS initiator emits (it owns its layout).
+ * bus::Locator u32@0, bus::Operation u32@4, bus::Length u32@8, bus::Status i32@12,
+ * bus::Data@16 (8 inline bytes).  24 bytes total. */
+#define FMIREG_OFF_LOCATOR    0
+#define FMIREG_OFF_OPERATION  4
+#define FMIREG_OFF_LENGTH     8
+#define FMIREG_OFF_STATUS    12
+#define FMIREG_OFF_DATA      16
+#define FMIREG_BYTES         24
+#define BUS_OP_WRITE          1u   /* bus::Operation::Write */
 
 typedef struct {
     fss_fmi_t       *fmi;
@@ -90,14 +106,9 @@ typedef struct {
     fss_endpoint_t   config_ep;    /* fss/config control port (run length/rate)*/
     char             name[32];
 
-    /* flat TLM carrier — resolved once at create */
-    uint8_t          flat_meta[FLAT_META_CAP];
-    uint64_t         flat_meta_len, flat_id;
-    uint32_t         off_locator, off_operation, off_length, off_data, off_sw;
-    int              offsets_ok;
-    uint8_t          gp[GP_BYTES];
-    uint8_t          payload[8];
-    fss_meta_cache_t *cache;
+    /* fmireg::write carrier buffer (FMI's own hop1 layout; offsets are fixed). */
+    uint8_t          reg[FMIREG_BYTES];
+    fss_meta_cache_t *cache;       /* (id,qname) cache for INBOUND meta-resolve */
 
     /* windowed clock */
     uint64_t         now_ps, granted_upper_ps, max_skew_ps;
@@ -237,25 +248,23 @@ static void try_start(node_t *n)
     if (spawn) pthread_create(&n->clock_thread, NULL, clock_thread, n);
 }
 
-/* Build and emit one flat tlm::transaction WRITE on "socket". */
-static void emit_tlm_write(node_t *n, uint32_t id, uint16_t dlc, const uint8_t *payload)
+/* Build and emit one fmireg::write REGISTER WRITE on "socket" (FMI's own hop1
+ * carrier).  bus::Data is carried INLINE (≤8 bytes, the classic register form).
+ * Round-trip: bus::Status is written back by the controller (we zero it here). */
+static void emit_reg_write(node_t *n, uint32_t id, uint16_t dlc, const uint8_t *payload)
 {
     uint16_t ncopy = dlc <= 8 ? dlc : 8;
-    memset(n->gp, 0, GP_BYTES);
-    memset(n->payload, 0, sizeof(n->payload));
-    if (payload && ncopy) memcpy(n->payload, payload, ncopy);
-    uint64_t locator = id;
-    uint32_t op = 1, len = dlc;
-    void    *pp = n->payload;
-    memcpy(n->gp + n->off_locator,   &locator, sizeof(locator));
-    memcpy(n->gp + n->off_operation, &op,      sizeof(op));
-    memcpy(n->gp + n->off_length,    &len,     sizeof(len));
-    memcpy(n->gp + n->off_data,      &pp,      sizeof(pp));
-    memcpy(n->gp + n->off_sw,        &len,     sizeof(len));
+    memset(n->reg, 0, FMIREG_BYTES);
+    uint32_t locator = id, op = BUS_OP_WRITE, len = dlc;
+    memcpy(n->reg + FMIREG_OFF_LOCATOR,   &locator, sizeof(locator));
+    memcpy(n->reg + FMIREG_OFF_OPERATION, &op,      sizeof(op));
+    memcpy(n->reg + FMIREG_OFF_LENGTH,    &len,     sizeof(len));
+    /* bus::Status i32@12 left 0 (Incomplete); the controller writes it back. */
+    if (payload && ncopy) memcpy(n->reg + FMIREG_OFF_DATA, payload, ncopy);
     fss_carrier_t c; memset(&c, 0, sizeof(c));
-    c.id        = n->flat_id;
-    c.data_ptr  = n->gp;  c.data_size = GP_BYTES;
-    c.meta_ptr  = n->flat_meta; c.meta_size = n->flat_meta_len;
+    c.id        = FSS_FMIREG_ID;
+    c.data_ptr  = n->reg;  c.data_size = FMIREG_BYTES;
+    c.meta_ptr  = (void *)FSS_FMIREG_META; c.meta_size = FSS_FMIREG_META_LEN;
     if (n->socket.send) n->socket.send(n->socket.send_ctx, &c);
 }
 
@@ -301,7 +310,7 @@ static void *clock_thread(void *arg)
                 if (fss_fmi_get_binary(n->fmi, VR_TX_DATA, &op, &oplen) == 0 && op &&
                     oplen >= sizeof(fmi3LsBusCanOperationCanTransmit)) {
                     const fmi3LsBusCanOperationCanTransmit *t = op;
-                    emit_tlm_write(n, (uint32_t)t->id, (uint16_t)t->dataLength, t->data);
+                    emit_reg_write(n, (uint32_t)t->id, (uint16_t)t->dataLength, t->data);
                 }
             }
             pthread_mutex_lock(&n->mu);
@@ -421,25 +430,10 @@ FSS_EXPORT fss_node_t *fss_create(fss_transport_t *transport, const char *name)
     n->fmi = fss_fmi_open(FSS_FMU_PATH);
     if (!n->fmi) { free(n); return NULL; }
 
-    long ml = fss_meta_flatten(FSS_TLM_META, FSS_TLM_META_LEN,
-                               n->flat_meta, FLAT_META_CAP, &n->flat_id);
+    /* Cache for INBOUND meta-resolve (time/config/sim carriers).  The OUTBOUND
+     * fmireg::write layout is fixed (this initiator owns it) — no flatten needed. */
     n->cache = fss_meta_cache_create();
-    if (ml > 0 && n->cache) {
-        n->flat_meta_len = (uint64_t)ml;
-        uint32_t sz;
-        const void *m = n->flat_meta; uint64_t mlen = n->flat_meta_len;
-        n->offsets_ok =
-            fss_meta_resolve(n->cache, n->flat_id, m, mlen, "txn::Locator",   &n->off_locator,   &sz) &&
-            fss_meta_resolve(n->cache, n->flat_id, m, mlen, "txn::Operation", &n->off_operation, &sz) &&
-            fss_meta_resolve(n->cache, n->flat_id, m, mlen, "txn::Length",    &n->off_length,    &sz) &&
-            fss_meta_resolve(n->cache, n->flat_id, m, mlen, "txn::Data",      &n->off_data,      &sz) &&
-            fss_meta_resolve(n->cache, n->flat_id, m, mlen, "txn::StreamingWidth", &n->off_sw,   &sz);
-    }
-    if (!n->offsets_ok) {
-        fprintf(stderr, "can_fmi_tx_paced: failed to flatten/resolve TLM carrier\n");
-        if (n->cache) fss_meta_cache_destroy(n->cache);
-        fss_fmi_close(n->fmi); free(n); return NULL;
-    }
+    if (!n->cache) { fss_fmi_close(n->fmi); free(n); return NULL; }
 
     n->granted_upper_ps = TIME_QUANTUM_PS;
     n->produce_every    = PRODUCE_EVERY;

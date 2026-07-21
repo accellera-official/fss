@@ -17,8 +17,8 @@ would be free to define its own equivalents.
 An **endpoint** is a carrier sink (inbound `receive`) and, once bound, a
 carrier source (outbound `send`).  Inbound and outbound are symmetric — the
 same callback signature — and installed by opposite owners: the **artefact**
-installs `receive`; the **transport** installs `send`/`send_ctx` at bind.
-Reference C shape:
+installs `receive`; the **transport** installs `send`/`send_ctx` at attach
+(as an initiator).  Reference C shape:
 
 ```c
 /* both inbound (receive) and outbound (send); returns a status (FSS_SEND_*) */
@@ -37,64 +37,79 @@ by invoking the transport-installed callback — `ep->send(ep->send_ctx,
 carrier)` — which returns exactly what the peer's `receive` returned (the
 transport ferries the status back).  This one-liner is the whole delivery
 operation; a language binding may wrap it in a convenience, but the ABI is
-just the struct (no helper in the normative headers).  In-process 1:1 bind
+just the struct (no helper in the normative headers).  In-process 1:1 wiring
 is the identity `local->send = peer->receive; local->send_ctx = peer->self`
-— no shim, no transport on the per-send path.
+— no shim, no transport on the per-send path (an INITIATOR `attach` on the
+in-process transport installs exactly this).
 
 Endpoints carry no protocol-type information.  The binder is
 responsible for knowing what protocols speak between two endpoints;
 mismatched binds surface as runtime failures (the receiver's
 carrier-id filter rejects the unexpected carrier).
 
-The single `send`/`send_ctx` slot is what makes **fan-in** free and
-**fan-out** unbuilt: many sources (each with its own slot, over its own
-transport instance) deliver into one `receive`, but one source cannot
-yet drive many targets — a second `bind` overwrites the first.  See
-[00-object-model.md](00-object-model.md) §Fan-in and fan-out for the
+The single `send`/`send_ctx` slot makes **fan-in** free: many sources (each with
+its own slot, over its own transport instance) deliver into one `receive`.
+**Fan-out** is provided by a multipoint channel: the transport, not the endpoint,
+routes one initiator to many targets (the in-process transport wires 1:1 as the
+direct identity call and inserts a fan-out shim on the second one-way target).
+See [00-object-model.md](00-object-model.md) §Fan-in and fan-out for the
 capability and the normative no-fan-out-of-write-back rule.
 
 ## Transport
 
-A **transport** resolves endpoints and establishes channels between them.
-Its two irreducible jobs — `get_endpoint` (resolve a local handle) and
-`bind` (establish a channel) — both *make* the channel a carrier rides, so
-neither can itself be a carrier.  There is no `transport->send`: delivery on
-a bound channel is the installed callback (`ep->send(...)`), not a transport
-call.  Reference C shape (vtable):
+A **transport** hosts **channels** and joins endpoints to them.  Its two
+irreducible jobs — `channel` (name/provision a channel) and `attach` (join an
+endpoint to a channel in a role) — both *make* the channel a carrier rides, so
+neither can itself be a carrier.  There is no `transport->send`: delivery on an
+attached channel is the installed callback (`ep->send(...)`), not a transport
+call.  (Node construction is **not** a transport job; it is the placement
+facility's — see §Artefact.)  Reference C shape (vtable):
 
 ```c
+typedef enum { FSS_ROLE_INITIATOR = 0, FSS_ROLE_TARGET = 1 } fss_role;
+typedef struct fss_channel fss_channel_t;   /* opaque, transport-private */
+
 typedef struct fss_transport {
     void *self;
-    fss_node_t     *(*open)        (void *self, const char *name);
-    void            (*close)       (void *self, fss_node_t *node);
-    fss_endpoint_t *(*get_endpoint)(void *self, fss_node_t *node, const char *endpoint_name);
-    int             (*bind)        (void *self, fss_endpoint_t *local,
-                                    const char *peer_locator);
-    void            (*set_sink)    (void *self, fss_endpoint_t *local);  /* inbound dual of bind */
-    int             (*send_to)     (void *self, const char *peer_locator,
-                                    fss_carrier_t *carrier);
+    fss_channel_t  *(*channel) (void *self, const char *name, int round_trip,
+                                int owner, const uint64_t *carrier_hints, size_t n);
+    int             (*attach)  (void *self, fss_channel_t *ch,
+                                fss_endpoint_t *local, fss_role role);
+    int             (*send_to) (void *self, fss_channel_t *ch, fss_carrier_t *carrier);
 } fss_transport_t;
 ```
 
-`bind(local, peer_locator)` resolves the peer locator ONCE and installs the
-outbound channel on `local` (`local->send` / `local->send_ctx`); the peer is
-named at bind-time, never per-send.  Thereafter the model delivers with
-`local->send(local->send_ctx, carrier)`.  `send_to(peer_locator, carrier)` is
-a **one-shot**: resolve + deliver without installing a standing channel
-(nothing bound, nothing to mutate) — for occasional point-to-point traffic
-such as lifecycle control pings.  `set_sink(local)` is the **inbound dual of
-`bind`**: where `bind` installs the outbound channel from a locator *string*,
-`set_sink` adopts an already-constructed *local endpoint* (a live pointer, in
-general built on a different transport) as this transport's receive sink, which
-no locator can name.  A cross-process transport (shm, zenoh) MUST implement it;
-the in-process transport leaves it NULL, since its `bind` wires `receive`
-directly.  Return codes:
+`channel(name, round_trip, owner, ...)` creates or finds the channel `name` (an
+arbitrary opaque token — never a carrier name; a channel may carry many
+carriers).  `round_trip` provisions the write-back medium shape (a shm reply
+ring, a zenoh queryable vs subscriber); `owner` = 1 anchors/creates the 1:1
+medium and `owner` = 0 attaches to an existing one (retry until the owner is up).
+Which side owns is the caller's rendezvous fact; what "own" *means* is
+transport-private (create a segment; a no-op for a symmetric keyed medium).
+`carrier_hints` (may be NULL) is an INDICATIVE id list for best-effort checking,
+never a contract.
+
+`attach(ch, local, role)` joins `local` to a channel in a **role**:
+`FSS_ROLE_INITIATOR` installs the outbound channel on `local`
+(`local->send` / `local->send_ctx`); thereafter the model delivers with
+`local->send(local->send_ctx, carrier)`.  `FSS_ROLE_TARGET` installs `local` as
+the channel's inbound receive sink (a live endpoint pointer, which no locator
+could name).  A point-to-point link is the degenerate 1-initiator/1-target case;
+a bus is the general multipoint case (the in-process transport collapses a 1:1
+one-way channel to the direct identity call and steps off the path, then reinserts
+itself as a fan-out shim when a second one-way target attaches).  A round-trip
+carrier on a channel with more than one target is an error (a write-back must
+return to one originator).
+
+`send_to(ch, carrier)` is a **one-shot**: deliver a single carrier to a channel
+with no standing attach — for occasional traffic such as a lifecycle ping.
+Return codes:
 
 ```c
 enum {
     FSS_SEND_OK          = 0,
-    FSS_SEND_UNBOUND     = 1,   /* no bound channel, or locator unresolved */
-    FSS_SEND_NO_RECEIVER = 2,   /* resolved peer has null receive          */
+    FSS_SEND_UNBOUND     = 1,   /* no attached channel, or channel unresolved */
+    FSS_SEND_NO_RECEIVER = 2,   /* resolved peer has null receive             */
     /* future: FSS_SEND_QUEUE_FULL, FSS_SEND_DISCONNECTED, ... */
 };
 ```
@@ -126,35 +141,27 @@ the requested name.
 **What is standard here, and what is not.**  The factory symbol names and the
 vtable (struct layout + member names + return codes) ARE normative: an agent
 `dlopen`s a transport it was never compiled against and drives it through the
-vtable alone.  The integrator-assigned node and endpoint *names* that cross the
-vtable (`open`, `get_endpoint`) are likewise standard concepts.  What is NOT yet
-standardised is the **locator/config-string grammar**: the `config` passed to
-`fss_transport_create` and the `peer_locator` passed to `bind` are transport-
-defined opaque strings (e.g. `"create-rr:<name>"` for shm, `"key=<k>;<role>=<rv>"`
-for zenoh).  A caller must therefore know a given transport's private dialect.
+vtable alone.  The channel *name* that crosses the vtable is likewise a standard
+concept (an opaque token).  What is NOT yet standardised is the
+**config-string grammar**: the `config` passed to `fss_transport_create` (the
+session-level rendezvous, e.g. `"listen=tcp/…"` / `"connect=tcp/…"` for zenoh,
+empty for shm) is a transport-defined opaque string.  A caller must therefore
+know a given transport's private dialect.
 The intended direction (see the paper's *transport selection* open problem) is to
 promote the structural selectors that must cross the ABI (transport identity,
-endpoint, peer, role) to standard **atoms**, keeping a free-form transport-defined
+channel, role) to standard **atoms**, keeping a free-form transport-defined
 tail (JSON in the reference) for medium-specific setup no peer should interpret.
 The breadcrumb (below) already has this shape: a standard `transport` selector
-plus an opaque `config`.
+plus a channel name.
 
-Artefacts are in turn instantiated *by* the transport via `open(name)` —
-the **universal create path**: every transport `dlopen`s + `fss_create`s
-the artefact, differing only in *where* (the host's process for
-in-process, the receiver's process for shm, the remote host for zenoh)
-and whether a process is forked first.  The locator is
-`"<node>=<path>[@<inbound-endpoint>]"`; the optional `@<ep>` names the
-inbound endpoint to wire as the transport's receive sink (the "connect"
-half of open — so a receiver hosts its model with a single `open`).  A
-cross-process transport may also accept a bare name (no `=`) and have the
-receive side wired via the vtable's `set_sink` slot instead: this is the
-form the agent runtime uses, since a co-hosted receiver constructs its
-model on its own in-process transport and then adopts that live endpoint
-onto the channel transport — a live pointer no locator can express, and
-the reason `set_sink` is a first-class vtable verb rather than a
-per-transport symbol.  Both transports and artefacts are thus `dlopen`
-plugins against this header-only ABI; the host links neither.
+Artefacts are **not** constructed by the transport.  Construction is the job of
+the **placement facility** (`runtime/placement/`, `fss/runtime/placement.h`),
+which is always LOCAL: `fss_place_construct(node, locator)` `dlopen`s +
+`fss_create`s the artefact in the CALLING process, full stop.  A cross-process
+deployment has a launcher call it in the far process; the two processes are then
+joined by attaching endpoints to a shared channel (`attach`).  A transport never
+reaches across a process boundary to construct.  Both transports and artefacts
+are `dlopen` plugins against this header-only ABI; the host links neither.
 
 ## Artefact
 
@@ -245,7 +252,7 @@ fan-in.  This is the standard, in-band replacement for any binding-specific
 reference SystemC binding maps `config::ParamName`/`ParamValue` onto the model's
 CCI parameters by name.)
 
-`get_endpoint` and `bind` are the two irreducible primitives: they
+`channel` and `attach` are the two irreducible transport primitives: they
 establish the channel a carrier travels over and therefore cannot
 themselves be carriers.  Everything else is a carrier over an
 established channel.
@@ -253,13 +260,12 @@ established channel.
 ## Bootstrap injection — the standard breadcrumb
 
 An agent that is brought into being by a launcher (fork / `exec`) or loaded
-into a process needs to know which transport to use for the control channel
-back to the orchestrator, and what configuration to pass to that transport's
-`create()`.  This is the **breadcrumb**: a flat JSON object that carries
-exactly those two facts:
+into a process needs to know which transport to use to reach the orchestrator,
+the name of its (pull) topology channel, and the name of its (push) lifecycle
+channel.  This is the **breadcrumb**: a flat JSON object carrying those facts:
 
 ```json
-{"transport":"<name>","config":"<transport create() config string>"}
+{"transport":"<name>","control":"<topology channel>","lifecycle":"<sim-control channel>"}
 ```
 
 `transport` is a transport **name** (`fss_transport_name()`, e.g. `"shm"`), not a
@@ -267,11 +273,11 @@ plugin path: the agent resolves it to a plugin file (`libfss_<name>.<ext>` on it
 transport-plugin search directory) and confirms the loaded plugin by matching its
 `fss_transport_name()` — the *same* name-to-plugin resolution a data edge uses for
 `control::Transport`, so the control bootstrap and data selection share one code
-path and no path ever crosses the breadcrumb.  The agent is otherwise
-medium-agnostic: it calls the plugin's `create(config)` and does not interpret
-`config`, which is the transport's own create-config string (e.g.
-`"create-rr:ctrl_chan_0"` for an shm transport, or whatever the transport's
-`create()` contract specifies).
+path and no path ever crosses the breadcrumb.  `control` names the **topology**
+channel: the orchestrator owns it (creates it + installs the plan responder), and
+the agent attaches as the INITIATOR and PULLS its plan.  `lifecycle` names the
+separate **sim-control** channel the agent attaches as a target, on which the
+orchestrator pushes stop.  The agent is otherwise medium-agnostic.
 
 **Two standard delivery paths:**
 
@@ -292,37 +298,48 @@ ready to phone home.  Choosing a different control transport (e.g. zenoh
 instead of shm for a networked launch) is a change to those two JSON strings;
 no recompile is required.
 
-The breadcrumb is an **opaque string** from the agent's point of view: the
-agent loads the plugin and passes the config verbatim.  Per-data-edge transport
-selection is now standardised as a carried **name**: an OP_SERVER / OP_CLIENT
-`control::instr` names the edge's transport via its `control::Transport` field
-(see §Topology control below), which the agent resolves to a plugin and loads
-lazily.  What REMAINS future work is finer-grained per-*interface* selection, a
-transport's right to refuse an edge, and the locator/config-string grammar (the
-opaque `config` and `peer_locator` dialects).
+Per-data-edge transport selection is a carried **name**: a Server/Client step in
+the pulled `control::plan` names the edge's transport via its `control::Transport`
+field (see §Topology control below), which the agent resolves to a plugin and
+loads lazily.  What REMAINS future work is finer-grained per-*interface*
+selection, a transport's right to refuse an edge, and the config-string grammar
+(the opaque per-transport `config` dialect).
 
-## Topology control — the `control::instr` carrier
+## Topology control — the PULLED `control::plan` carrier
 
-The orchestrator drives an agent through a standard, self-describing carrier:
-**`control::instr`** (`core_protocols/control/instr.jsonnet`), generated as
-`FSS_CONTROL_ID` / `FSS_CONTROL_META` by `tools/fss_compile.py`.
+Topology (which endpoints join which channels over which transport) is delivered
+to an agent by **pull**, on its own channel — kept SEPARATE from the
+simulation-control (lifecycle) plane, which is a separate push channel (below).
 
-`control::instr` is a **round-trip** carrier: `control::Status` is
-`mutable_by:'target'` (the agent writes its result back in-place, the same
-reply pattern as `config::Status` in the config pull).  An independently
-built agent can therefore receive it by Path A (known id, compiled against
-`FSS_CONTROL_ID`) or Path B (meta-resolve from `FSS_CONTROL_META`).
+The orchestrator **provisions the fabric up front** — it creates every channel
+before any node attaches — then owns a per-agent **control channel** and installs
+a stateful responder on it.  A launched agent attaches that channel as the
+INITIATOR and **calls back**: it sends an (empty) `control::plan` request
+(`core_protocols/control/plan.jsonnet`, `FSS_CONTROL_PLAN_ID`) and the responder
+fills the `PlanJson` slot — a JSON array of the agent's WHOLE build+wire plan
+(Construct + Server/Client/Bind attach steps) — in the round-trip reply.  Because
+the channels already exist, the plan carries no ordering constraint: the agent
+runs every step (construct its models, attach its endpoints to the named
+channels) in one go, in any order.  The call-back doubles as the **readiness
+signal** — the orchestrator cannot know when an agent is up, so the agent tells it
+by calling — and a single per-language artefact can be told to build one, two or
+three models in one pull.
 
-`control::instr` is an ordinary described carrier, chosen, documented, and
-consumed exactly like the others (`atoms/control/`, same form as config/sim/time).
-What sets it apart is its **role, not its form**: every other carrier is *carried
-by* the fabric, whereas `control::instr` is *used by* it, to wire itself into
-being.  A topology transport must understand this one carrier to function at all,
-which makes it foundational rather than merely carried.
+`control::plan` is round-trip (`control::Status` `mutable_by:'target'`), so an
+independent agent consumes it by Path A (known id) or Path B (meta-resolve).  Its
+build/attach steps use the standard `control::OpCode` encoding (Construct, Server,
+Client, Bind); a Server/Client step names its data-edge transport in the
+`control::Transport` field (resolved to a plugin by name, loaded lazily).  What
+stays the orchestrator's own non-normative affair is the plan's content.
 
-The control carrier is delivered to the agent's **control endpoint**, which
-is NOT a reserved `fss/<name>` port; it is the endpoint the agent registers
-on the transport it loaded from the breadcrumb.
+**Simulation control is a separate plane.** Lifecycle — "configured", "ready",
+"finished"/stop — is NOT carried on the topology channel.  It flows on separate
+sim-control endpoints (`fss/sim`, `sim::event`; and, for the orchestrator↔agent
+stop, a dedicated one-way lifecycle channel the orchestrator pushes on at
+completion), whose wiring is set BY the pulled topology and may be n-to-n (the
+orchestrator and a peer model may both listen for a node's "finished").  A node
+is never push-driven over the topology channel; the topology channel only answers
+pulls.
 
 The operation set (Construct, Server, Client, Bind, Arm, Stop, Done) is the
 standard `control::OpCode` encoding, so any conforming agent speaks it.  A
@@ -341,10 +358,11 @@ what order, to realise a particular topology.
 When the control channel rides the SHM transport (the reference bootstrap medium
 for a local fork), `control::instr` crosses SHM slots like any other carrier, so
 it must fit the transport's slot cap (`SLOT_DATA_CAP`).  That cap is a property of
-the SHM transport, not of `control::instr`: the reference sizes it to 512 bytes so
-the 288-byte `control::instr` fits with room to spare.  Growing the control carrier
-therefore touches the SHM slot only because control *uses* SHM; it does not couple
-to any data protocol.  A wider control payload is handled by choosing a control
+the SHM transport, not of the control carriers: the reference sizes it to 4096
+bytes so the widest control carrier — the `control::plan` build plan (a ~3 KB
+`PlanJson` slot) — fits, with the 288-byte `control::instr` well within it.
+Growing a control carrier therefore touches the SHM slot only because control
+*uses* SHM; it does not couple to any data protocol.  A wider control payload is handled by choosing a control
 transport whose slot fits it (widen the shm segment config, or name zenoh in the
 breadcrumb), without a recompile.
 

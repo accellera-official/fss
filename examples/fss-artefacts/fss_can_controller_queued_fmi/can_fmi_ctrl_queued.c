@@ -31,13 +31,21 @@
  * DRAIN_EVERY quanta pop one queued request, set Rx_Clock/Rx_Data, advance the
  * FMU by FMU_STEP_SIZE (the FMU is event-driven like the device; a small dt may
  * not fire Tx — use the full FMU_STEP_SIZE for the drain step), harvest Tx, emit
- * can::frame on "can_tx".  Send windows to BOTH peers each quantum.
+ * fmican::frame on "can_tx".  Send windows to BOTH peers each quantum.
  *
  * stop_on_detach: any peer open_window sets ts_stop → clock sends open_window to
  * both peers (cascades upstream + downstream) and reports skew.
  *
- *   "tx"            inbound TLM register-write (round-trip)
- *   "can_tx"        outbound can::frame
+ * R12: this controller accepts ANY framework's hop1 register-write — tx_receive
+ * META-RESOLVES bus::Operation/Locator/Length/Data by qname from the incoming
+ * carrier's own meta (no id gate), so the SystemC (tlm::transaction, Data by
+ * pointer), FMI (fmireg::write), Rust (rustreg::write) or Python (pyreg::write,
+ * one-way) initiator all interoperate.  Its OUTBOUND hop2 is FMI's OWN native
+ * carrier fmican::frame: the FMU's fmi3LsBusCanOperationCanTransmit shipped
+ * VERBATIM (no repack), its fields described in place by the meta.
+ *
+ *   "tx"            inbound register-write from ANY initiator (meta-resolved)
+ *   "can_tx"        outbound fmican::frame (FMI's own hop2 carrier)
  *   "fss/time"      timing peer 0 (upstream initiator)
  *   "fss/time/dev"  timing peer 1 (downstream device)
  *   "fss/sim"       upward readiness wave; starts clock when gate opens
@@ -50,8 +58,7 @@
 #include "fss/carrier.h"
 #include "fss/endpoint.h"
 #include "fss/transport_abi.h"
-#include "fss/known_carriers/tlm_id.h"   /* FSS_TLM_ID / FSS_TLM_META */
-#include "fss/known_carriers/can_id.h"   /* FSS_CAN_ID / FSS_CAN_META */
+#include "fss/known_carriers/fmican_frame.h"  /* FSS_FMICAN_ID / FSS_FMICAN_META (FMI's own hop2 carrier) */
 #include "fss/c/meta.h"
 #include "fss/core_protocols/sim.h"      /* FSS_SIM_ID/META          */
 #include "fss/core_protocols/time_sync.h"/* FSS_TIME_ID/META         */
@@ -86,7 +93,11 @@
 #define CAP             4                   /* FIFO capacity          */
 #define DRAIN_EVERY     10                  /* drain one frame per 10 quanta */
 #define OP_BUF_SIZE     256
-#define FLAT_META_CAP   2048
+
+/* fmican::frame is the FMU's fmi3LsBusCanOperationCanTransmit shipped verbatim;
+ * the meta (fmican_frame.jsonnet) maps bus:: fields onto the op's real offsets, so
+ * this controller needs no layout macros of its own. */
+
 #define SIM_BOUND       0u  /* sim::EventCode::Bound      */
 #define SIM_ELABORATED  1u  /* sim::EventCode::Elaborated */
 #define SIM_STARTED     2u  /* sim::EventCode::Started    */
@@ -113,11 +124,9 @@ typedef struct {
     int              n_sim_down;
     char             name[32];
 
-    /* flat TLM carrier — resolved once at create */
-    uint8_t          flat_meta[FLAT_META_CAP];
-    uint64_t         flat_meta_len, flat_id;
-    uint32_t         off_locator, off_operation, off_length, off_data, off_status;
-    int              have_status, ready;
+    /* Inbound hop1 carriers are meta-resolved PER CARRIER by qname (any framework's
+     * register-write is accepted); the cache keys results by (id,qname). */
+    int              ready;
     fss_meta_cache_t *cache;
 
     /* FIFO (producer: tx_receive; consumer: clock thread) */
@@ -270,16 +279,42 @@ static void try_start(node_t *n)
     if (spawn) pthread_create(&n->clock_thread, NULL, clock_thread, n);
 }
 
-/* Inbound on "tx": the round-trip TLM register-write from the initiator. */
+/* Is the carrier's bus::Data carried INLINE (layout "") rather than by pointer
+ * (fss:local-ptr — the live TLM GP form)?  Read from the meta so tx_receive
+ * aliases the payload the right way regardless of which framework sent it. */
+static int data_is_inline(const void *meta, uint64_t meta_size)
+{
+    int cnt = fss_meta_field_count(meta, meta_size);
+    for (int i = 0; i < cnt; ++i) {
+        fss_meta_field_t f;
+        if (!fss_meta_field_at(meta, meta_size, i, &f)) break;
+        if (strcmp(f.qname, "bus::Data") == 0) return f.layout[0] == '\0';
+    }
+    return 0;   /* default: pointer (the TLM live form) */
+}
+
+/* Inbound on "tx": a register-write from ANY framework's initiator.  We do NOT
+ * gate on carrier id — we META-RESOLVE bus::Operation/Locator/Length/Data (and
+ * optional bus::Status for the round-trip reply) by qname from the carrier's OWN
+ * meta, so SystemC/FMI/Rust/Python initiators all interoperate with no bridge. */
 static int tx_receive(void *self, fss_carrier_t *c)
 {
     node_t *n = (node_t *)self;
-    if (!n->ready || !c || !c->data_ptr) return FSS_SEND_NO_RECEIVER;
-    if (c->id != FSS_TLM_ID && c->id != n->flat_id) return FSS_SEND_NO_RECEIVER;
-    const uint8_t *region = (const uint8_t *)c->data_ptr;
+    if (!n->ready || !c || !c->data_ptr || !c->meta_ptr) return FSS_SEND_NO_RECEIVER;
 
-    uint32_t op = 0;
-    memcpy(&op, region + n->off_operation, sizeof(op));
+    uint32_t o_op, o_loc, o_len, o_data, o_stat, sz_op, sz_loc, sz_len, sz;
+    if (!node_field(n, c, "bus::Operation", &o_op,   &sz_op)  ||
+        !node_field(n, c, "bus::Locator",   &o_loc,  &sz_loc) ||
+        !node_field(n, c, "bus::Length",    &o_len,  &sz_len) ||
+        !node_field(n, c, "bus::Data",      &o_data, &sz))
+        return FSS_SEND_NO_RECEIVER;   /* required field absent — reject */
+    int have_status = node_field(n, c, "bus::Status", &o_stat, &sz);
+    int inline_data = data_is_inline(c->meta_ptr, c->meta_size);
+
+    uint8_t *region = (uint8_t *)c->data_ptr;
+    /* Operation width varies (u8 for fmican-style, u32 for reg carriers): read the
+     * resolved width into a zeroed u32 so any width up to 4 bytes reads correctly. */
+    uint32_t op = 0; memcpy(&op, region + o_op, sz_op < 4 ? sz_op : 4);
 
     if (op == 0) {
         /* READ poll (SC initiator probing free space): report free slots. */
@@ -287,29 +322,32 @@ static int tx_receive(void *self, fss_carrier_t *c)
         uint32_t free_slots = (uint32_t)(CAP - n->q_len);
         pthread_mutex_unlock(&n->mu);
         uint8_t *data_ptr = NULL;
-        memcpy(&data_ptr, region + n->off_data, sizeof(data_ptr));
+        if (inline_data) data_ptr = region + o_data;
+        else             memcpy(&data_ptr, region + o_data, sizeof(data_ptr));
         if (data_ptr) memcpy(data_ptr, &free_slots, sizeof(free_slots));
-        if (n->have_status) {
+        if (have_status) {
             int32_t ok = 1;
-            memcpy((uint8_t *)c->data_ptr + n->off_status, &ok, sizeof(ok));
+            memcpy(region + o_stat, &ok, sizeof(ok));
         }
         return FSS_SEND_OK;
     }
 
-    /* WRITE: enqueue the request. */
-    uint64_t locator = 0; uint32_t len = 0; uint8_t *payload = NULL;
-    memcpy(&locator, region + n->off_locator, sizeof(locator));
-    memcpy(&len,     region + n->off_length,  sizeof(len));
-    memcpy(&payload, region + n->off_data,    sizeof(payload));
+    /* WRITE: enqueue the request.  Locator/Length widths vary by carrier (u32 or
+     * u64) — read the resolved width into zeroed scratch so both work. */
+    uint64_t locator = 0, len = 0; const uint8_t *payload = NULL;
+    memcpy(&locator, region + o_loc, sz_loc < 8 ? sz_loc : 8);
+    memcpy(&len,     region + o_len, sz_len < 8 ? sz_len : 8);
+    if (inline_data) payload = region + o_data;
+    else             memcpy(&payload, region + o_data, sizeof(payload));
     uint16_t dlc = len <= 8 ? (uint16_t)len : 8;
 
     pthread_mutex_lock(&n->mu);
     if (n->q_len >= CAP) {
         /* Queue full: signal not-Ok so the producer backs off. */
         pthread_mutex_unlock(&n->mu);
-        if (n->have_status) {
+        if (have_status) {
             int32_t notok = 0;
-            memcpy((uint8_t *)c->data_ptr + n->off_status, &notok, sizeof(notok));
+            memcpy(region + o_stat, &notok, sizeof(notok));
         }
         return FSS_SEND_OK;
     }
@@ -322,15 +360,15 @@ static int tx_receive(void *self, fss_carrier_t *c)
     n->q_len++;
     pthread_mutex_unlock(&n->mu);
 
-    if (n->have_status) {
+    if (have_status) {
         int32_t ok = 1;
-        memcpy((uint8_t *)c->data_ptr + n->off_status, &ok, sizeof(ok));
+        memcpy(region + o_stat, &ok, sizeof(ok));
     }
     return FSS_SEND_OK;
 }
 
 /* Drain one queued request: feed FMU (enter_event + set Rx + advance by FMU_STEP),
- * harvest Tx, emit can::frame.  Called from the clock thread (sole FMU driver). */
+ * harvest Tx, emit fmican::frame.  Called from the clock thread (sole FMU driver). */
 static void fmu_drain_one(node_t *n, const queued_tx_t *req)
 {
     uint8_t op_buf[OP_BUF_SIZE];
@@ -355,19 +393,15 @@ static void fmu_drain_one(node_t *n, const queued_tx_t *req)
     if (fss_fmi_get_binary(n->fmi, VR_TX_DATA, &txop, &txlen) != 0 || !txop ||
         txlen < sizeof(fmi3LsBusCanOperationCanTransmit))
         return;
-    const fmi3LsBusCanOperationCanTransmit *tx = txop;
-    uint8_t frame[16]; memset(frame, 0, sizeof(frame));
-    uint32_t id = (uint32_t)tx->id;
-    uint16_t fdlc = (uint16_t)tx->dataLength;
-    uint16_t ncopy = fdlc <= 8 ? fdlc : 8;
-    memcpy(frame + 0, &id,   4);
-    memcpy(frame + 6, &fdlc, 2);
-    if (ncopy) memcpy(frame + 8, tx->data, ncopy);
-
+    /* Ship the FMI-LS-BUS operation VERBATIM as fmican::frame: no repack.  The
+     * carrier's data region IS the packed fmi3LsBusCanOperationCanTransmit the FMU
+     * produced; FSS_FMICAN_META describes where id/ide/rtr/dataLength/data sit
+     * inside it (see fmican_frame.jsonnet), so any device reads it by bus:: qname.
+     * The FMI analogue of the SystemC binding shipping the live generic payload. */
     fss_carrier_t out; memset(&out, 0, sizeof(out));
-    out.id       = FSS_CAN_ID;
-    out.data_ptr = frame; out.data_size = sizeof(frame);
-    out.meta_ptr = (void *)FSS_CAN_META; out.meta_size = sizeof(FSS_CAN_META);
+    out.id       = FSS_FMICAN_ID;
+    out.data_ptr = (void *)txop; out.data_size = txlen;
+    out.meta_ptr = (void *)FSS_FMICAN_META; out.meta_size = FSS_FMICAN_META_LEN;
     if (n->can_tx.send) n->can_tx.send(n->can_tx.send_ctx, &out);
 }
 
@@ -482,26 +516,11 @@ FSS_EXPORT fss_node_t *fss_create(fss_transport_t *transport, const char *name)
     n->fmi = fss_fmi_open(FSS_FMU_PATH);
     if (!n->fmi) { free(n); return NULL; }
 
-    long ml = fss_meta_flatten(FSS_TLM_META, FSS_TLM_META_LEN,
-                               n->flat_meta, FLAT_META_CAP, &n->flat_id);
+    /* One cache for ALL inbound meta-resolve (hop1 register-writes from any
+     * framework, plus time/sim windows).  No flatten: offsets are per-carrier. */
     n->cache = fss_meta_cache_create();
-    if (ml > 0 && n->cache) {
-        n->flat_meta_len = (uint64_t)ml;
-        uint32_t sz;
-        const void *m = n->flat_meta; uint64_t mlen = n->flat_meta_len;
-        n->ready =
-            fss_meta_resolve(n->cache, n->flat_id, m, mlen, "txn::Locator",   &n->off_locator,   &sz) &&
-            fss_meta_resolve(n->cache, n->flat_id, m, mlen, "txn::Operation", &n->off_operation, &sz) &&
-            fss_meta_resolve(n->cache, n->flat_id, m, mlen, "txn::Length",    &n->off_length,    &sz) &&
-            fss_meta_resolve(n->cache, n->flat_id, m, mlen, "txn::Data",      &n->off_data,      &sz);
-        n->have_status =
-            fss_meta_resolve(n->cache, n->flat_id, m, mlen, "txn::Status",    &n->off_status,    &sz);
-    }
-    if (!n->ready) {
-        fprintf(stderr, "can_fmi_ctrl_queued: failed to flatten/resolve TLM carrier\n");
-        if (n->cache) fss_meta_cache_destroy(n->cache);
-        fss_fmi_close(n->fmi); free(n); return NULL;
-    }
+    if (!n->cache) { fss_fmi_close(n->fmi); free(n); return NULL; }
+    n->ready = 1;
 
     n->granted_upper_ps = TIME_QUANTUM_PS;
     pthread_mutex_init(&n->mu, NULL);

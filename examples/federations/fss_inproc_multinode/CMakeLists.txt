@@ -5,7 +5,7 @@ add_executable(fss_inproc_multinode multinode.c)
 
 target_link_libraries(fss_inproc_multinode PRIVATE
     ${CMAKE_DL_LIBS}
-    fss-abi)
+    fss-abi fss-placement)
 
 set_target_properties(fss_inproc_multinode PROPERTIES
     C_STANDARD 11

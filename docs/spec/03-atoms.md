@@ -11,7 +11,7 @@ of how it is laid out in bytes.  The **physical** layer is the carrier
 composition (see [04-protocols.md](04-protocols.md)), which pins each
 atom to a concrete `byte_offset`, `byte_size`, and — for enum atoms —
 an effective wire `encoding`.  One logical role can therefore appear in
-many physical layouts: `txn::Operation` means Read/Write/Ignore whether
+many physical layouts: `bus::Operation` means Read/Write/Ignore whether
 it is a 4-byte TLM field or a 1-byte CAN field.  This split is what lets
 a TLM carrier and a CAN frame share one vocabulary and be bridged.
 
@@ -109,9 +109,9 @@ qname (Path B; see [05-abi-conventions.md](05-abi-conventions.md)), so two
 entries sharing a qname would be indistinguishable.  When a protocol
 genuinely needs two fields of the same role — say a general and a specific
 locator — give each a **qualified qname** of the form
-`namespace::Role::qualifier`, e.g. `txn::Locator::general` and
-`txn::Locator::specific`.  The leading `namespace::Role` still names the
-shared role (so a tool keyed on `txn::Locator` can recognise both by
+`namespace::Role::qualifier`, e.g. `bus::Locator::general` and
+`bus::Locator::specific`.  The leading `namespace::Role` still names the
+shared role (so a tool keyed on `bus::Locator` can recognise both by
 prefix); the trailing qualifier names the instance and is itself
 documentation of *which* one it is.  This needs no new mechanism — each
 qualified qname is a distinct, unique identifier, resolved exactly like any
@@ -129,8 +129,8 @@ atoms/
 │   ├── README.md            — human-readable catalogue (links to per-atom files)
 │   ├── Extensions.libsonnet — one file per atom
 │   └── TypeId.libsonnet     — native-object marker (see 02-encodings.md §core::TypeId)
-├── txn.libsonnet
-├── txn/
+├── bus.libsonnet
+├── bus/
 │   ├── README.md
 │   ├── Locator.libsonnet
 │   ├── Operation.libsonnet
@@ -170,10 +170,10 @@ per-atom file in the namespace.
 ## Sharing principle
 
 A field SHOULD reuse an existing shared role atom rather than define a
-near-duplicate.  The shared meaning vocabulary — `txn::Locator`,
-`txn::Operation`, `txn::Length`, `txn::Data`, etc. — is the interop key:
+near-duplicate.  The shared meaning vocabulary — `bus::Locator`,
+`bus::Operation`, `bus::Length`, `bus::Data`, etc. — is the interop key:
 a generic consumer or bridge resolves a field by qname across protocols,
-and tools that understand `txn::Locator` work on any carrier that carries
+and tools that understand `bus::Locator` work on any carrier that carries
 it, regardless of wire width or encoding.
 
 **When to share:** an atom SHOULD be reused when the **role** and the
@@ -192,7 +192,7 @@ atom.  Examples:
   inline in `known_carriers/can/frame.jsonnet`.
 
 Consequently, the CAN frame composition adds **no** shared registry atoms:
-its semantic fields are `txn::{Locator, Operation, Length, Data}` plus inline
+its semantic fields are `bus::{Locator, Operation, Length, Data}` plus inline
 `can::Ide` and `core::Extensions`.
 
 ## Versioning

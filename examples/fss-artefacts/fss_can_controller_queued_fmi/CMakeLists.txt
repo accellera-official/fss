@@ -12,9 +12,8 @@ if(NOT TARGET fss-fmi)
     message(STATUS "examples/fss_can_controller_queued_fmi: skipped — fss-fmi not built (languages/fmi)")
     return()
 endif()
-if(NOT FSS_TLM_ID_HEADER_AVAILABLE OR NOT TARGET fss-known-carrier-tlm
-   OR NOT TARGET fss-known-carrier-can)
-    message(STATUS "examples/fss_can_controller_queued_fmi: skipped — TLM/CAN carrier headers not generated")
+if(NOT TARGET fss-known-carrier-canbus)
+    message(STATUS "examples/fss_can_controller_queued_fmi: skipped — canbus carrier headers not generated (FSS_FMICAN)")
     return()
 endif()
 if(NOT FSS_SIM_ID_HEADER_AVAILABLE OR NOT TARGET fss-sim-id)
@@ -37,8 +36,7 @@ set_target_properties(fss_can_controller_queued_fmi PROPERTIES
 target_include_directories(fss_can_controller_queued_fmi PRIVATE ${FMI_LS_BUS_HEADERS_DIR})
 target_link_libraries(fss_can_controller_queued_fmi PRIVATE
     fss-fmi
-    fss-known-carrier-tlm
-    fss-known-carrier-can
+    fss-known-carrier-canbus
     fss-lang-c-meta
     fss-sim-id
     fss-time-id
@@ -46,4 +44,4 @@ target_link_libraries(fss_can_controller_queued_fmi PRIVATE
     Threads::Threads)
 target_compile_definitions(fss_can_controller_queued_fmi PRIVATE
     FSS_FMU_PATH="$<TARGET_FILE:can_controller>")
-add_dependencies(fss_can_controller_queued_fmi can_controller fss-tlm-id-gen fss-can-id-gen fss-sim-id-gen fss-time-id-gen)
+add_dependencies(fss_can_controller_queued_fmi can_controller fss-canbus-id-gen fss-sim-id-gen fss-time-id-gen)

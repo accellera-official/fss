@@ -12,14 +12,14 @@
  *
  * This is the crux of "an SC model can initiate over the wire": the initiator
  * hands the transport a live GP (data_ptr = &gp) tagged with the LIVE meta
- * (FSS_TLM_META — txn:: fields at their REAL offsets inside the object).
+ * (FSS_TLM_META — bus:: fields at their REAL offsets inside the object).
  * A transport can't call TLM accessors, but with that meta it can WALK the live
- * object: read each field at its real offset and inline txn::Data's payload.
+ * object: read each field at its real offset and inline bus::Data's payload.
  *
  * Here we drive the exact transport path on a real GP:
  *   build gp → fss_carrier_serialize(live meta) → fss_carrier_deserialize →
  *   read the rebuilt region by the live meta's offsets → assert the GP's fields
- *   and its payload survived, with txn::Data repointed into the receiver's
+ *   and its payload survived, with bus::Data repointed into the receiver's
  *   buffer (not the sender's).  No address-space sharing, no accessors.
  */
 #include <tlm>
@@ -86,23 +86,23 @@ int sc_main(int, char **) {
     if (rn < 0) { std::printf("  FAIL deserialize -> %ld\n", rn); fails++; }
 
     /* ---- read the rebuilt region by the live meta's offsets ---- */
-    uint32_t cmd  = field_u32(region, "txn::Operation");
-    uint64_t addr = field_u64(region, "txn::Locator");
-    uint32_t len  = field_u32(region, "txn::Length");
+    uint32_t cmd  = field_u32(region, "bus::Operation");
+    uint64_t addr = field_u64(region, "bus::Locator");
+    uint32_t len  = field_u32(region, "bus::Length");
     if (cmd  != 1)       { std::printf("  FAIL command %u (want 1)\n", cmd);  fails++; }
     if (addr != 0x1000)  { std::printf("  FAIL address 0x%llx (want 0x1000)\n", (unsigned long long)addr); fails++; }
     if (len  != 8)       { std::printf("  FAIL length %u (want 8)\n", len);   fails++; }
     if (!fails) std::printf("  ok   command=%u address=0x%llx length=%u survived\n",
                             cmd, (unsigned long long)addr, len);
 
-    /* txn::Data must be repointed into the receiver's scratch (NOT the original
+    /* bus::Data must be repointed into the receiver's scratch (NOT the original
      * payload), and the bytes must match. */
     uint32_t doff = 0, dsz = 0;
-    fss_meta_find(FSS_TLM_META, FSS_TLM_META_LEN, "txn::Data", &doff, &dsz);
+    fss_meta_find(FSS_TLM_META, FSS_TLM_META_LEN, "bus::Data", &doff, &dsz);
     uint8_t *rebuilt = nullptr;
     std::memcpy(&rebuilt, region + doff, sizeof(rebuilt));
-    if (!rebuilt)                          { std::printf("  FAIL txn::Data NULL\n"); fails++; }
-    else if (rebuilt == payload)           { std::printf("  FAIL txn::Data still points at the sender's payload\n"); fails++; }
+    if (!rebuilt)                          { std::printf("  FAIL bus::Data NULL\n"); fails++; }
+    else if (rebuilt == payload)           { std::printf("  FAIL bus::Data still points at the sender's payload\n"); fails++; }
     else if (std::memcmp(rebuilt, payload, sizeof(payload)) != 0)
                                            { std::printf("  FAIL payload bytes differ after round-trip\n"); fails++; }
     else        std::printf("  ok   payload inlined + repointed into receiver buffer\n");

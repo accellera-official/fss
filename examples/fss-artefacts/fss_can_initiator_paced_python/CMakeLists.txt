@@ -1,14 +1,14 @@
 # fss_can_initiator_paced_python — time-synced paced CAN source as a dlopen'd Python
 # artefact.  Built from the python-loader (embeds CPython) with this model's
 # module + dir baked in, plus the generated flat-carrier constants dir on the
-# path (tlm_flat.py).
+# path (its own hop1 carrier, pyreg_write.py).
 
 if(NOT FSS_PYTHON_LOADER_AVAILABLE)
     message(STATUS "fss_can_initiator_paced_python skipped — python-loader not buildable (Python3 Development.Embed)")
     return()
 endif()
-if(NOT FSS_FLAT_PY_DIR OR NOT FSS_TLM_FLAT_PY)
-    message(STATUS "fss_can_initiator_paced_python skipped — flat-carrier Python constants not generated (jsonnet/python3)")
+if(NOT FSS_FLAT_PY_DIR OR NOT FSS_PYREG_PY)
+    message(STATUS "fss_can_initiator_paced_python skipped — pyreg::write Python constants not generated (jsonnet/python3)")
     return()
 endif()
 
@@ -22,4 +22,4 @@ set_target_properties(fss_can_initiator_paced_python PROPERTIES
     POSITION_INDEPENDENT_CODE ON
     C_STANDARD 11
     C_STANDARD_REQUIRED ON)
-add_dependencies(fss_can_initiator_paced_python fss-tlm-id-py-gen)
+add_dependencies(fss_can_initiator_paced_python fss-canbus-id-gen)

@@ -11,8 +11,10 @@ Two checks:
   1. ABI layout — the ctypes structs match the C sizes exactly.
   2. Real interop — drive the in-proc transport plugin and the fss_minimal_echo
      artefact (both genuine FSS .so/.dylib modules) entirely from Python:
-     open the echo node, bind a local endpoint to it, send a 1-byte carrier,
-     and confirm the echo artefact incremented the byte IN PLACE.
+     construct the echo node (the placement role, via the artefact ABI), wire a
+     local initiator to its "in" target over an inproc channel (channel/attach),
+     send a 1-byte carrier, and confirm the echo artefact incremented the byte
+     IN PLACE (a round-trip channel).
 
 This is interop, not a loopback: Python is the host, the transport and artefact
 are the real C modules the other examples use.
@@ -34,15 +36,23 @@ def check_layout():
 
 
 def check_interop(inproc_path, echo_path):
-    t = fss.Transport(inproc_path)  # inproc takes no config
-    node = t.open("echo=" + echo_path)
-    if not node:
-        raise RuntimeError("open echo node failed")
+    t = fss.Transport(inproc_path)          # inproc takes no config
+    echo = fss.Artefact(echo_path, "echo")  # construct the node (placement role)
+    echo_in = echo.endpoint("in")
+    if not echo_in:
+        raise RuntimeError("echo has no 'in' endpoint")
 
-    ep = fss.Endpoint()  # local endpoint; bind installs send/send_ctx
-    rc = t.bind(ep, "echo/in")
-    if rc != fss.FSS_SEND_OK or not ep.send:
-        raise RuntimeError("bind echo/in failed (rc=%d)" % rc)
+    # Wire a 1:1 round-trip channel: echo/in is the TARGET (its receive becomes
+    # the sink), a local endpoint the INITIATOR (inproc's identity attach installs
+    # local.send = echo_in.receive, so a send lands straight in the echo).
+    ch = t.channel("echo", round_trip=1, owner=1)
+    if not ch:
+        raise RuntimeError("channel() returned NULL")
+    if t.attach(ch, echo_in, fss.FSS_ROLE_TARGET) != fss.FSS_SEND_OK:
+        raise RuntimeError("attach TARGET failed")
+    local = fss.Endpoint()
+    if t.attach(ch, local, fss.FSS_ROLE_INITIATOR) != fss.FSS_SEND_OK or not local.send:
+        raise RuntimeError("attach INITIATOR failed")
 
     buf = (C.c_uint8 * 1)(10)
     c = fss.Carrier(
@@ -52,15 +62,15 @@ def check_interop(inproc_path, echo_path):
         meta_ptr=None,
         meta_size=0,
     )
-    rc = fss.fss_send(ep, c)  # echo: 10 -> 11, in place
+    rc = fss.fss_send(local, c)  # echo: 10 -> 11, in place
     if rc != fss.FSS_SEND_OK:
         raise RuntimeError("send returned %d" % rc)
     if buf[0] != 11:
         raise RuntimeError("echo did not mutate: got %d, want 11" % buf[0])
 
-    t.close(node)
+    echo.destroy()
     t.destroy()
-    print("[ok] interop: Python host drove inproc + fss_minimal_echo (10 -> 11)")
+    print("[ok] interop: Python host wired inproc channel/attach to fss_minimal_echo (10 -> 11)")
 
 
 def main():

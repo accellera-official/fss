@@ -35,7 +35,7 @@ def main():
         return 2
     c_bin = sys.argv[1]
 
-    _name, entries, _cbor, cid = f.compile_shape(TLM_SHAPE)
+    _name, entries, _cbor, cid, _rt = f.compile_shape(TLM_SHAPE)
     py_live = cid                                          # id of the complete (live) meta
     py_flat = f.flat_id(entries)                           # TypeId dropped, re-hashed
 

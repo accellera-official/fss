@@ -119,7 +119,7 @@
 
 namespace fss::systemc_tlm {
 
-/* The TLM carrier id (FSS_TLM_ID) is the COMPLETE live carrier: the txn:: fields
+/* The TLM carrier id (FSS_TLM_ID) is the COMPLETE live carrier: the bus:: fields
  * at their real tlm_generic_payload offsets PLUS a core::TypeId atom (the vtable
  * marker at offset 0).  It is a static compile-time constant — the TypeId atom
  * is in the meta structurally, so id == hash(meta) holds with no runtime
@@ -295,9 +295,17 @@ public:
             if (e.name == local_name) return &e.endpoint;
         }
 
-        /* Walk the hierarchy ONCE, then classify the object by socket kind. */
+        /* Walk the hierarchy ONCE, then classify the object by socket kind.
+         * A model endpoint name may address a SUB-MODEL of a multi-model artefact
+         * with a "submodel/socket" path (e.g. "init/socket" in a combined CAN
+         * artefact whose hub builds init+ctrl+dev): map '/' to the SystemC
+         * hierarchy separator '.' so it resolves under the hub root.  A plain
+         * single-model name (no '/') is unaffected.  Reserved "fss/..." names were
+         * already handled above, so they never reach here. */
         if (!top_) return nullptr;
-        std::string full_path = std::string(top_->name()) + "." + local_name;
+        std::string rel(local_name);
+        for (char &ch : rel) if (ch == '/') ch = '.';
+        std::string full_path = std::string(top_->name()) + "." + rel;
         sc_core::sc_object *obj = sc_core::sc_find_object(full_path.c_str());
         if (!obj) return nullptr;
 
@@ -551,7 +559,7 @@ private:
             /* FSS_TLM_META describes the GP's REAL offsets + the core::TypeId
              * marker, so an in-proc peer casts (id match + typeid confirm) while a
              * wire transport can walk the live object — read each field at its real
-             * offset, inline txn::Data, drop the non_serializable TypeId, re-hash to
+             * offset, inline bus::Data, drop the non_serializable TypeId, re-hash to
              * the flat id.  data_size spans the whole object for the serialiser. */
             c.data_size = sizeof(tlm::tlm_generic_payload);
             c.meta_ptr  = (void *)FSS_TLM_META;
@@ -598,18 +606,20 @@ private:
         fss_meta_cache_t            *cache = nullptr;    /* (id,qname)→offset, foreign carriers */
     };
 
-    /* Is the carrier's txn::Data field carried INLINE (layout "") rather than as
+    /* Is the carrier's payload field carried INLINE (layout "") rather than as
      * an fss:local-ptr?  The TLM GP carrier passes Data by pointer (the slot
      * holds the payload's address); can::frame carries ≤8 inline bytes (the slot
      * IS the payload).  Read the layout from the meta so endpoint_receive aliases
-     * the payload the right way.  Not found → treat as pointer (the TLM default). */
+     * the payload the right way.  The payload role is bus::Data (TLM) or can::Data
+     * (a native CAN frame — same role, different vocabulary).  Not found → treat
+     * as pointer (the TLM default). */
     static bool data_is_inline(const void *meta, uint64_t meta_size)
     {
         int n = fss_meta_field_count(meta, meta_size);
         for (int i = 0; i < n; ++i) {
             fss_meta_field_t f;
             if (!fss_meta_field_at(meta, meta_size, i, &f)) break;
-            if (std::strcmp(f.qname, "txn::Data") == 0)
+            if (std::strcmp(f.qname, "bus::Data") == 0)
                 return f.layout[0] == '\0';
         }
         return false;
@@ -644,7 +654,7 @@ private:
              * gp, which the sender shares). */
             gp = static_cast<tlm::tlm_generic_payload *>(carrier->data_ptr);
         } else {
-            /* Foreign carrier: resolve the txn:: fields from the meta by qname,
+            /* Foreign carrier: resolve the bus:: fields from the meta by qname,
              * cached by (id,qname) — cache hit = path 3, miss = path 4 — then
              * eager-populate a vanilla payload (copy the scalar header, alias
              * the data pointer).  Reject if the meta is absent or a required
@@ -653,22 +663,30 @@ private:
             data = static_cast<uint8_t *>(carrier->data_ptr);
             const void *m = carrier->meta_ptr; uint64_t ml = carrier->meta_size;
             auto *cache = entry->cache;
-            uint32_t off_cmd, off_addr, off_len, off_data, sz;
-            if (!fss_meta_resolve(cache, carrier->id, m, ml, "txn::Operation", &off_cmd,  &sz) ||
-                !fss_meta_resolve(cache, carrier->id, m, ml, "txn::Locator",   &off_addr, &sz) ||
-                !fss_meta_resolve(cache, carrier->id, m, ml, "txn::Length",    &off_len,  &sz) ||
-                !fss_meta_resolve(cache, carrier->id, m, ml, "txn::Data",      &off_data, &sz)) {
+            uint32_t off_cmd = 0, off_addr, off_len, off_data, sz, sz_cmd = 0;
+            /* bus::Locator/Length/Data are required to build a payload transaction.
+             * bus::Operation is OPTIONAL: a minimal CAN data frame (e.g. sccan::frame,
+             * pycan::frame) carries no rtr/operation field, so default to WRITE — a
+             * delivered frame is a broadcast write.  This is the reuse claim made
+             * concrete: the binding reads whatever the sender's meta provides, never
+             * demanding a field a given carrier has no reason to carry. */
+            if (!fss_meta_resolve(cache, carrier->id, m, ml, "bus::Locator",   &off_addr, &sz) ||
+                !fss_meta_resolve(cache, carrier->id, m, ml, "bus::Length",    &off_len,  &sz) ||
+                !fss_meta_resolve(cache, carrier->id, m, ml, "bus::Data",      &off_data, &sz)) {
                 return FSS_SEND_NO_RECEIVER;  /* required field absent — reject */
             }
-            write_back_stat = fss_meta_resolve(cache, carrier->id, m, ml, "txn::Status", &off_status, &sz) != 0;
+            bool have_cmd = fss_meta_resolve(cache, carrier->id, m, ml, "bus::Operation", &off_cmd, &sz_cmd) != 0;
+            write_back_stat = fss_meta_resolve(cache, carrier->id, m, ml, "bus::Status", &off_status, &sz) != 0;
 
-            uint32_t command = 0, length = 0;
+            uint32_t command = 1 /* default WRITE (a delivered frame) */, length = 0;
             uint64_t address = 0;
             uint8_t *payload = nullptr;
-            std::memcpy(&command, data + off_cmd,  sizeof(command));
+            /* Read bus::Operation at its resolved width (u8 for a CAN frame's rtr,
+             * u32 for a TLM/register write) into the zeroed low bytes. */
+            if (have_cmd) { command = 0; std::memcpy(&command, data + off_cmd, sz_cmd < 4 ? sz_cmd : 4); }
             std::memcpy(&address, data + off_addr, sizeof(address));
             std::memcpy(&length,  data + off_len,  sizeof(length));
-            /* txn::Data is carried either BY POINTER (fss:local-ptr — the TLM GP
+            /* bus::Data is carried either BY POINTER (fss:local-ptr — the TLM GP
              * carrier: the slot holds the payload's address) or INLINE (e.g.
              * can::frame: classic CAN ≤8 bytes, the slot IS the payload).  The
              * meta says which (the field's layout); alias accordingly — no copy
@@ -686,10 +704,10 @@ private:
 
             /* Optional fields: populate when present, use sensible defaults otherwise. */
             uint32_t off_sw, off_be, off_be_len;
-            bool have_sw     = fss_meta_resolve(cache, carrier->id, m, ml, "txn::StreamingWidth",   &off_sw,     &sz) != 0;
-            bool have_be     = fss_meta_resolve(cache, carrier->id, m, ml, "txn::ByteEnable",       &off_be,     &sz) != 0;
-            bool have_be_len = fss_meta_resolve(cache, carrier->id, m, ml, "txn::ByteEnableLength", &off_be_len, &sz) != 0;
-            have_dmi         = fss_meta_resolve(cache, carrier->id, m, ml, "txn::DmiAllowed",       &off_dmi,    &sz) != 0;
+            bool have_sw     = fss_meta_resolve(cache, carrier->id, m, ml, "bus::StreamingWidth",   &off_sw,     &sz) != 0;
+            bool have_be     = fss_meta_resolve(cache, carrier->id, m, ml, "bus::ByteEnable",       &off_be,     &sz) != 0;
+            bool have_be_len = fss_meta_resolve(cache, carrier->id, m, ml, "bus::ByteEnableLength", &off_be_len, &sz) != 0;
+            have_dmi         = fss_meta_resolve(cache, carrier->id, m, ml, "bus::DmiAllowed",       &off_dmi,    &sz) != 0;
             /* tlm::GpOption is not resolved: it has no meaning on b_transport. */
 
             if (have_sw) {
@@ -717,6 +735,31 @@ private:
             }
             local.set_response_status(tlm::TLM_INCOMPLETE_RESPONSE);
             gp = &local;
+        }
+
+        /* SAME-THREAD FAST PATH: if endpoint_receive is running ON this artefact's
+         * kernel thread, the sender is another model IN THIS SAME KERNEL (e.g. a
+         * combined artefact that builds initiator+controller+device and wires them
+         * through FSS endpoints).  We are already in kernel context, mid-b_transport
+         * or mid-wait, which is exactly where the dispatch SC_THREAD would have run
+         * this gp — so call b_transport DIRECTLY, skipping the queue+doorbell+cv.
+         * A cross-thread send (a genuinely foreign kernel or the host thread) still
+         * takes the doorbell path below: you cannot enter a kernel from a foreign
+         * thread without it.  gp is already resolved (Path 1 cast or the foreign
+         * build above); the write-back is identical to the doorbell path's. */
+        if (art->kernel_running_.load(std::memory_order_acquire) &&
+            std::this_thread::get_id() == art->kernel_id_) {
+            sc_core::sc_time delay = sc_core::SC_ZERO_TIME;
+            entry->fw_if->b_transport(*gp, delay);
+            if (write_back_stat) {
+                int32_t st = static_cast<int32_t>(gp->get_response_status());
+                std::memcpy(data + off_status, &st, sizeof(st));
+            }
+            if (have_dmi) {
+                uint8_t d = gp->is_dmi_allowed() ? 1 : 0;
+                std::memcpy(data + off_dmi, &d, sizeof(d));
+            }
+            return FSS_SEND_OK;
         }
 
         /* Dispatch gp on the kernel thread (cross-kernel hop), wait for it.
@@ -1123,7 +1166,23 @@ private:
         void dispatch_thread()
         {
             while (true) {
-                wait(work_event);
+                /* Drain-before-wait.  The cross-thread doorbell can queue work in
+                 * the window BEFORE this SC_THREAD first reaches wait(work_event) —
+                 * e.g. an upstream node's b_transport arriving while this kernel is
+                 * still completing elaboration (a downstream-first startup where the
+                 * upstream races ahead).  Waiting unconditionally would sleep through
+                 * an already-queued request, and the upstream would block forever on
+                 * a reply this kernel never dispatches (an intermittent startup
+                 * deadlock).  So only block when there is genuinely nothing pending;
+                 * async_request_update guarantees a wake for anything queued after
+                 * this check. */
+                bool pending;
+                {
+                    std::lock_guard<std::mutex> lk(owner->queue_mu_);
+                    pending = !owner->queue_.empty() || !owner->detach_queue_.empty();
+                }
+                if (!pending && !owner->stop_flag_.load(std::memory_order_acquire))
+                    wait(work_event);
 
                 if (owner->stop_flag_.load(std::memory_order_acquire)) {
                     /* Release every time-sync peer (each driver's detach() sends
@@ -1179,6 +1238,7 @@ private:
 
     void run() noexcept
     {
+        kernel_id_ = std::this_thread::get_id();  /* identify this kernel's thread for the same-thread fast path */
         try {
             /* === SystemC context: this binding CREATES its own ===============
              *
@@ -1274,6 +1334,9 @@ private:
                     }
                 }
 
+                /* From here the kernel is on-thread and elaborating: a same-kernel
+                 * FSS carrier (sender on THIS thread) may now dispatch directly. */
+                kernel_running_.store(true, std::memory_order_release);
                 sc_core::sc_start(sc_core::SC_ZERO_TIME);   /* complete elaboration */
                 {
                     std::lock_guard<std::mutex> lk(mu_);
@@ -1290,6 +1353,8 @@ private:
                 send_sim_up(SIM_ELABORATED);
 
                 sc_core::sc_start();                        /* run until sc_stop */
+
+                kernel_running_.store(false, std::memory_order_release);  /* kernel stopped: no more on-thread dispatch */
 
                 /* Kernel stopped.  RELEASE every timing peer: fan out an
                  * open_window so a peer still waiting at its bound — for US to
@@ -1392,6 +1457,8 @@ private:
     int                         max_skew_peer_ = -1;
 
     std::thread                 kernel_;
+    std::thread::id             kernel_id_{};          /* set at run() entry; identifies THIS kernel's thread */
+    std::atomic<bool>           kernel_running_{false}; /* true once run() is on-thread and elaboration is under way */
     std::mutex                  mu_;
     std::condition_variable     construct_cv_;
     bool                        constructed_ = false;

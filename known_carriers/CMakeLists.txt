@@ -7,3 +7,7 @@ endif()
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/can/CMakeLists.txt)
     add_subdirectory(can)
 endif()
+
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/canbus/CMakeLists.txt)
+    add_subdirectory(canbus)
+endif()

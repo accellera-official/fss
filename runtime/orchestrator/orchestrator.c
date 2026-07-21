@@ -14,6 +14,7 @@
 #include "fss/runtime/control_protocol.h"
 #include "fss/core_protocols/sim.h"        /* FSS_SIM_ID/META */
 #include "fss/core_protocols/control.h" /* FSS_CONTROL_ID/META */
+#include "fss/core_protocols/control_plan.h" /* FSS_CONTROL_PLAN_ID/META (R5) */
 #include "fss/c/meta.h"                     /* fss_meta_find (config reply offsets) */
 
 #include <dlfcn.h>
@@ -37,9 +38,9 @@ int fss_load_inproc(const char *plugin, fss_inproc_lib *lib)
 }
 
 /* Only the standard factory symbols are resolved: the inbound sink is installed
- * through the transport's own vtable slot (t->set_sink), so the runtime knows
- * no per-transport symbol name and no transport-kind enum.  New transport = new
- * plugin, zero recompile. */
+ * through the transport's own vtable slot (t->attach with FSS_ROLE_TARGET), so
+ * the runtime knows no per-transport symbol name and no transport-kind enum.
+ * New transport = new plugin, zero recompile. */
 int fss_load_channel(const char *plugin, fss_chan_lib *lib)
 {
     memset(lib, 0, sizeof(*lib));
@@ -94,24 +95,28 @@ int fss_load_channel_named(const char *dir, const char *name, fss_chan_lib *lib)
 }
 
 /* ── kind-aware channel wiring (shm OR zenoh) ─────────────────────────────────
- * For zenoh the SERVER and CLIENT configs are identical (both keyed views); shm
- * distinguishes create/attach. */
-void fss_chan_server_cfg(int zenoh, int rt, const char *name,
-                         const char *role, const char *zrv, char *out, size_t n)
+ * create-vs-attach and round-trip-vs-one-way are now channel() parameters
+ * (owner, round_trip), not a config dialect.  What remains kind-specific is the
+ * SESSION config a transport is create()d with: shm has none (the medium is
+ * provisioned per-channel); zenoh needs the process rendezvous (its role +
+ * endpoint) to open the shared session.  The channel NAME + shape then go to
+ * channel(). */
+void fss_chan_session_cfg(int zenoh, const char *role, const char *zrv, char *out, size_t n)
 {
-    if (!zenoh) snprintf(out, n, "%s:%s", rt ? "create-rr" : "create", name);
-    else        snprintf(out, n, "key=%s;%s%s=%s", name, rt ? "" : "pubsub;", role, zrv);
+    if (!zenoh || !role || !zrv) { if (n) out[0] = '\0'; return; }
+    snprintf(out, n, "%s=%s", role, zrv);   /* e.g. "listen=tcp/..." / "connect=tcp/..." */
 }
-void fss_chan_client_cfg(int zenoh, int rt, const char *name,
-                         const char *role, const char *zrv, char *out, size_t n)
+
+/* Open a named channel on a transport, retrying briefly for an attacher
+ * (owner = 0) whose owner has not yet provisioned the medium.  An owner
+ * (owner = 1) creates it up front, so a single try suffices. */
+fss_channel_t *fss_chan_open_retry(fss_transport_t *t, const char *name, int rt, int owner)
 {
-    if (!zenoh) snprintf(out, n, "%s:%s", rt ? "attach-rr" : "attach", name);
-    else        snprintf(out, n, "key=%s;%s%s=%s", name, rt ? "" : "pubsub;", role, zrv);
-}
-void fss_chan_bind_loc(int zenoh, const char *name, const char *ep, char *out, size_t n)
-{
-    if (!zenoh) snprintf(out, n, "%s/%s", name, ep);
-    else        snprintf(out, n, "%s", name);
+    if (!t || !t->channel) return NULL;
+    fss_channel_t *ch = t->channel(t->self, name, rt, owner, NULL, 0);
+    if (ch || owner) return ch;
+    for (int i = 0; i < 400 && !ch; i++) { fss_msleep(5); ch = t->channel(t->self, name, rt, owner, NULL, 0); }
+    return ch;
 }
 
 /* ── orchestrator taps (NOT artefact endpoints) ─────────────────────────────── */
@@ -198,4 +203,31 @@ int fss_ctrl_send(fss_endpoint_t *cep, fss_ctrl_instr *in)
     c.meta_ptr = (void *)FSS_CONTROL_META; c.meta_size = FSS_CONTROL_META_LEN;
     if (cep->send(cep->send_ctx, &c) != FSS_SEND_OK) return -1;
     return (int)in->status;
+}
+
+/* Stateful topology RESPONDER (R11 pull): the orchestrator owns the control
+ * channel and installs this as its TARGET sink, with `self` = the calling
+ * agent's whole build+wire plan (a JSON step array).  The agent CALLS BACK with
+ * an empty control::plan request; this writes the plan into the PlanJson slot +
+ * Status=Ok, returned over the round-trip.  Per-agent 1:1 control channel, so the
+ * channel identifies the asker — no self-id needed.  (Topology only; lifecycle
+ * such as stop rides a SEPARATE sim-control channel, never this one.) */
+int fss_plan_responder(void *self, fss_carrier_t *c)
+{
+    const char *plan = (const char *)self;
+    if (!c || !c->data_ptr || !c->meta_ptr || !plan) return FSS_SEND_NO_RECEIVER;
+    uint32_t pj_off, pj_size, st_off, st_size;
+    if (!fss_meta_find(c->meta_ptr, c->meta_size, "control::PlanJson", &pj_off, &pj_size))
+        return FSS_SEND_NO_RECEIVER;
+    if (pj_size == 0 || (size_t)pj_off + pj_size > c->data_size) return FSS_SEND_NO_RECEIVER;
+    uint8_t *base = (uint8_t *)c->data_ptr;
+    size_t len = strlen(plan);
+    if (len >= pj_size) len = pj_size - 1;
+    memset(base + pj_off, 0, pj_size);
+    memcpy(base + pj_off, plan, len);
+    if (fss_meta_find(c->meta_ptr, c->meta_size, "control::Status", &st_off, &st_size)
+        && st_size >= sizeof(uint32_t) && (size_t)st_off + st_size <= c->data_size) {
+        uint32_t ok = 0; memcpy(base + st_off, &ok, sizeof(ok));
+    }
+    return FSS_SEND_OK;
 }

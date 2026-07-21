@@ -10,7 +10,7 @@
  * fss/c/wire.h — generic carrier serializer for cross-address-space transports.
  *
  * An in-process carrier's data region may contain `fss:local-ptr` fields: 8
- * bytes holding a pointer to bytes OUTSIDE the region (e.g. txn::Data → the TLM
+ * bytes holding a pointer to bytes OUTSIDE the region (e.g. bus::Data → the TLM
  * payload), with the pointed-to length given by a companion field named in the
  * meta's `attrs.length_at` (docs/spec/02-encodings.md §"In-process pointer
  * inlining").  Such a carrier cannot cross a process/host boundary as-is — the
@@ -33,7 +33,7 @@
  *   then, for each fss:local-ptr field IN META ORDER:
  *     [u32 inlined_len][inlined bytes ...]
  * The region's own pointer bytes are carried verbatim but ignored on decode
- * (overwritten with valid local pointers); the length fields (txn::Length etc.)
+ * (overwritten with valid local pointers); the length fields (bus::Length etc.)
  * live in the region and survive the round-trip unchanged.
  */
 #ifndef FSS_C_WIRE_H

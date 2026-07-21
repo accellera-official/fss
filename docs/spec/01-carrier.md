@@ -39,7 +39,7 @@ a **data-field entry**.  Such an entry MUST contain:
 
 | key            | CBOR type | meaning                                                                            |
 |----------------|-----------|------------------------------------------------------------------------------------|
-| `qname`        | tstr      | Atom identifier (e.g. `"txn::Locator"`).  See [03-atoms.md](03-atoms.md).       |
+| `qname`        | tstr      | Atom identifier (e.g. `"bus::Locator"`).  See [03-atoms.md](03-atoms.md).       |
 | `version`      | uint      | Atom version (per its registration).                                               |
 | `wire`         | tstr      | CDDL type fragment from the flat-layout profile in [02-encodings.md](02-encodings.md) (e.g. `"uint .size 8"`, `"bstr"`). |
 | `byte_offset`  | uint      | Offset within the data region where this atom's bytes begin.                       |
@@ -160,12 +160,11 @@ An **endpoint** (see [05-abi-conventions.md](05-abi-conventions.md))
 is a `{self, receive, send, send_ctx}` quad.  `receive` is the inbound
 delivery callback, installed by the artefact that owns the endpoint.
 `send` / `send_ctx` are the outbound channel, installed by the transport
-at `bind` time.
+at `attach` time (as an initiator).
 
-A transport's `bind(local, peer_locator)` resolves the peer locator
-ONCE and installs the outbound channel on `local` — `local->send` and
-`local->send_ctx`.  The peer is named at bind-time, never per-send.
-For an in-process 1:1 bind this is the identity wiring
+A transport's `attach(ch, local, INITIATOR)` installs the outbound
+channel on `local` — `local->send` and `local->send_ctx`.
+For an in-process 1:1 channel this is the identity wiring
 `local->send = peer->receive; local->send_ctx = peer->self`, so the
 transport leaves the steady-state path entirely.
 
@@ -178,9 +177,9 @@ the same carrier returns to the sender with mutated bytes; for one-way
 protocols the sender does not observe the carrier after dispatch.  A
 `send` of `NULL` means the endpoint is unbound (`FSS_SEND_UNBOUND`).
 
-For occasional point-to-point traffic with no standing channel — e.g.
-lifecycle pings to the `fss/sim` standard endpoint — a transport also
-offers `send_to(peer_locator, carrier)`: a one-shot resolve-and-deliver
-that installs nothing.  There is no `transport->send` verb; bound-channel
-delivery is the installed callback, not a transport call.  See
+For occasional traffic with no standing attach — e.g. lifecycle pings to
+the `fss/sim` standard endpoint — a transport also offers
+`send_to(ch, carrier)`: a one-shot deliver-to-channel that installs
+nothing.  There is no `transport->send` verb; attached-channel delivery
+is the installed callback, not a transport call.  See
 [05-abi-conventions.md](05-abi-conventions.md) for the full ABI.

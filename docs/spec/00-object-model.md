@@ -40,22 +40,22 @@ carrier.  See [05-abi-conventions.md](05-abi-conventions.md) §Endpoint.
 
 ### Transport
 
-A **transport** connects endpoints and moves carriers between them.  Its
-two irreducible primitives are:
+A **transport** hosts channels and joins endpoints to them.  Its two
+irreducible primitives are:
 
-- **`get_endpoint`** — resolve a local handle by name.  The `socket()`
-  analog: allocates the thing carriers are delivered *to*.
-- **`bind`** — establish a channel from a local endpoint to a named
-  peer, resolving the peer locator **once**.  The `connect()` analog:
-  installs the outbound callback (`local->send` / `local->send_ctx`) on
-  the local endpoint.  Thereafter `local->send(local->send_ctx, carrier)`
-  delivers to the bound peer with no further addressing.
+- **`channel`** — create or find a named channel on the transport (the
+  unit of connection; a channel may be point-to-point or multipoint).
+- **`attach`** — join a local endpoint to a channel in a **role**.  As an
+  `INITIATOR` it installs the outbound callback (`local->send` /
+  `local->send_ctx`) on the local endpoint (the `connect()` analog);
+  thereafter `local->send(local->send_ctx, carrier)` delivers into the
+  channel with no further addressing.  As a `TARGET` it installs the
+  endpoint as the channel's receive sink (the `bind()`/`accept()` analog).
 
-There is no `transport->send` — delivery on a bound channel is the
-installed callback, not a transport call.  `send_to(peer_locator,
-carrier)` is the one-shot alternative: resolve + deliver without
-installing a standing channel, for occasional point-to-point traffic
-such as lifecycle pings.
+There is no `transport->send` — delivery on an attached channel is the
+installed callback, not a transport call.  `send_to(ch, carrier)` is the
+one-shot alternative: deliver to a channel without installing a standing
+attach, for occasional traffic such as lifecycle pings.
 
 A transport is itself a loadable plugin (`dlopen` / `dlsym` against
 `fss_transport_create` / `fss_transport_destroy`) so that in-process,
@@ -161,7 +161,7 @@ multiplicities build on that primitive:
   with an all-legs send.
 
 **RULE (normative): fan-out MUST NOT carry a write-back protocol** — one
-whose carrier has a `mutable_by:'target'` atom (e.g. `txn::Status`,
+whose carrier has a `mutable_by:'target'` atom (e.g. `bus::Status`,
 `config::Status`, `sim::Status`).  Each receiver would stamp its result
 into a distinct copy and there would be no single carrier to return.
 Write-back protocols are therefore round-trip (and MAY fan *in*), never

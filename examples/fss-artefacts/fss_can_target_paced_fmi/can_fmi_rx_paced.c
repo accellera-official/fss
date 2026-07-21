@@ -25,7 +25,11 @@
  * expected frame count it stops, sending an open_window (detach) to its peer,
  * cascading the federation stop.
  *
- *   "can_rx"   inbound — can::frame (flat: id u32@0, dlc u16@6, data[0]@8).
+ *   "can_rx"   inbound — a CAN frame from ANY framework's controller.  We do NOT
+ *              gate on carrier id: can_rx_receive META-RESOLVES bus::Locator/
+ *              Length/Data by qname from the carrier's OWN meta (R12), so the
+ *              SystemC (sccan::frame), FMI (fmican::frame), Rust (rustcan::frame)
+ *              or Python (pycan::frame) controller all interoperate with no bridge.
  *   "fss/time" — the timing-peer port (the windowed clock).
  *   "fss/sim"  upward readiness wave; starts clock when gate opens (sink: on Bound)
  *
@@ -39,7 +43,6 @@
 #include "fss/carrier.h"
 #include "fss/endpoint.h"
 #include "fss/transport_abi.h"
-#include "fss/known_carriers/can_id.h"
 #include "fss/c/meta.h"                  /* fss_meta_resolve — the walk primitive */
 #include "fss/core_protocols/config.h"   /* FSS_CONFIG_ID            */
 #include "fss/core_protocols/sim.h"      /* FSS_SIM_ID/META          */
@@ -80,7 +83,9 @@
 /* time::window carrier id/meta come from the generated fss/core_protocols/
  * time_sync.h (FSS_TIME_ID / FSS_TIME_META), included above. */
 
-typedef struct { uint8_t bytes[16]; } can_frame_t;
+/* A frame normalised out of whatever carrier arrived (parsed by meta-resolve in
+ * can_rx_receive), so the FMU-driving clock thread reads uniform fields. */
+typedef struct { uint32_t id; uint16_t dlc; uint8_t payload[8]; } can_frame_t;
 
 typedef struct {
     fss_fmi_t      *fmi;
@@ -243,16 +248,15 @@ static void try_start(node_t *n)
     if (spawn) pthread_create(&n->clock_thread, NULL, clock_thread, n);
 }
 
-/* Deliver one queued can::frame to the FMU and step by dt (event mode). */
+/* Deliver one queued frame to the FMU and step by dt (event mode). */
 static void fmu_deliver_and_step(node_t *n, const can_frame_t *f, double t, double dt)
 {
-    uint32_t id;  memcpy(&id,  f->bytes + 0, 4);
-    uint16_t dlc; memcpy(&dlc, f->bytes + 6, 2);
-    if (dlc > 8) dlc = 8;
+    uint32_t id  = f->id;
+    uint16_t dlc = f->dlc > 8 ? 8 : f->dlc;
     uint8_t op_buf[OP_BUF_SIZE];
     fmi3LsBusUtilBufferInfo info;
     FMI3_LS_BUS_BUFFER_INFO_INIT(&info, op_buf, OP_BUF_SIZE);
-    FMI3_LS_BUS_CAN_CREATE_OP_CAN_TRANSMIT(&info, id, /*ide=*/0, /*rtr=*/0, dlc, f->bytes + 8);
+    FMI3_LS_BUS_CAN_CREATE_OP_CAN_TRANSMIT(&info, id, /*ide=*/0, /*rtr=*/0, dlc, f->payload);
     if (!info.status) { fss_fmi_step(n->fmi, t, dt); return; }
     size_t op_len = (size_t)FMI3_LS_BUS_BUFFER_LENGTH(&info);
     fss_fmi_enter_event(n->fmi);
@@ -401,27 +405,63 @@ static int sim_receive(void *self, fss_carrier_t *c)
     return FSS_SEND_OK;
 }
 
-/* Inbound can::frame: queue it + count (no FMU touch); stop the clock at EXPECT. */
+/* Is the carrier's bus::Data carried INLINE (layout "") rather than by pointer?
+ * Every hop2 CAN frame carries ≤8 inline bytes, but read it from the meta so the
+ * device never assumes a layout. */
+static int data_is_inline(const void *meta, uint64_t meta_size)
+{
+    int cnt = fss_meta_field_count(meta, meta_size);
+    for (int i = 0; i < cnt; ++i) {
+        fss_meta_field_t f;
+        if (!fss_meta_field_at(meta, meta_size, i, &f)) break;
+        if (strcmp(f.qname, "bus::Data") == 0) return f.layout[0] == '\0';
+    }
+    return 1;   /* default for a CAN frame: inline */
+}
+
+/* Inbound CAN frame from ANY controller: META-RESOLVE bus::Locator/Length/Data by
+ * qname (no id gate), normalise into a can_frame_t, queue + count.  Stop the clock
+ * at EXPECT.  Accepts sccan/fmican/rustcan/pycan frames — distinct layouts, one
+ * consumer. */
 static int can_rx_receive(void *self, fss_carrier_t *c)
 {
     node_t *n = (node_t *)self;
-    if (!c || c->id != FSS_CAN_ID || !c->data_ptr || c->data_size < 16)
-        return FSS_SEND_NO_RECEIVER;
-    const uint8_t *b = (const uint8_t *)c->data_ptr;
-    int stop_now = 0;
+    if (!c || !c->data_ptr || !c->meta_ptr) return FSS_SEND_NO_RECEIVER;
+
+    uint32_t o_loc, o_len, o_data, sz_loc, sz_len, sz;
+    if (!node_field(n, c, "bus::Locator", &o_loc,  &sz_loc) ||
+        !node_field(n, c, "bus::Length",  &o_len,  &sz_len) ||
+        !node_field(n, c, "bus::Data",    &o_data, &sz))
+        return FSS_SEND_NO_RECEIVER;   /* required field absent — reject */
+
+    const uint8_t *region = (const uint8_t *)c->data_ptr;
+    /* Locator/Length widths vary (u32 or u64): read the resolved width into
+     * zeroed scratch so both work. */
+    uint64_t locator = 0, len = 0;
+    memcpy(&locator, region + o_loc, sz_loc < 8 ? sz_loc : 8);
+    memcpy(&len,     region + o_len, sz_len < 8 ? sz_len : 8);
+    uint16_t dlc = len <= 8 ? (uint16_t)len : 8;
+
+    const uint8_t *payload;
+    if (data_is_inline(c->meta_ptr, c->meta_size)) payload = region + o_data;
+    else                                           memcpy(&payload, region + o_data, sizeof(payload));
+
     pthread_mutex_lock(&n->mu);
-    memcpy(&n->last_id, b + 0, 4);
-    n->last_b0 = b[8];
+    n->last_id = (uint32_t)locator;
+    n->last_b0 = (payload && dlc) ? payload[0] : 0;
     n->rx++;
     if (n->q_len < QUEUE_CAP) {
-        memcpy(n->q[n->q_tail].bytes, b, 16);
+        can_frame_t *slot = &n->q[n->q_tail];
+        slot->id  = (uint32_t)locator;
+        slot->dlc = dlc;
+        memset(slot->payload, 0, 8);
+        if (payload && dlc) memcpy(slot->payload, payload, dlc);
         n->q_tail = (n->q_tail + 1) % QUEUE_CAP;
         n->q_len++;
     }
-    if (n->rx >= n->expect_frames) { n->ts_stop = 1; stop_now = 1; }
+    if (n->rx >= n->expect_frames) n->ts_stop = 1;
     pthread_cond_broadcast(&n->cv);
     pthread_mutex_unlock(&n->mu);
-    (void)stop_now;
     return FSS_SEND_OK;
 }
 

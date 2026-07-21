@@ -1,4 +1,4 @@
-# txn:: — Transactional-interaction atoms
+# bus:: — Transactional-interaction atoms
 
 Atom family for the transactional pattern: **locator + operation +
 payload + result**.  A request names a target, says what to do, may
@@ -24,23 +24,23 @@ width-agnostic — the composition fixes the width.
 
 | Atom                          | Version | wire           | default_encoding / notes                                                                 | mutable_by | read_by   | phase    |
 |-------------------------------|---------|----------------|------------------------------------------------------------------------------------------|------------|-----------|----------|
-| [`txn::Locator`](Locator.libsonnet)               | 1 | `uint`         | Target locator — memory address (TLM) or bus message id (CAN).  Width per-carrier.       | initiator  | target    | request  |
-| [`txn::Operation`](Operation.libsonnet)           | 1 | `uint`         | `Read=0, Write=1, Ignore=2` (default).  A composition MAY override (CAN: `Write=0,Read=1`). | initiator  | target    | request  |
-| [`txn::Length`](Length.libsonnet)                 | 1 | `uint`         | Number of bytes in `txn::Data`.  Width per-carrier.                                       | initiator  | target    | request  |
-| [`txn::Data`](Data.libsonnet)                     | 1 | `bstr`         | Payload bytes; size given by `txn::Length`.  In-process MAY override layout to `fss:local-ptr`. | either     | both      | both     |
-| [`txn::Status`](Status.libsonnet)                 | 1 | `int`          | TLM-2.0 `tlm_response_status`: `Ok=1, Incomplete=0, GenericError=-1 … ByteEnableError=-5`. | target     | initiator | response |
-| [`txn::StreamingWidth`](StreamingWidth.libsonnet) | 1 | `uint .size 4` | TLM-2.0 streaming width; bytes after which the address wraps.                            | initiator  | target    | request  |
-| [`txn::ByteEnable`](ByteEnable.libsonnet)         | 1 | `bstr`         | Byte-enable mask, one byte per data byte; length in `txn::ByteEnableLength`.             | initiator  | target    | request  |
-| [`txn::ByteEnableLength`](ByteEnableLength.libsonnet) | 1 | `uint .size 4` | Number of bytes in `txn::ByteEnable`; 0 means no mask.                                   | initiator  | target    | request  |
-| [`txn::DmiAllowed`](DmiAllowed.libsonnet)         | 1 | `bool`         | Target grants direct-memory-interface access; degrades to false off-machine.            | target     | initiator | response |
+| [`bus::Locator`](Locator.libsonnet)               | 1 | `uint`         | Target locator — memory address (TLM) or bus message id (CAN).  Width per-carrier.       | initiator  | target    | request  |
+| [`bus::Operation`](Operation.libsonnet)           | 1 | `uint`         | `Read=0, Write=1, Ignore=2` (default).  A composition MAY override (CAN: `Write=0,Read=1`). | initiator  | target    | request  |
+| [`bus::Length`](Length.libsonnet)                 | 1 | `uint`         | Number of bytes in `bus::Data`.  Width per-carrier.                                       | initiator  | target    | request  |
+| [`bus::Data`](Data.libsonnet)                     | 1 | `bstr`         | Payload bytes; size given by `bus::Length`.  In-process MAY override layout to `fss:local-ptr`. | either     | both      | both     |
+| [`bus::Status`](Status.libsonnet)                 | 1 | `int`          | TLM-2.0 `tlm_response_status`: `Ok=1, Incomplete=0, GenericError=-1 … ByteEnableError=-5`. | target     | initiator | response |
+| [`bus::StreamingWidth`](StreamingWidth.libsonnet) | 1 | `uint .size 4` | TLM-2.0 streaming width; bytes after which the address wraps.                            | initiator  | target    | request  |
+| [`bus::ByteEnable`](ByteEnable.libsonnet)         | 1 | `bstr`         | Byte-enable mask, one byte per data byte; length in `bus::ByteEnableLength`.             | initiator  | target    | request  |
+| [`bus::ByteEnableLength`](ByteEnableLength.libsonnet) | 1 | `uint .size 4` | Number of bytes in `bus::ByteEnable`; 0 means no mask.                                   | initiator  | target    | request  |
+| [`bus::DmiAllowed`](DmiAllowed.libsonnet)         | 1 | `bool`         | Target grants direct-memory-interface access; degrades to false off-machine.            | target     | initiator | response |
 
 ## Semantics
 
-- `txn::Operation` Read (`= 0` by default): target fetches `txn::Length`
-  bytes starting at `txn::Locator` and writes them into `txn::Data`.
-- `txn::Operation` Write (`= 1` by default): target stores the bytes from
-  `txn::Data` at `txn::Locator`.
-- `txn::Operation` Ignore (`= 2`): address-phase/no-op.
+- `bus::Operation` Read (`= 0` by default): target fetches `bus::Length`
+  bytes starting at `bus::Locator` and writes them into `bus::Data`.
+- `bus::Operation` Write (`= 1` by default): target stores the bytes from
+  `bus::Data` at `bus::Locator`.
+- `bus::Operation` Ignore (`= 2`): address-phase/no-op.
 - The wire value for an operation is the carrier's *effective* encoding
   (`default_encoding`, or a composition `encoding:` override), recorded in
   the meta — so a CAN frame mapping `rtr` to `Write=0,Read=1` stays
@@ -60,9 +60,9 @@ principle).
 
 Anticipated additions, defined when concrete consumers require them:
 
-- `txn::Burst` — burst-length and burst-type for AXI-style protocols.
-- `txn::Snoop` — coherency hints.
+- `bus::Burst` — burst-length and burst-type for AXI-style protocols.
+- `bus::Snoop` — coherency hints.
 
-The right boundary between shared `txn::` atoms and protocol-specific
+The right boundary between shared `bus::` atoms and protocol-specific
 vocabularies will firm up as more protocols are composed — specialise
 when a real protocol needs it, not before.

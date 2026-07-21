@@ -90,11 +90,11 @@ Bring your own data structure
 </div>
 
 <div class="callout" style="margin: 0.4em 0">
-<strong>endpoint</strong> — <code>{self, receive, send, send_ctx}</code>.  A symmetric handle owned by an artefact.  <code>receive</code> is installed by the artefact; <code>send</code>/<code>send_ctx</code> are installed by <code>bind</code>.
+<strong>endpoint</strong> — <code>{self, receive, send, send_ctx}</code>.  A symmetric handle owned by an artefact.  <code>receive</code> is installed by the artefact; <code>send</code>/<code>send_ctx</code> are installed by <code>attach</code> (as an initiator).
 </div>
 
 <div class="callout amber" style="margin: 0.4em 0">
-<strong>transport</strong> — a loadable plugin (<code>dlopen</code>).  Resolves endpoints by name and installs <code>send</code>/<code>send_ctx</code> so delivery is a direct callback — transport off the hot path.
+<strong>transport</strong> — a loadable plugin (<code>dlopen</code>).  Hosts named channels; <code>attach</code> joins an endpoint in a role and installs <code>send</code>/<code>send_ctx</code> so delivery is a direct callback — transport off the hot path.
 </div>
 
 ---
@@ -131,7 +131,7 @@ After elaboration, on the hot path:<br/>
 &nbsp;&nbsp;&nbsp;&nbsp;...<br/>
 }</code>
 <br/><br/>
-That's it.  ~1.8 ns/call.
+That's it.  ~2 ns/call.
 </div>
 
 </div>
@@ -221,23 +221,23 @@ CDDL describes values, not byte layout (RFC 8610 §2.2.3).  The flat-layout prof
 <div class="cols wide-left" style="margin-top:0.3em">
 <div>
 
-**The data region** — the live `tlm_generic_payload` layout (see `known_carriers/tlm/transaction.jsonnet`): `core::TypeId` (the vtable marker) + shared `txn::` role atoms + inline fields:
+**The data region** — the live `tlm_generic_payload` layout (see `known_carriers/tlm/transaction.jsonnet`): `core::TypeId` (the vtable marker) + shared `bus::` role atoms + inline fields:
 
 ```jsonnet
 // TLM live layout — real tlm_generic_payload offsets (vtable at 0)
 { atom: core.TypeId,        byte_offset:  0, byte_size: 8 }  // vtable ptr; non_serializable
-{ atom: txn.Locator,        byte_offset:  8, byte_size: 8 }  // address
-{ atom: txn.Operation,      byte_offset: 16, byte_size: 4 }  // Read=0, Write=1
-{ atom: txn.Data,           byte_offset: 24,
+{ atom: bus.Locator,        byte_offset:  8, byte_size: 8 }  // address
+{ atom: bus.Operation,      byte_offset: 16, byte_size: 4 }  // Read=0, Write=1
+{ atom: bus.Data,           byte_offset: 24,
   layout: 'fss:local-ptr',
-  attrs:  { length_at: 'txn::Length' } }      // in-process pointer
-{ atom: txn.Length,         byte_offset: 32, byte_size: 4 }
-{ atom: txn.Status,         byte_offset: 36, byte_size: 4 }  // target writes
-{ atom: txn.DmiAllowed,     byte_offset: 40 }
-{ atom: txn.ByteEnable,     byte_offset: 48, layout: 'fss:local-ptr',
-  attrs:  { length_at: 'txn::ByteEnableLength' } }
-{ atom: txn.ByteEnableLength, byte_offset: 56 }
-{ atom: txn.StreamingWidth, byte_offset: 60 }
+  attrs:  { length_at: 'bus::Length' } }      // in-process pointer
+{ atom: bus.Length,         byte_offset: 32, byte_size: 4 }
+{ atom: bus.Status,         byte_offset: 36, byte_size: 4 }  // target writes
+{ atom: bus.DmiAllowed,     byte_offset: 40 }
+{ atom: bus.ByteEnable,     byte_offset: 48, layout: 'fss:local-ptr',
+  attrs:  { length_at: 'bus::ByteEnableLength' } }
+{ atom: bus.ByteEnableLength, byte_offset: 56 }
+{ atom: bus.StreamingWidth, byte_offset: 60 }
 { atom: { qname: 'tlm::GpOption', ... }, byte_offset: 64, byte_size: 4 } // inline
 { atom: core.Extensions }                    // sub-meta: no data bytes
 ```
@@ -257,7 +257,7 @@ The Jsonnet composition is <strong>never transmitted</strong> — it's the contr
 </div>
 
 <div class="callout purple" style="font-size:0.85em">
-<strong>Local vs serialisable.</strong>  <code>txn::Data</code> with layout <code>fss:local-ptr</code> is a pointer in-process (zero-copy).  A wire transport inlines those bytes and drops the layout — the wire form is a plain <code>bstr</code>.  Same atom, two regimes.
+<strong>Local vs serialisable.</strong>  <code>bus::Data</code> with layout <code>fss:local-ptr</code> is a pointer in-process (zero-copy).  A wire transport inlines those bytes and drops the layout — the wire form is a plain <code>bstr</code>.  Same atom, two regimes.
 </div>
 
 </div>
@@ -335,10 +335,10 @@ Artefact A                  Artefact B
 └─────────────────┘         └─────────────────┘
          ▲                           ▲
          └────────── transport ──────┘
-                  (bind installs send/send_ctx)
+              (attach INITIATOR installs send/send_ctx)
 ```
 
-`bind(local, peer_locator)` resolves the peer ONCE and installs `local->send`/`send_ctx`.  Delivery: `ep->send(ep->send_ctx, carrier)`.
+`attach(ch, local, INITIATOR)` installs `local->send`/`send_ctx` on a channel.  Delivery: `ep->send(ep->send_ctx, carrier)`.
 
 </div>
 </div>
@@ -351,22 +351,23 @@ The transport vtable collapses the N×M matrix between language bindings and tra
 
 ```c
 /* fss/transport_abi.h — normative for binary-loader (dlopen) transports */
+typedef enum { FSS_ROLE_INITIATOR = 0, FSS_ROLE_TARGET = 1 } fss_role;
+typedef struct fss_channel fss_channel_t;   /* opaque, transport-private */
+
 struct fss_transport {
     void *self;
-    fss_node_t     *(*open)        (void *self, const char *name);
-    void            (*close)       (void *self, fss_node_t *node);
-    fss_endpoint_t *(*get_endpoint)(void *self, fss_node_t *node,
-                                    const char *endpoint_name);
-    /* bind: resolve peer_locator ONCE; install local->send/send_ctx */
-    int             (*bind)        (void *self, fss_endpoint_t *local,
-                                    const char *peer_locator);
-    /* set_sink: inbound dual of bind; adopt a live local endpoint
-       as the receive sink (cross-process MUST; in-proc leaves NULL) */
-    void            (*set_sink)    (void *self, fss_endpoint_t *local);
-    /* send_to: one-shot resolve+deliver; no standing channel */
-    int             (*send_to)     (void *self, const char *peer_locator,
-                                    fss_carrier_t *carrier);
-    /* NO transport->send: delivery is ep->send(ep->send_ctx, carrier) */
+    /* channel: create/find a named channel; round_trip picks write-back shape,
+       owner=1 creates the 1:1 medium / owner=0 attaches (retry until up) */
+    fss_channel_t  *(*channel) (void *self, const char *name, int round_trip,
+                                int owner, const uint64_t *carrier_hints, size_t n);
+    /* attach: join local to a channel in a role.  INITIATOR installs
+       local->send/send_ctx; TARGET installs local as the receive sink. */
+    int             (*attach)  (void *self, fss_channel_t *ch,
+                                fss_endpoint_t *local, fss_role role);
+    /* send_to: one-shot deliver to a channel; no standing attach */
+    int             (*send_to) (void *self, fss_channel_t *ch, fss_carrier_t *carrier);
+    /* NO transport->send: delivery is ep->send(ep->send_ctx, carrier).
+       Node construction is the placement facility's job, not the transport's. */
 };
 ```
 
@@ -375,7 +376,7 @@ struct fss_transport {
 </div>
 
 <div class="callout" style="margin-top:0.4em">
-<strong>Standard vtable, opaque config — the residual seam.</strong>  The agent already <code>dlopen</code>s a transport it never linked and drives it through this vtable alone.  Still <em>not</em> standard: the <code>create()</code>/<code>bind</code> config-string grammar (<code>"create-rr:&lt;name&gt;"</code> shm vs <code>"key=…;role=…"</code> zenoh) is a per-transport dialect the caller must know.  Direction: promote the structural selectors (transport, endpoint, peer, role) to <strong>atoms</strong>, keep a free-form JSON tail for medium-specific setup — the shape the breadcrumb already has.
+<strong>Standard vtable, opaque config — the residual seam.</strong>  The agent already <code>dlopen</code>s a transport it never linked and drives it through this vtable alone.  Still <em>not</em> standard: the <code>create()</code> session config-string grammar (empty for shm vs <code>"connect=…"</code> zenoh) is a per-transport dialect the caller must know.  Direction: promote the structural selectors (transport, channel, role) to <strong>atoms</strong>, keep a free-form JSON tail for medium-specific setup — the shape the breadcrumb already has.
 </div>
 
 ---
@@ -426,7 +427,7 @@ Three-tier layering: **field types (CDDL) → atoms → protocols** — split in
   </div>
   <div class="layer layer-standard">
     <strong>Atoms</strong> <em style="color:#94a3b8">(logical layer)</em> — named, versioned semantic roles + meaning vocabulary<br/>
-    <small>registry under <code>atoms/</code>; six namespaces: <code>core::</code> <code>txn::</code> <code>config::</code> <code>sim::</code> <code>time::</code> <code>control::</code> — <code>core::</code> holds cross-cutting Extensions (the sub-meta marker); e.g. <code>txn::Operation</code> = Read/Write/Ignore meaning, width-agnostic; <code>control::Transport</code> = the per-edge transport name</small>
+    <small>registry under <code>atoms/</code>; six namespaces: <code>core::</code> <code>bus::</code> <code>config::</code> <code>sim::</code> <code>time::</code> <code>control::</code> — <code>core::</code> holds cross-cutting Extensions (the sub-meta marker); e.g. <code>bus::Operation</code> = Read/Write/Ignore meaning, width-agnostic; <code>control::Transport</code> = the per-edge transport name</small>
   </div>
   <div class="layer layer-transport">
     <strong>Field types (CDDL profile)</strong> — mechanical byte interpretation<br/>
@@ -439,7 +440,7 @@ Three-tier layering: **field types (CDDL) → atoms → protocols** — split in
 ```jsonnet
 // Each atom is a Jsonnet object literal in atoms/<namespace>/<Name>.libsonnet
 {
-  qname:            '<namespace>::<Name>',   // e.g. "txn::Locator"
+  qname:            '<namespace>::<Name>',   // e.g. "bus::Locator"
   version:          1,                        // bumped on incompatible change
   wire:             '<CDDL fragment>',         // e.g. 'uint', 'uint .size 8', 'bstr'
   description:      '<prose>',
@@ -466,13 +467,13 @@ A **protocol** is an ordered atom composition with a **magic id** (the canonical
 **Excerpt from `known_carriers/tlm/transaction.jsonnet`** (the live TLM-2.0 GP layout):
 
 ```jsonnet
-// TLM carrier — core::TypeId marker + shared txn:: role atoms + inline fields
+// TLM carrier — core::TypeId marker + shared bus:: role atoms + inline fields
 { atom: core.TypeId,    byte_offset:  0, byte_size: 8 },  // vtable ptr → zero-copy fast path
-{ atom: txn.Locator,    byte_offset:  8, byte_size: 8 },  // mutable_by/read_by from atom
-{ atom: txn.Operation,  byte_offset: 16, byte_size: 4 },  // default_encoding: Read=0,Write=1
-{ atom: txn.Data,       byte_offset: 24, layout: 'fss:local-ptr', attrs: { length_at: 'txn::Length' } },
-{ atom: txn.Length,     byte_offset: 32, byte_size: 4 },
-{ atom: txn.Status,     byte_offset: 36, byte_size: 4 },  // target writes; initiator reads
+{ atom: bus.Locator,    byte_offset:  8, byte_size: 8 },  // mutable_by/read_by from atom
+{ atom: bus.Operation,  byte_offset: 16, byte_size: 4 },  // default_encoding: Read=0,Write=1
+{ atom: bus.Data,       byte_offset: 24, layout: 'fss:local-ptr', attrs: { length_at: 'bus::Length' } },
+{ atom: bus.Length,     byte_offset: 32, byte_size: 4 },
+{ atom: bus.Status,     byte_offset: 36, byte_size: 4 },  // target writes; initiator reads
 // ... DmiAllowed, ByteEnable, ByteEnableLength, StreamingWidth, tlm::GpOption (inline)
 { atom: core.Extensions },  // sub-meta extension hook (id-stable; no data bytes)
 ```
@@ -640,7 +641,7 @@ No hand-written struct and no hand-written accessor header.  `fss_compile.py --e
 **Generated header** (from `known_carriers/tlm/transaction.jsonnet`):
 ```c
 /* fss/known_carriers/tlm_id.h — generated; do not edit */
-#define FSS_TLM_ID  UINT64_C(0x2d78b3549c3da10d)
+#define FSS_TLM_ID  UINT64_C(0xb22e5166992195b9)
 extern const uint8_t FSS_TLM_META[];
 extern const uint32_t FSS_TLM_META_SIZE;
 ```
@@ -662,7 +663,7 @@ if (c->id == FSS_TLM_ID) {
 ```c
 /* resolve qname → byte_offset from c->meta_ptr;
  * cache result keyed by (id, qname) */
-off = resolve(c, "txn::Locator");  // cached after first call
+off = resolve(c, "bus::Locator");  // cached after first call
 ```
 
 <div class="callout amber" style="margin-top:0.4em; font-size:0.85em">
@@ -746,7 +747,7 @@ Protocol handlers compiled against a known carrier.  Offsets derived from the Js
 Unrecognised id: resolve needed fields by qname from the meta, cache by `(id, qname)`.
 
 ```c
-off = resolve(c, "txn::Locator"); // cached
+off = resolve(c, "bus::Locator"); // cached
 ```
 
 Protocol-independent: **one library per language**, not per protocol.  Every conforming consumer MUST implement this.  Unknown id with no resolvable required field → MUST reject.
@@ -879,18 +880,35 @@ M-series Apple silicon · RelWithDebInfo · medians of 10 runs · target work: b
 
 ## Transport overhead
 
-| Transport | ns/call | M calls/s | Notes |
-|-----------|--------:|----------:|-------|
-| **In-proc** (endpoint-bound) | **2.6** | **380** | one indirect call past L1 |
-| **SystemC TLM-2.0**, native bind — no FSS | **3.3** | **300** | TLM-2.0 socket dispatch chain |
-| **SystemC TLM-2.0**, FSS-orchestrated | **3.4** | **295** | FSS not in data path after elaboration |
-| **SystemC + FSS wrapper** → bound endpoint | **5.7** | **175** | TLM-2.0 + gp↔carrier translation |
-| **FMI 3.0**, native | **5.0** | **200** | FMI itself costs ~5 ns |
-| **FMI 3.0** + FSS-wrapped | **30** | **33** | layout cached on both sides; compact wire |
-| **SystemC → FMI → plugin** | **56** | **18** | ~5 ns SC + ~30 ns FSS-FMI + translation |
+The cost that matters is the **per-hop carrier hand-off**, and it is small (16 B carrier, `transport_bench`):
+
+| Path | ns/send | M send/s |
+|------|--------:|---------:|
+| **In-proc** (`send = peer->receive`, live fast path) | **2.2** | **450** |
+| **Shared memory**, cross-process (semaphore doorbell) | **685** | **1.5** |
 
 <div class="callout green" style="margin-top:0.5em">
-<strong>FSS-wrapped FMI is +25 ns over native FMI</strong> — the cost of wire serialisation.  After the first call, the layout is cached on both sides; no allocation in the hot path.
+<strong>In-proc interop is a function-pointer call</strong> — 2.2 ns, within noise of a raw struct; on the fast path (id match → cast) zero data-path overhead.  A meta-resolving receiver pays one cached-offset lookup per field, a few ns.  Cost appears only at a real boundary (shm ~685 ns, doorbell-bound; the 16 B copy is ~4 ns).
+</div>
+
+<div class="callout amber" style="margin-top:0.5em">
+<strong>Whole-federation throughput is a <em>separate</em> matter — not an FSS cost.</strong>  End-to-end rate is set by the simulators and the time-sync protocol: every node advances on its own clock thread and the federation steps in lockstep windows, so per frame it is a handful of cross-thread wake-ups (tens of µs), the same whether neighbours share a language or not.  The full example runs end-to-end in all 576 configs at order tens of thousands of frames/s in-proc — an existence result, not an FSS benchmark.
+</div>
+
+---
+
+## Combining models is the payoff
+
+An artefact wraps a simulator and may build **several models** in it.  Same three CAN models, in-process, three arrangements (approximate — loaded laptop, read as orders of magnitude):
+
+| Same 3 models, one process | µs/txn | vs native |
+|----------------------------|-------:|----------:|
+| Native SystemC, TLM binds (**no FSS**) | **~2** | 1× |
+| One artefact, one kernel (combined, internal FSS edges) | **~7** | ~4× |
+| Three artefacts, three kernels (federated) | **~70** | ~35× |
+
+<div class="callout green" style="margin-top:0.5em">
+Federating across kernels costs the cross-thread doorbell + windowed time-sync on every hop (~70 µs).  <strong>Combining models in one kernel removes both</strong> (one clock; same-thread fast path = direct <code>b_transport</code>) — roughly an order of magnitude cheaper.  Not <em>free</em> vs native TLM (~3–4×: each frame still crosses ~3 real carrier hand-offs, and a foreign frame is materialised into a payload) — but interoperability stays within a small factor of native.  <strong>You pay for federation only when you actually federate.</strong>
 </div>
 
 ---
@@ -899,16 +917,16 @@ M-series Apple silicon · RelWithDebInfo · medians of 10 runs · target work: b
 
 <div class="row" style="justify-content:center; flex-wrap:wrap; gap:1.4em; margin: 1.6em 0 0.8em">
   <div class="kpi green" style="padding: 1.4em 1.8em">
-    <span class="num" style="font-size:2.4em">1.8 ns</span>
-    <span class="lbl" style="font-size:0.95em">hash-id match<br/>(one 64-bit compare)</span>
+    <span class="num" style="font-size:2.4em">2.2 ns</span>
+    <span class="lbl" style="font-size:0.95em">in-proc send<br/>(function-pointer call)</span>
   </div>
   <div class="kpi" style="padding: 1.4em 1.8em">
-    <span class="num" style="font-size:2.4em">2.5 ns</span>
-    <span class="lbl" style="font-size:0.95em">hash + cached<br/>field lookup</span>
+    <span class="num" style="font-size:2.4em">685 ns</span>
+    <span class="lbl" style="font-size:0.95em">cross-process send<br/>(shm, doorbell-bound)</span>
   </div>
   <div class="kpi green" style="padding: 1.4em 1.8em">
-    <span class="num" style="font-size:2.4em">295 M/s</span>
-    <span class="lbl" style="font-size:0.95em">SystemC FSS-orchestrated<br/>(FSS not in data path)</span>
+    <span class="num" style="font-size:2.4em">576/576</span>
+    <span class="lbl" style="font-size:0.95em">matrix cells green<br/>(4 langs × 3 transports)</span>
   </div>
 </div>
 
@@ -961,10 +979,10 @@ Refactor to display the model: done — 576-cell agent matrix green
 - ✅ Field-type profile — CDDL flat-layout (`docs/spec/02-encodings.md`)
 - ✅ Transport vtable + artefact ABI (normative for dlopen family)
 - ✅ Spec rewrite — 7 flat files (`docs/spec/01-carrier.md` … `06-conformance.md`)
-- ✅ Atom registry rebuild — 6 namespaces (`core::`, `txn::`, `config::`, `sim::`, `time::`, `control::`); width-agnostic role atoms (`txn::Locator`, `txn::Operation`, `txn::Length`)
+- ✅ Atom registry rebuild — 6 namespaces (`core::`, `bus::`, `config::`, `sim::`, `time::`, `control::`); width-agnostic role atoms (`bus::Locator`, `bus::Operation`, `bus::Length`)
 - ✅ TLM carrier — 10-field faithful TLM-2.0 GP (`known_carriers/tlm/transaction.jsonnet`)
-- ✅ CAN carrier — classic CAN frame reusing `txn::` roles + inline `can::Ide` (`known_carriers/can/frame.jsonnet`)
-- ✅ Endpoint ABI: unified `fss_carrier_fn`; `{self, receive, send, send_ctx}` (no `peer`); transport vtable: `open/close/get_endpoint/bind/set_sink/send_to` (no `transport->send`; `set_sink` = inbound dual of `bind`)
+- ✅ Framework-native CAN carriers — 8 in all (`known_carriers/canbus/`): each framework's own hop-1 register-write (`tlm::transaction` / `fmireg::write` / `rustreg::write` / `pyreg::write`) and hop-2 CAN frame (`sccan::frame` / `fmican::frame` / `rustcan::frame` / `pycan::frame`), all reusing `bus::` roles (+ inline `can::Ide`), distinct byte layouts, read by any receiver via meta — no bridge
+- ✅ Endpoint ABI: unified `fss_carrier_fn`; `{self, receive, send, send_ctx}` (no `peer`); transport vtable: `channel/attach/send_to` (no `transport->send`; `attach` takes a role: INITIATOR installs send, TARGET installs the sink)
 - ✅ Lifecycle as protocol: `sim::event` to the `fss/sim` standard endpoint (no `fss_start` ABI verb)
 
 **Implementation:**
@@ -979,7 +997,7 @@ Refactor to display the model: done — 576-cell agent matrix green
 
 **Working demo — the CAN platform matrix:**
 - ✅ Data-driven orchestrator engine (`runtime/orchestrator/engine.c`) + generic agents (`runtime/agent-core`); launcher injects a standard breadcrumb (`--fss-parent`) to select the control transport; standard `control::instr` carrier (FSS_CONTROL_ID/META) replaces the old private raw carrier
-- ✅ Full **576-cell** matrix green: init × ctrl × dev ∈ {SystemC, Rust, Python, FMI} × hop1 × hop2 ∈ {inproc, shm, zenoh}
+- ✅ Full **576-cell** matrix green: init × ctrl × dev ∈ {SystemC, Rust, Python, FMI} × hop1 × hop2 ∈ {inproc, shm, zenoh}. The initiator writes the controller's **registers** (hop 1); the controller builds a **CAN frame** (hop 2). Each framework emits its **own native carrier** on each hop it sends (8 distinct layouts), all `bus::`-composed, so every receiver reads any sender by resolving `bus::` qnames from the carrier's meta in its `receive` shim — **no bridge**, every one of the 576 cells interoperating from its native representation
 - ✅ Control transport bootstraps orchestrator↔agent via breadcrumb; per-edge data transport is then chosen **by name** over the control path (`control::Transport` → lazy `dlopen`) — all 3 transports (inproc/shm/zenoh) selectable per edge, e.g. shm on one hop and zenoh on another in one run
 - ✅ Reference `platform_host.c` oracle 256/256, untouched
 - ✅ Minimal path also intact: `load_probe` in-proc round-trip, RTLD_LOCAL kernel isolation

@@ -11,8 +11,8 @@ if(NOT TARGET fss-fmi)
     message(STATUS "examples/fss_can_initiator_paced_fmi: skipped — fss-fmi not built (languages/fmi)")
     return()
 endif()
-if(NOT FSS_TLM_ID_HEADER_AVAILABLE OR NOT TARGET fss-known-carrier-tlm)
-    message(STATUS "examples/fss_can_initiator_paced_fmi: skipped — TLM carrier header not generated")
+if(NOT TARGET fss-known-carrier-canbus)
+    message(STATUS "examples/fss_can_initiator_paced_fmi: skipped — canbus carrier headers not generated (FSS_FMIREG)")
     return()
 endif()
 if(NOT FSS_CONFIG_ID_HEADER_AVAILABLE OR NOT TARGET fss-config-id)
@@ -39,7 +39,7 @@ set_target_properties(fss_can_initiator_paced_fmi PROPERTIES
 target_include_directories(fss_can_initiator_paced_fmi PRIVATE ${FMI_LS_BUS_HEADERS_DIR})
 target_link_libraries(fss_can_initiator_paced_fmi PRIVATE
     fss-fmi
-    fss-known-carrier-tlm
+    fss-known-carrier-canbus
     fss-lang-c-meta
     fss-config-id
     fss-sim-id
@@ -48,4 +48,4 @@ target_link_libraries(fss_can_initiator_paced_fmi PRIVATE
     Threads::Threads)
 target_compile_definitions(fss_can_initiator_paced_fmi PRIVATE
     FSS_FMU_PATH="$<TARGET_FILE:can_initiator>")
-add_dependencies(fss_can_initiator_paced_fmi can_initiator fss-tlm-id-gen fss-config-id-gen fss-sim-id-gen fss-time-id-gen)
+add_dependencies(fss_can_initiator_paced_fmi can_initiator fss-canbus-id-gen fss-config-id-gen fss-sim-id-gen fss-time-id-gen)

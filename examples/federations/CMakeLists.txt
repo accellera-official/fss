@@ -9,6 +9,14 @@ else()
     message(STATUS "examples/federations/fss_inproc_multinode skipped — fss_inproc not built")
 endif()
 
+# R4 multipoint: one initiator fans out to N one-way targets over the routing
+# in-process transport (identity -> broadcast-shim), + round-trip arity refusal.
+if(TARGET fss_inproc)
+    add_subdirectory(fss_inproc_bus)
+else()
+    message(STATUS "examples/federations/fss_inproc_bus skipped — fss_inproc not built")
+endif()
+
 if(TARGET fss_shm AND TARGET fss-known-carrier-can)
     add_subdirectory(fss_shm_can)
 else()

@@ -57,7 +57,7 @@ extern "C" {
 /* ── transport plugin loading ───────────────────────────────────────────────
  * A transport is a plugin exporting the standard factory symbols; the runtime
  * resolves only those (never a per-transport symbol — the inbound sink is
- * installed through the vtable's set_sink slot). */
+ * installed through the vtable's attach(..., FSS_ROLE_TARGET) slot). */
 typedef fss_transport_t *(*fss_create_fn_t)(const char *);
 typedef void             (*fss_destroy_fn_t)(fss_transport_t *);
 
@@ -66,11 +66,12 @@ typedef struct { void *dl; fss_create_fn_t create; fss_destroy_fn_t destroy; } f
 int  fss_load_inproc(const char *plugin, fss_inproc_lib *lib);
 
 /* A cross-process CHANNEL transport (shm or zenoh): factory symbols only; the
- * receive sink is installed via t->set_sink. */
+ * receive sink is installed via t->attach(..., FSS_ROLE_TARGET). */
 typedef struct { void *dl; fss_create_fn_t create; fss_destroy_fn_t destroy; } fss_chan_lib;
 int  fss_load_channel(const char *plugin, fss_chan_lib *lib);
-/* Create a channel transport, retrying briefly against a peer that has not yet
- * created its end of the segment/session. */
+/* Create a channel transport (retrying briefly against a peer whose session is
+ * not yet up).  The channel medium itself is then provisioned by
+ * fss_chan_open_retry / t->channel(). */
 fss_transport_t *fss_chan_create_retry(fss_chan_lib *lib, const char *cfg);
 
 /* Resolve a transport NAME to libfss_<name><suffix> in `dir` (or the loader
@@ -80,16 +81,15 @@ void fss_transport_plugin_path(const char *dir, const char *name, char *out, siz
  * The single resolver a data edge and the control bootstrap both go through. */
 int  fss_load_channel_named(const char *dir, const char *name, fss_chan_lib *lib);
 
-/* ── kind-aware channel config / locator strings (shm OR zenoh) ──────────────
- * shm: named segment ("create[-rr]:name" / "attach[-rr]:name", bind "name/ep").
- * zenoh: a keyed view on the process's shared session (a config carrying the
- * key + the pubsub/round-trip shape + the process rendezvous role + endpoint;
- * bind locator is the bare key). */
-void fss_chan_server_cfg(int zenoh, int rt, const char *name,
-                         const char *role, const char *zrv, char *out, size_t n);
-void fss_chan_client_cfg(int zenoh, int rt, const char *name,
-                         const char *role, const char *zrv, char *out, size_t n);
-void fss_chan_bind_loc(int zenoh, const char *name, const char *ep, char *out, size_t n);
+/* ── kind-aware channel setup (shm OR zenoh) ────────────────────────────────
+ * create-vs-attach (owner) and round-trip-vs-one-way are channel() parameters,
+ * not a config dialect.  The only kind-specific create() input left is the
+ * SESSION config: empty for shm (per-channel medium), the process rendezvous
+ * (role + endpoint) for zenoh's shared session. */
+void fss_chan_session_cfg(int zenoh, const char *role, const char *zrv, char *out, size_t n);
+/* Open a named channel on a transport, retrying for an attacher (owner = 0)
+ * until the owner has provisioned the medium; a single try for an owner. */
+fss_channel_t *fss_chan_open_retry(fss_transport_t *t, const char *name, int rt, int owner);
 
 /* ── orchestrator / harness instruments (legitimately not artefact endpoints) ─
  * The delivery counter: an endpoint whose receive forwards to an inner sink and
@@ -119,6 +119,13 @@ int  fss_config_responder(void *self, fss_carrier_t *c);
  * itself.  The instruction (including its data-edge transport name) is built by
  * the caller; on return `in->status` holds the agent's verdict. */
 int  fss_ctrl_send(fss_endpoint_t *cep, fss_ctrl_instr *in);
+
+/* Stateful topology RESPONDER (R11 pull): install as the orchestrator's control-
+ * channel TARGET sink with `self` = the agent's build+wire plan (JSON step array).
+ * The agent calls back with an empty control::plan request; this fills PlanJson +
+ * Status=Ok over the round-trip.  Topology only — lifecycle rides a separate
+ * sim-control channel. */
+int  fss_plan_responder(void *self, fss_carrier_t *c);
 
 /* Small sleep helper (ms). */
 void fss_msleep(long ms);

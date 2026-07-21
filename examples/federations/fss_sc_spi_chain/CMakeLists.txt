@@ -18,7 +18,7 @@ endif()
 
 add_executable(fss_sc_spi_chain_host federation_chain.c)
 
-target_link_libraries(fss_sc_spi_chain_host PRIVATE fss-abi ${CMAKE_DL_LIBS})
+target_link_libraries(fss_sc_spi_chain_host PRIVATE fss-abi fss-placement ${CMAKE_DL_LIBS})
 
 target_include_directories(fss_sc_spi_chain_host PRIVATE
     $<TARGET_PROPERTY:fss-sim-id,INTERFACE_INCLUDE_DIRECTORIES>

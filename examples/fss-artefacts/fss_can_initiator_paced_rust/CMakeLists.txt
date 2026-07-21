@@ -1,16 +1,17 @@
 # fss_can_initiator_paced_rust — time-synced paced Rust CAN initiator (cdylib FSS artefact).
 #
-# Rust port of fss_can_initiator_paced_systemc: paces one flat tlm::transaction
+# Rust port of fss_can_initiator_paced_systemc: paces one rustreg::write register
 # WRITE per quantum via TimeSync::on_tick, with Status-readback back-pressure.
-# Needs the generated flat-TLM Rust constants (FSS_TLM_FLAT_RS).
+# Emits its OWN native hop1 carrier, so it needs the generated rustreg::write Rust
+# constants (FSS_RUSTREG_RS).
 
 find_program(CARGO_EXE cargo)
 if(NOT CARGO_EXE)
     message(STATUS "examples/fss-artefacts/fss_can_initiator_paced_rust skipped — cargo not found")
     return()
 endif()
-if(NOT FSS_TLM_FLAT_RS)
-    message(STATUS "examples/fss-artefacts/fss_can_initiator_paced_rust skipped — flat-TLM Rust constants not generated (jsonnet/python3)")
+if(NOT FSS_RUSTREG_RS)
+    message(STATUS "examples/fss-artefacts/fss_can_initiator_paced_rust skipped — rustreg::write Rust constants not generated (jsonnet/python3)")
     return()
 endif()
 
@@ -30,7 +31,7 @@ set(FSS_CAN_INITIATOR_PACED_RUST_LIB ${CMAKE_CURRENT_BINARY_DIR}/${_RUST_LIB_NAM
 
 add_custom_command(
     OUTPUT ${FSS_CAN_INITIATOR_PACED_RUST_LIB}
-    COMMAND ${CMAKE_COMMAND} -E env FSS_TLM_FLAT_RS=${FSS_TLM_FLAT_RS}
+    COMMAND ${CMAKE_COMMAND} -E env FSS_RUSTREG_RS=${FSS_RUSTREG_RS}
             ${CARGO_EXE} build --offline --release
             --manifest-path ${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml
             --target-dir ${RUST_TARGET_DIR}
@@ -39,11 +40,11 @@ add_custom_command(
     DEPENDS
         ${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml
         ${CMAKE_CURRENT_SOURCE_DIR}/src/lib.rs
-        ${FSS_TLM_FLAT_RS}
+        ${FSS_RUSTREG_RS}
         ${CMAKE_SOURCE_DIR}/languages/rust/src/lib.rs
     COMMENT "cargo build fss_can_initiator_paced_rust cdylib"
     VERBATIM)
 
 add_custom_target(fss_can_initiator_paced_rust ALL
     DEPENDS ${FSS_CAN_INITIATOR_PACED_RUST_LIB})
-add_dependencies(fss_can_initiator_paced_rust fss-tlm-id-rs-gen)
+add_dependencies(fss_can_initiator_paced_rust fss-canbus-id-gen)

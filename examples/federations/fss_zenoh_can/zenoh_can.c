@@ -83,14 +83,19 @@ int main(int argc, char *argv[])
             fprintf(stderr, "[FAIL] child dlsym: %s\n", dlerror()); _exit(1);
         }
 
-        fss_transport_t *t = create("key=" KEY ";pubsub;listen=" ENDPOINT);
+        fss_transport_t *t = create("listen=" ENDPOINT);
         if (!t) { fprintf(stderr, "[FAIL] child create\n"); _exit(1); }
+
+        /* Provision the pub/sub channel (round_trip=0), then attach the sink. */
+        fss_channel_t *ch = t->channel(t->self, KEY, 0 /*round_trip*/, 1 /*owner*/, NULL, 0);
+        if (!ch) { fprintf(stderr, "[FAIL] child channel " KEY "\n"); destroy(t); _exit(1); }
 
         rx_record rec = {0};
         fss_endpoint_t sink = {0};
         sink.self    = &rec;
         sink.receive = sink_receive;
-        set_sink(t, &sink);
+        t->attach(t->self, ch, &sink, FSS_ROLE_TARGET);
+        (void)set_sink;
 
         int ok = 0;
         for (int i = 0; i < 1000 && !ok; i++) {
@@ -115,14 +120,22 @@ int main(int argc, char *argv[])
     if (!create || !destroy) { fprintf(stderr, "[FAIL] parent dlsym\n"); return 1; }
 
     msleep(300);   /* let the subscriber start listening first */
-    fss_transport_t *t = create("key=" KEY ";pubsub;connect=" ENDPOINT);
+    fss_transport_t *t = create("connect=" ENDPOINT);
     if (!t) {
         fprintf(stderr, "[FAIL] parent create\n");
         dlclose(dl); int ws=0; waitpid(pid,&ws,0); return 1;
     }
 
+    /* Attach to the pub/sub channel; zenoh's medium is symmetric so owner is
+     * moot, but pass owner=0 for the send side for clarity. */
+    fss_channel_t *ch = t->channel(t->self, KEY, 0 /*round_trip*/, 0 /*attacher*/, NULL, 0);
+    if (!ch) {
+        fprintf(stderr, "[FAIL] parent channel " KEY "\n");
+        destroy(t); dlclose(dl); int ws=0; waitpid(pid,&ws,0); return 1;
+    }
+
     fss_endpoint_t ep = {0};
-    if (t->bind(t->self, &ep, KEY) != FSS_SEND_OK || !ep.send) {
+    if (t->attach(t->self, ch, &ep, FSS_ROLE_INITIATOR) != FSS_SEND_OK || !ep.send) {
         fprintf(stderr, "[FAIL] parent bind\n");
         destroy(t); dlclose(dl); int ws=0; waitpid(pid,&ws,0); return 1;
     }

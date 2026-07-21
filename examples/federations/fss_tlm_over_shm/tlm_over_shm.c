@@ -8,7 +8,7 @@
 
 /*
  * tlm_over_shm.c — a real TLM b_transport crossing a process boundary over SHM,
- * with the pointer payload (txn::Data) inlined by the generic carrier serializer
+ * with the pointer payload (bus::Data) inlined by the generic carrier serializer
  * (fss/c/wire.h).  The SHM counterpart of fss_tlm_over_wire (zenoh): the proof
  * that pointer-carriers federate over the shared-memory reply-ring once SHM
  * serialises/deserialises and applies the reply.
@@ -28,6 +28,7 @@
  *   argv[3] = memory artefact dylib
  */
 #include "fss/transport_abi.h"
+#include "fss/runtime/placement.h"
 #include "fss/endpoint.h"
 #include "fss/known_carriers/tlm_id.h"   /* FSS_TLM_ID / FSS_TLM_META */
 #include "fss/core_protocols/sim.h"      /* FSS_SIM_ID */
@@ -58,7 +59,7 @@ typedef void             (*set_sink_fn_t)(fss_transport_t *, fss_endpoint_t *);
 static void msleep(long ms) { struct timespec t = { ms/1000, (ms%1000)*1000000L }; nanosleep(&t, NULL); }
 
 /* Build the complete (live-layout) TLM carrier; SHM flattens it on transmit
- * (drops the core::TypeId slot, inlines txn::Data, re-hashes to the flat id). */
+ * (drops the core::TypeId slot, inlines bus::Data, re-hashes to the flat id). */
 static void build_txn(uint8_t *region, uint8_t *payload, uint32_t cmd,
                       uint64_t addr, uint32_t len, fss_carrier_t *c) {
     memset(region, 0, TLM_REGION);
@@ -66,7 +67,7 @@ static void build_txn(uint8_t *region, uint8_t *payload, uint32_t cmd,
     memcpy(region + OFF_COMMAND, &cmd,  sizeof(cmd));
     memcpy(region + OFF_LENGTH,  &len,  sizeof(len));
     uint8_t *pp = payload;
-    memcpy(region + OFF_DATA, &pp, sizeof(pp));   /* txn::Data local-ptr */
+    memcpy(region + OFF_DATA, &pp, sizeof(pp));   /* bus::Data local-ptr */
     memset(c, 0, sizeof(*c));
     c->id        = FSS_TLM_ID;
     c->data_ptr  = region;
@@ -75,12 +76,13 @@ static void build_txn(uint8_t *region, uint8_t *payload, uint32_t cmd,
     c->meta_size = FSS_TLM_META_LEN;
 }
 
-static void start_artefact(fss_transport_t *t, const char *sim_locator) {
+static void start_artefact(const char *sim_locator) {
     uint8_t buf[4]; uint32_t code = 2; memcpy(buf, &code, 4);   /* Started */
     fss_carrier_t c; memset(&c, 0, sizeof(c));
     c.id = FSS_SIM_ID; c.data_ptr = buf; c.data_size = 4;
     c.meta_ptr = (void *)FSS_SIM_META; c.meta_size = FSS_SIM_META_LEN;
-    t->send_to(t->self, sim_locator, &c);
+    fss_endpoint_t *ep = fss_place_resolve(sim_locator);
+    if (ep && ep->receive) ep->receive(ep->self, &c);
 }
 
 int main(int argc, char *argv[]) {
@@ -107,21 +109,23 @@ int main(int argc, char *argv[]) {
         if (!screate || !set_sink || !icreate) { fprintf(stderr, "[FAIL] child dlsym\n"); _exit(1); }
 
         fss_transport_t *it = icreate(NULL);
-        char openspec[1024];
-        snprintf(openspec, sizeof(openspec), "mem=%s", mem);
-        fss_node_t *node = it->open(it->self, openspec);
+        fss_node_t *node = fss_place_construct("mem", mem);
         if (!node) { fprintf(stderr, "[FAIL] child open memory artefact\n"); _exit(1); }
 
-        fss_endpoint_t *tgt = it->get_endpoint(it->self, node, "socket");
-        start_artefact(it, "mem/fss/sim");
+        fss_endpoint_t *tgt = fss_place_endpoint(node, "socket");
+        start_artefact("mem/fss/sim");
         if (!tgt) { fprintf(stderr, "[FAIL] child get_endpoint(socket)\n"); _exit(1); }
 
-        fss_transport_t *st = screate("create-rr:" CHANNEL);
-        if (!st) { fprintf(stderr, "[FAIL] child shm create-rr\n"); _exit(1); }
-        set_sink(st, tgt);
+        fss_transport_t *st = screate("");
+        if (!st) { fprintf(stderr, "[FAIL] child shm create\n"); _exit(1); }
+        fss_channel_t *sch = st->channel(st->self, CHANNEL, 1 /*round_trip*/, 1 /*owner*/, NULL, 0);
+        if (!sch) { fprintf(stderr, "[FAIL] child shm channel " CHANNEL "\n"); _exit(1); }
+        st->attach(st->self, sch, tgt, FSS_ROLE_TARGET);
+        (void)set_sink;
 
         msleep(1500);
         sdestroy(st);
+        fss_place_destroy(node);
         if (idestroy) idestroy(it);
         _exit(0);
     }
@@ -132,13 +136,19 @@ int main(int argc, char *argv[]) {
     create_fn_t  screate  = (create_fn_t) dlsym(sdl, "fss_transport_create");
     destroy_fn_t sdestroy = (destroy_fn_t)dlsym(sdl, "fss_transport_destroy");
 
-    /* Attach, retrying while the child creates the segment (creator wins). */
-    fss_transport_t *st = NULL;
-    for (int i = 0; i < 400 && !st; i++) { st = screate("attach-rr:" CHANNEL); if (!st) msleep(5); }
-    if (!st) { fprintf(stderr, "[FAIL] parent shm attach-rr\n"); int ws; waitpid(pid,&ws,0); return 1; }
+    /* Create the session, then attach to the round-trip channel, retrying while
+     * the child creates the segment (creator wins). */
+    fss_transport_t *st = screate("");
+    if (!st) { fprintf(stderr, "[FAIL] parent shm create\n"); int ws; waitpid(pid,&ws,0); return 1; }
+    fss_channel_t *sch = NULL;
+    for (int i = 0; i < 400 && !sch; i++) {
+        sch = st->channel(st->self, CHANNEL, 1 /*round_trip*/, 0 /*attacher*/, NULL, 0);
+        if (!sch) msleep(5);
+    }
+    if (!sch) { fprintf(stderr, "[FAIL] parent shm attach channel\n"); sdestroy(st); int ws; waitpid(pid,&ws,0); return 1; }
 
     fss_endpoint_t ep = {0};
-    if (st->bind(st->self, &ep, CHANNEL "/socket") != FSS_SEND_OK || !ep.send) {
+    if (st->attach(st->self, sch, &ep, FSS_ROLE_INITIATOR) != FSS_SEND_OK || !ep.send) {
         fprintf(stderr, "[FAIL] parent bind\n");
         sdestroy(st); int ws; waitpid(pid,&ws,0); return 1;
     }
@@ -178,7 +188,7 @@ int main(int argc, char *argv[]) {
 
     if (pass) {
         printf("[OK] tlm-over-shm: b_transport write+read round-tripped over SHM "
-               "with txn::Data inlined\n");
+               "with bus::Data inlined\n");
         return 0;
     }
     return 1;

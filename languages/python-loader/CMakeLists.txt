@@ -17,6 +17,14 @@ find_package(Threads REQUIRED)
 add_library(fss-python-loader INTERFACE)
 target_link_libraries(fss-python-loader INTERFACE fss-abi Python3::Python Threads::Threads)
 
+# The shared Python binding (languages/python/fss.py) provides the carrier-meta
+# resolver fss.meta_find — the receive shim of a Python consumer meta-resolves a
+# foreign carrier's fields by qname through it.  Put its directory on the loader's
+# sys.path (baked at compile time, like FSS_PY_GEN_DIR) so every python artefact
+# can `import fss`.
+target_compile_definitions(fss-python-loader INTERFACE
+    FSS_PY_LIB_DIR="${CMAKE_SOURCE_DIR}/languages/python")
+
 # The loader walks every control carrier's meta via fss_meta_resolve (the
 # carrier-agnostic resolver) — compile its source into each python artefact.
 target_link_libraries(fss-python-loader INTERFACE fss-lang-c-meta)

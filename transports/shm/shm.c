@@ -57,11 +57,15 @@
 #define FSS_SHM_MAGIC      0x46535348u   /* "FSSH" */
 #define FSS_SHM_VERSION    3u             /* v3: + a published-meta table (carry the carrier meta) */
 #define FSS_SHM_RING_SIZE  256u          /* default slot count (power of two)   */
-#define SLOT_DATA_CAP      512u          /* per-slot payload capacity (inline OR
+#define SLOT_DATA_CAP      4096u         /* per-slot payload capacity (inline OR
                                           * a serialised pointer-carrier, e.g. a
-                                          * TLM txn with its txn::Data inlined).
-                                          * Must fit the widest control carrier
-                                          * (fss_ctrl_instr, 288 B) too.         */
+                                          * TLM txn with its bus::Data inlined).
+                                          * Must fit the widest control carrier:
+                                          * the control::plan carrier (R5) carries
+                                          * an agent's whole build+wire plan as a
+                                          * JSON PlanJson slot (3072 B) + Status,
+                                          * so ~3.1 KB — well above the old
+                                          * fss_ctrl_instr (288 B).               */
 
 /* Published-meta table (design: a carrier IS id + meta + data, so SHM must
  * carry the meta to be conformant — see docs/spec/01-carrier.md).  But the meta
@@ -110,9 +114,6 @@ typedef struct {
  * (transport_abi.h / artefact_abi.h), the cross-process analogue of inproc's
  * open().  SHM still carries only atom BYTES across the boundary; the hosted
  * artefact runs in THIS (the receiver's) process. */
-typedef fss_node_t     *(*fss_create_fn)      (fss_transport_t *, const char *);
-typedef void            (*fss_destroy_fn)     (fss_node_t *);
-typedef fss_endpoint_t *(*fss_get_endpoint_fn)(fss_node_t *, const char *);
 
 /* ── per-transport state ──────────────────────────────────────────────────── */
 
@@ -146,20 +147,7 @@ typedef struct {
     pthread_t        reader;
     int              reader_started;
     atomic_int       stop;         /* set on destroy to unblock the reader */
-
-    fss_node_t      *open_sentinel;
-
-    /* Hosted artefact (open("<node>=<path>[@<ep>]")); all NULL when open() took
-     * the legacy sentinel form or a bare endpoint was wired via set_sink. */
-    void                *art_dl;
-    fss_destroy_fn       art_destroy;
-    fss_get_endpoint_fn  art_get_endpoint;
-    fss_node_t          *art_node;
 } shm_state;
-
-/* A non-null, non-dereferenced sentinel returned by open(): SHM does not load
- * artefacts, so there is no real node behind a "node" handle. */
-static int g_open_sentinel;
 
 /* ── name construction ────────────────────────────────────────────────────── */
 
@@ -235,7 +223,7 @@ static int shm_write_slot(shm_state *s, fss_carrier_t *carrier)
         shm_publish_meta(s, flat_id, flat_meta, (uint32_t)fl);
     }
 
-    /* A pointer-carrier (fss:local-ptr fields, e.g. a TLM txn's txn::Data) is
+    /* A pointer-carrier (fss:local-ptr fields, e.g. a TLM txn's bus::Data) is
      * SERIALISED — its pointed-to bytes inlined — into the slot; a self-contained
      * carrier is a verbatim region copy.  Either way the slot holds a flat
      * payload bounded by SLOT_DATA_CAP.  (We serialise with the carrier's OWN
@@ -540,27 +528,16 @@ static int shm_setup(shm_state *s, const char *channel, int is_creator, int roun
         return -1;
     }
 
-    /* CRASH-SAFE NAME RECLAMATION (unlink-after-open).  Both sides now hold open
-     * sem/shm fds, so the kernel objects live via those fds until every ref is
-     * closed (which process death does automatically) — the NAMES are no longer
-     * needed.  The attacher unlinks them here: once it has opened by name, the
-     * creator (which published `magic` only after creating all sems) is guaranteed
-     * to hold its fds, so removing the names breaks nothing.  After this the names
-     * are gone from the system namespace, so a later CRASH or SIGKILL of either
-     * process leaks NOTHING.  Without it, killed processes (e.g. a ctest-timed-out
-     * cell) strand their pid-named sems until reboot, marching toward the system
-     * `kern.posix.sem.max` cap → eventual sem_open ENOSPC.  Channel is SPSC (one
-     * attacher), so no later opener needs the names.  Creator-side destroy still
-     * unlinks (now a harmless ENOENT) as the backstop for the never-attached case. */
-    if (!is_creator) {
-        sem_unlink(s->sem_empty_name);
-        sem_unlink(s->sem_full_name);
-        if (round_trip) {
-            sem_unlink(s->sem_reply_empty_name);
-            sem_unlink(s->sem_reply_full_name);
-        }
-        shm_unlink(s->shm_name);
-    }
+    /* CRASH-SAFE NAME RECLAMATION: the CREATOR owns the names.  Under the R11
+     * orchestrator-provisioned model a channel has ONE creator (the orchestrator)
+     * and TWO attachers (the initiator node and the target node), so an attacher
+     * must NOT unlink the names — a second attacher still needs to shm_open /
+     * sem_open them by name.  The creator reclaims: it shm_unlink/sem_unlink
+     * DEFENSIVELY before create (clearing a crashed run's stale names, above) and
+     * again at destroy.  A SIGKILL of the (long-lived) orchestrator therefore
+     * leaks names only until the next run's defensive pre-create unlink clears
+     * them — bounded, not unbounded.  Attachers close their fds on exit; the
+     * kernel objects live by the creator's fds until it unlinks. */
 
     /* The reader thread is NOT spawned here.  In v0.1 the channel is
      * one-directional SPSC: only the RECEIVE side (the one that registers a
@@ -570,7 +547,7 @@ static int shm_setup(shm_state *s, const char *channel, int is_creator, int roun
     return 0;
 }
 
-/* ── sink install (shared by fss_shm_set_sink and open() auto-wire) ───────── */
+/* ── sink install (shared by fss_shm_set_sink) ────────────────────────────── */
 
 /* Register the receive delivery target and, since registering a sink marks this
  * instance as the RECEIVE side, start the reader thread (exactly one per SPSC
@@ -589,101 +566,9 @@ static void shm_install_sink(shm_state *s, fss_endpoint_t *sink)
 
 /* ── vtable ───────────────────────────────────────────────────────────────── */
 
-/* open(name): the universal "instantiate + connect a node here" verb
- * (transport_abi.h).  Two forms:
- *   "<node>=<path>[@<ep>]" — dlopen the artefact, fss_create it as <node> in
- *                            THIS process, and (if @<ep> is given) wire that
- *                            inbound endpoint as the receive sink.  Returns the
- *                            real node handle (get_endpoint resolves its other
- *                            endpoints, e.g. a bridge's outbound socket).
- *   anything without '='   — legacy: register a local delivery target and
- *                            return a non-null sentinel; the host wires the
- *                            receive side itself via fss_shm_set_sink().
- * SHM still carries only atom BYTES across the boundary; the hosted artefact
- * runs locally and the ring delivers received carriers to its inbound endpoint. */
-static fss_node_t *shm_open_vt(void *self, const char *name)
-{
-    shm_state *s = (shm_state *)self;
-
-    const char *eq = name ? strchr(name, '=') : NULL;
-    if (!eq) {
-        s->open_sentinel = (fss_node_t *)&g_open_sentinel;
-        return s->open_sentinel;
-    }
-    if (s->art_node) {
-        fprintf(stderr, "fss_shm: open: an artefact is already hosted\n");
-        return NULL;
-    }
-
-    /* Parse "<node>=<path>[@<inbound-endpoint>]". */
-    char node_name[128], path[512], inbound[128];
-    size_t nlen = (size_t)(eq - name);
-    if (nlen == 0 || nlen >= sizeof(node_name)) {
-        fprintf(stderr, "fss_shm: open: bad node name in '%s'\n", name);
-        return NULL;
-    }
-    memcpy(node_name, name, nlen);
-    node_name[nlen] = '\0';
-
-    const char *rest = eq + 1;
-    const char *at   = strchr(rest, '@');
-    inbound[0] = '\0';
-    if (at) {
-        size_t plen = (size_t)(at - rest);
-        if (plen >= sizeof(path)) return NULL;
-        memcpy(path, rest, plen);
-        path[plen] = '\0';
-        snprintf(inbound, sizeof(inbound), "%s", at + 1);
-    } else {
-        snprintf(path, sizeof(path), "%s", rest);
-    }
-
-    void *dl = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    if (!dl) {
-        fprintf(stderr, "fss_shm: open: dlopen %s: %s\n", path, dlerror());
-        return NULL;
-    }
-    fss_create_fn       create_fn  = (fss_create_fn)      dlsym(dl, "fss_create");
-    fss_destroy_fn      destroy_fn = (fss_destroy_fn)     dlsym(dl, "fss_destroy");
-    fss_get_endpoint_fn get_ep_fn  = (fss_get_endpoint_fn)dlsym(dl, "fss_get_endpoint");
-    if (!create_fn || !destroy_fn || !get_ep_fn) {
-        fprintf(stderr, "fss_shm: open: dlsym on %s: %s\n", path, dlerror());
-        dlclose(dl);
-        return NULL;
-    }
-    fss_node_t *node = create_fn(&s->transport, node_name);
-    if (!node) {
-        fprintf(stderr, "fss_shm: open: fss_create failed for '%s'\n", node_name);
-        dlclose(dl);
-        return NULL;
-    }
-
-    s->art_dl           = dl;
-    s->art_destroy      = destroy_fn;
-    s->art_get_endpoint = get_ep_fn;
-    s->art_node         = node;
-
-    /* "@<ep>" names the inbound endpoint to wire as the receive sink — the
-     * "connect" half of the universal open().  Naming it starts the reader. */
-    if (inbound[0]) {
-        fss_endpoint_t *ep = get_ep_fn(node, inbound);
-        if (!ep) {
-            fprintf(stderr, "fss_shm: open: artefact '%s' has no endpoint '%s'\n",
-                    node_name, inbound);
-            destroy_fn(node);
-            dlclose(dl);
-            s->art_dl = NULL; s->art_destroy = NULL;
-            s->art_get_endpoint = NULL; s->art_node = NULL;
-            return NULL;
-        }
-        shm_install_sink(s, ep);
-    }
-    return node;
-}
-
 /* Stop + join the reader (idempotent): after this no reader thread can be
- * dispatching into a sink, so a node's endpoints may be freed safely.  Shared by
- * close (before it frees a hosted artefact) and destroy. */
+ * dispatching into a sink, so a node's endpoints may be freed safely.
+ * Called from destroy. */
 static void shm_stop_reader(shm_state *s)
 {
     if (!s->reader_started) return;
@@ -693,63 +578,56 @@ static void shm_stop_reader(shm_state *s)
     s->reader_started = 0;
 }
 
-static void shm_close_vt(void *self, fss_node_t *node)
+/* channel(name, round_trip, owner, hints, n): provision the shm medium for a
+ * named channel (transport_abi.h).  `owner` = 1 creates the segment + sems
+ * (O_CREAT|O_EXCL after a defensive unlink); `owner` = 0 attaches to an existing
+ * one, returning NULL if it is not up yet (the caller retries).  `round_trip`
+ * adds the reply ring for synchronous write-back.  In v0.1 the transport hosts a
+ * single channel, so its handle IS the transport state (cast).  `carrier_hints`
+ * is accepted and (v0.1) ignored — the indicative check lands in R4. */
+static fss_channel_t *shm_channel_vt(void *self, const char *name, int round_trip,
+                                     int owner, const uint64_t *carrier_hints, size_t n)
 {
     shm_state *s = (shm_state *)self;
-    if (s->art_node && node == s->art_node) {
-        /* Quiesce our reader BEFORE freeing the artefact: its endpoints are this
-         * transport's (and possibly other transports') receive sinks; a reader
-         * mid-dispatch into a freed endpoint is a use-after-free.  (The caller is
-         * responsible for tearing down OTHER transports that borrow this node's
-         * endpoints as sinks before calling close — see the host.) */
-        shm_stop_reader(s);
-        if (s->art_destroy) s->art_destroy(node);
-        if (s->art_dl)      dlclose(s->art_dl);
-        s->art_node = NULL; s->art_dl = NULL;
-        s->art_destroy = NULL; s->art_get_endpoint = NULL;
+    (void)carrier_hints; (void)n;   /* indicative hints: R4 */
+    if (!name || !*name) {
+        fprintf(stderr, "fss_shm: empty channel name\n");
+        return NULL;
     }
-    /* legacy sentinel: nothing to do */
+    if (s->map) return (fss_channel_t *)s;   /* already provisioned (idempotent) */
+    if (shm_setup(s, name, owner, round_trip) != 0)
+        return NULL;   /* owner not up yet (attacher) — caller retries */
+    return (fss_channel_t *)s;
 }
 
-static fss_endpoint_t *shm_get_endpoint_vt(void *self, fss_node_t *node,
-                                           const char *endpoint_name)
+/* attach(ch, local, role): the single vtable connect verb (transport_abi.h).
+ *   FSS_ROLE_INITIATOR — install the send fn.  A round-trip channel gets the
+ *     synchronous request/reply fn (status + write-back); a one-way channel gets
+ *     the fire-and-forget slot writer.
+ *   FSS_ROLE_TARGET — install `local` as the receive sink (and start the reader
+ *     thread). */
+static int shm_attach_vt(void *self, fss_channel_t *ch,
+                         fss_endpoint_t *local, fss_role role)
 {
     shm_state *s = (shm_state *)self;
-    if (s->art_node && node == s->art_node && s->art_get_endpoint)
-        return s->art_get_endpoint(node, endpoint_name);
-    return NULL;   /* no hosted artefact; sink wired via fss_shm_set_sink */
-}
-
-/* bind(local, "<channel>/<endpoint>"): install the send fn.  Round-trip
- * channels get the synchronous request/reply fn (status + write-back); one-way
- * channels get the fire-and-forget slot writer.  The peer_locator names the
- * channel/endpoint; for v0.1 SPSC (one channel per instance) it is
- * validated/recorded but routing is point-to-point. */
-static int shm_bind_vt(void *self, fss_endpoint_t *local, const char *peer_locator)
-{
-    shm_state *s = (shm_state *)self;
+    (void)ch;   /* v0.1: one channel per transport, ch == s */
     if (!local) return FSS_SEND_UNBOUND;
-    (void)peer_locator;   /* v0.1: single channel; locator is informational */
     if (!s->map) return FSS_SEND_UNBOUND;
+    if (role == FSS_ROLE_TARGET) {
+        shm_install_sink(s, local);
+        return FSS_SEND_OK;
+    }
     local->send     = s->round_trip ? shm_request_reply : shm_send_fn;
     local->send_ctx = s;
     return FSS_SEND_OK;
 }
 
-static int shm_send_to_vt(void *self, const char *peer_locator, fss_carrier_t *carrier)
+static int shm_send_to_vt(void *self, fss_channel_t *ch, fss_carrier_t *carrier)
 {
     shm_state *s = (shm_state *)self;
-    (void)peer_locator;
+    (void)ch;   /* v0.1: one channel per transport, ch == s */
     if (!s->map) return FSS_SEND_UNBOUND;
     return s->round_trip ? shm_request_reply(s, carrier) : shm_write_slot(s, carrier);
-}
-
-/* set_sink(self, local): the vtable inbound-install verb (transport_abi.h).
- * Same effect as the fss_shm_set_sink symbol below, but reached through the
- * standard vtable so a host needs no per-transport symbol name. */
-static void shm_set_sink_vt(void *self, fss_endpoint_t *local)
-{
-    shm_install_sink((shm_state *)self, local);
 }
 
 /* ── public extra symbol ──────────────────────────────────────────────────── */
@@ -762,53 +640,25 @@ FSS_EXPORT void fss_shm_set_sink(fss_transport_t *transport, fss_endpoint_t *sin
 
 /* ── factory ──────────────────────────────────────────────────────────────── */
 
-/* config selects role and mode:
- *   "create:<channel>"    / "attach:<channel>"     — one-way (fire-and-forget)
- *   "create-rr:<channel>" / "attach-rr:<channel>"  — synchronous request/reply
- * The "-rr" variants add a reply ring so a bound send() returns the receiver's
- * status with the (possibly mutated) carrier bytes copied back — the cross-
- * process return-path contract (transport_abi.h). */
+/* create(config) allocates the transport and installs the vtable; the shm
+ * medium itself is provisioned lazily by channel(name, round_trip, owner) —
+ * role (owner vs attacher) and mode (round-trip vs one-way) are channel()
+ * parameters now, not a "create[-rr]:"/"attach[-rr]:" config dialect.  `config`
+ * is unused (reserved for future session-level settings) and may be NULL. */
 FSS_EXPORT const char *fss_transport_name(void) { return "shm"; }
 
 FSS_EXPORT fss_transport_t *fss_transport_create(const char *config)
 {
-    if (!config) {
-        fprintf(stderr, "fss_shm: config must be \"create[-rr]:<channel>\" or "
-                        "\"attach[-rr]:<channel>\"\n");
-        return NULL;
-    }
-
-    int is_creator, round_trip;
-    const char *channel;
-    if      (strncmp(config, "create-rr:", 10) == 0) { is_creator = 1; round_trip = 1; channel = config + 10; }
-    else if (strncmp(config, "attach-rr:", 10) == 0) { is_creator = 0; round_trip = 1; channel = config + 10; }
-    else if (strncmp(config, "create:",     7) == 0) { is_creator = 1; round_trip = 0; channel = config + 7;  }
-    else if (strncmp(config, "attach:",     7) == 0) { is_creator = 0; round_trip = 0; channel = config + 7;  }
-    else {
-        fprintf(stderr, "fss_shm: bad config '%s' (need create[-rr]:/attach[-rr]:)\n", config);
-        return NULL;
-    }
-    if (!*channel) {
-        fprintf(stderr, "fss_shm: empty channel name\n");
-        return NULL;
-    }
+    (void)config;   /* medium is provisioned per-channel via channel() */
 
     shm_state *s = (shm_state *)calloc(1, sizeof(shm_state));
     if (!s) return NULL;
     atomic_init(&s->stop, 0);
 
     s->transport.self         = s;
-    s->transport.open         = shm_open_vt;
-    s->transport.close        = shm_close_vt;
-    s->transport.get_endpoint = shm_get_endpoint_vt;
-    s->transport.bind         = shm_bind_vt;
-    s->transport.set_sink     = shm_set_sink_vt;
+    s->transport.channel      = shm_channel_vt;
+    s->transport.attach       = shm_attach_vt;
     s->transport.send_to      = shm_send_to_vt;
-
-    if (shm_setup(s, channel, is_creator, round_trip) != 0) {
-        free(s);
-        return NULL;
-    }
     return &s->transport;
 }
 
@@ -819,13 +669,6 @@ FSS_EXPORT void fss_transport_destroy(fss_transport_t *transport)
 
     /* Stop the reader (idempotent: close may already have joined it). */
     shm_stop_reader(s);
-
-    /* Tear down a hosted artefact (open("<node>=<path>[@<ep>]")).  The reader is
-     * already stopped, so there is no in-flight receive into the artefact. */
-    if (s->art_node) {
-        if (s->art_destroy) s->art_destroy(s->art_node);
-        if (s->art_dl)      dlclose(s->art_dl);
-    }
 
     if (s->sem_empty) sem_close(s->sem_empty);
     if (s->sem_full)  sem_close(s->sem_full);

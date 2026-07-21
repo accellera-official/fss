@@ -10,166 +10,133 @@
  * inproc.cpp — in-process FSS transport, built as a loadable PLUGIN.
  *
  * Exports the well-known transport factory symbols fss_transport_create /
- * fss_transport_destroy (fss/transport_abi.h); the host dlopens this module
- * and resolves them — it does not link us.  We in turn dlopen artefact
- * plugins (fss/artefact_abi.h: fss_create / fss_destroy / fss_get_endpoint).
+ * fss_transport_destroy (fss/transport_abi.h).  After R1, artefact construction
+ * moved to the placement facility (fss/runtime/placement.h) and 1:1 in-process
+ * edges are wired DIRECTLY by the agent/host (local->send = peer->receive) with
+ * no transport on the path — the identity fast path.
  *
- * Multi-artefact: a transport holds a registry of opened nodes keyed by a
- * logical node name.  `open(name)` takes "<node>=<dll-path>": it dlopens the
- * dll, instantiates it as <node>, and registers it.  Locators are
- * "<node>/<endpoint>" (split at the first '/', so an endpoint name may itself
- * contain '/', e.g. "fss/sim").  bind() resolves the peer ONCE and installs
- * the outbound channel as the identity local->send = peer->receive (no shim,
- * no per-send lookup); send_to() is a one-shot resolve + deliver.
+ * R4 reintroduces a ROUTING in-process transport for the MULTIPOINT case (a
+ * channel with more than one target), which the direct-wire path cannot express.
+ * A channel here follows the arity state machine (docs/design/channel-abi-rework.md
+ * "In-process implementation states"):
+ *   - identity (1 initiator + 1 target): the initiator's send is wired straight
+ *     to the target's receive — the same zero-cost identity the agent does for a
+ *     1:1 edge, just reached through attach().  The transport steps off the path.
+ *   - broadcast-shim (>= 2 one-way targets): on the second target attach the
+ *     identity binding is torn down and the transport reinserts itself as a
+ *     fan-out shim; every send iterates the targets.
+ *   - refuse: a ROUND-TRIP channel with a second target is an error (D4) — a
+ *     round-trip write-back must return unambiguously to one originator, and
+ *     routing by content would be a model, not a transport.  send_to on a
+ *     multi-target channel is likewise refused for a round-trip channel.
+ *
+ * One channel per transport (v0.1), so the channel handle IS the transport
+ * state, exactly as shm/zenoh do it.  The existing 576-cell matrix does not use
+ * this path (its in-proc edges are the agent's direct-wire); only the multipoint
+ * test (fss_inproc_bus) exercises it.
  */
 #include "inproc.h"
 
-#include <dlfcn.h>
+#include "fss/transport_abi.h"   /* fss_role, fss_channel_t, FSS_SEND_* */
+#include "fss/endpoint.h"
+#include "fss/carrier.h"
+
 #include <cstdio>
-#include <cstring>
-#include <map>
-#include <string>
-#include <utility>
 
 namespace {
 
-typedef fss_node_t     *(*fss_create_fn)      (fss_transport_t *, const char *);
-typedef void            (*fss_destroy_fn)     (fss_node_t *);
-typedef fss_endpoint_t *(*fss_get_endpoint_fn)(fss_node_t *, const char *);
-
-/* One loaded artefact instance. */
-struct node_entry {
-    void                *dl              = nullptr;
-    fss_create_fn        create_fn       = nullptr;
-    fss_destroy_fn       destroy_fn      = nullptr;
-    fss_get_endpoint_fn  get_endpoint_fn = nullptr;
-    fss_node_t          *node            = nullptr;
-};
+constexpr int INPROC_MAX_TARGETS = 16;
 
 struct inproc_state {
-    std::map<std::string, node_entry> nodes;   /* node-name -> loaded artefact */
-    fss_transport_t                   transport{};
+    fss_transport_t transport{};
+    bool            has_channel = false;
+    bool            round_trip  = false;
+    fss_endpoint_t *initiator   = nullptr;                 /* the one sender */
+    fss_endpoint_t *targets[INPROC_MAX_TARGETS] = {};      /* receivers */
+    int             n_targets   = 0;
 };
 
-/* Split a locator "<node>/<endpoint>" at the FIRST '/'.  Returns false if
- * there is no '/' (a locator must name a node).  `endpoint` keeps any further
- * '/' (so "spi/fss/sim" -> node "spi", endpoint "fss/sim"). */
-bool split_locator(const char *locator, std::string &node, std::string &endpoint)
+/* Fan-out shim (>= 2 one-way targets): deliver the carrier to every target in
+ * turn.  Installed as initiator->send with send_ctx = the channel state.  This
+ * path is one-way only (the round-trip >1-target case is refused at attach), so
+ * there is no write-back to ferry and the per-target status is aggregated:
+ * OK unless a target reports a receiver error. */
+int inproc_fanout(void *send_ctx, fss_carrier_t *carrier)
 {
-    if (!locator) return false;
-    const char *slash = std::strchr(locator, '/');
-    if (!slash) return false;
-    node.assign(locator, slash - locator);
-    endpoint.assign(slash + 1);
-    return true;
+    auto *s = static_cast<inproc_state *>(send_ctx);
+    int agg = FSS_SEND_OK;
+    for (int i = 0; i < s->n_targets; i++) {
+        fss_endpoint_t *t = s->targets[i];
+        int rc = (t && t->receive) ? t->receive(t->self, carrier) : FSS_SEND_NO_RECEIVER;
+        if (rc != FSS_SEND_OK) agg = rc;   /* remember the last non-OK */
+    }
+    return agg;
 }
 
-/* Resolve a "<node>/<endpoint>" locator to the peer endpoint, or nullptr. */
-fss_endpoint_t *resolve(inproc_state *s, const char *locator)
+/* Recompute the initiator's outbound wiring for the channel's current arity.
+ * Called after any attach that could change it.  No initiator yet -> nothing to
+ * wire (a target that arrives first is simply recorded).  1 target -> identity
+ * (send = peer->receive, transport off the path).  >= 2 targets -> fan-out shim. */
+void inproc_rewire(inproc_state *s)
 {
-    std::string node, endpoint;
-    if (!split_locator(locator, node, endpoint)) return nullptr;
-    auto it = s->nodes.find(node);
-    if (it == s->nodes.end()) return nullptr;
-    return it->second.get_endpoint_fn(it->second.node, endpoint.c_str());
+    if (!s->initiator) return;
+    if (s->n_targets == 1) {
+        s->initiator->send     = s->targets[0]->receive;
+        s->initiator->send_ctx = s->targets[0]->self;
+    } else if (s->n_targets >= 2) {
+        s->initiator->send     = inproc_fanout;
+        s->initiator->send_ctx = s;
+    } else {
+        s->initiator->send     = nullptr;   /* no target yet: unbound */
+        s->initiator->send_ctx = nullptr;
+    }
 }
 
-/* open("<node>=<dll-path>"): dlopen the dll, instantiate as <node>, register. */
-fss_node_t *inproc_open(void *self, const char *name)
+fss_channel_t *inproc_channel_vt(void *self, const char *name, int round_trip,
+                                 int owner, const uint64_t *carrier_hints, size_t n)
 {
     auto *s = static_cast<inproc_state *>(self);
-    if (!name) return nullptr;
-
-    const char *eq = std::strchr(name, '=');
-    if (!eq) {
-        std::fprintf(stderr,
-                     "fss_inproc: open: name '%s' must be \"<node>=<dll-path>\"\n", name);
-        return nullptr;
-    }
-    std::string node_name(name, eq - name);
-    std::string dll_path(eq + 1);
-    if (s->nodes.count(node_name)) {
-        std::fprintf(stderr, "fss_inproc: open: node '%s' already loaded\n",
-                     node_name.c_str());
-        return nullptr;
-    }
-
-    node_entry e;
-    e.dl = dlopen(dll_path.c_str(), RTLD_NOW | RTLD_LOCAL);
-    if (!e.dl) {
-        std::fprintf(stderr, "fss_inproc: open: dlopen %s: %s\n",
-                     dll_path.c_str(), dlerror());
-        return nullptr;
-    }
-    e.create_fn       = reinterpret_cast<fss_create_fn>      (dlsym(e.dl, "fss_create"));
-    e.destroy_fn      = reinterpret_cast<fss_destroy_fn>     (dlsym(e.dl, "fss_destroy"));
-    e.get_endpoint_fn = reinterpret_cast<fss_get_endpoint_fn>(dlsym(e.dl, "fss_get_endpoint"));
-    if (!e.create_fn || !e.destroy_fn || !e.get_endpoint_fn) {
-        std::fprintf(stderr, "fss_inproc: open: dlsym on %s: %s\n",
-                     dll_path.c_str(), dlerror());
-        dlclose(e.dl);
-        return nullptr;
-    }
-
-    e.node = e.create_fn(&s->transport, node_name.c_str());
-    if (!e.node) {
-        std::fprintf(stderr, "fss_inproc: open: fss_create failed for '%s'\n",
-                     node_name.c_str());
-        dlclose(e.dl);
-        return nullptr;
-    }
-    s->nodes.emplace(std::move(node_name), e);
-    return e.node;
+    (void)name; (void)owner; (void)carrier_hints; (void)n;   /* one channel/transport; hints: unused */
+    s->has_channel = true;
+    s->round_trip  = (round_trip != 0);
+    return reinterpret_cast<fss_channel_t *>(s);
 }
 
-void inproc_close(void *self, fss_node_t *node)
+int inproc_attach_vt(void *self, fss_channel_t *ch, fss_endpoint_t *local, fss_role role)
 {
     auto *s = static_cast<inproc_state *>(self);
-    for (auto it = s->nodes.begin(); it != s->nodes.end(); ++it) {
-        if (it->second.node == node) {
-            it->second.destroy_fn(node);
-            if (it->second.dl) dlclose(it->second.dl);
-            s->nodes.erase(it);
-            return;
+    (void)ch;   /* one channel per transport, ch == s */
+    if (!s->has_channel || !local) return FSS_SEND_UNBOUND;
+
+    if (role == FSS_ROLE_TARGET) {
+        /* D4: a round-trip channel admits at most one target. */
+        if (s->round_trip && s->n_targets >= 1) {
+            fprintf(stderr, "fss_inproc: round-trip channel refuses a 2nd target (D4)\n");
+            return FSS_SEND_UNBOUND;
         }
+        if (s->n_targets >= INPROC_MAX_TARGETS) return FSS_SEND_UNBOUND;
+        s->targets[s->n_targets++] = local;
+        inproc_rewire(s);
+        return FSS_SEND_OK;
     }
-}
 
-fss_endpoint_t *inproc_get_endpoint(void *self, fss_node_t *node, const char *endpoint_name)
-{
-    auto *s = static_cast<inproc_state *>(self);
-    for (auto &kv : s->nodes) {
-        if (kv.second.node == node)
-            return kv.second.get_endpoint_fn(node, endpoint_name);
-    }
-    return nullptr;
-}
-
-int inproc_bind(void *self, fss_endpoint_t *local, const char *peer_locator)
-{
-    auto *s = static_cast<inproc_state *>(self);
-    if (!local) return FSS_SEND_UNBOUND;
-    fss_endpoint_t *peer = resolve(s, peer_locator);
-    if (!peer) {
-        std::fprintf(stderr, "fss_inproc: bind: peer locator '%s' did not resolve\n",
-                     peer_locator ? peer_locator : "(null)");
-        return FSS_SEND_UNBOUND;
-    }
-    /* In-proc: the outbound channel IS the peer's inbound delivery — install
-     * it directly.  local->send(local->send_ctx, c) then calls
-     * peer->receive(peer->self, c) with no transport on the path. */
-    local->send     = peer->receive;
-    local->send_ctx = peer->self;
+    /* INITIATOR: record the single sender and wire it for the current arity. */
+    s->initiator = local;
+    inproc_rewire(s);
     return FSS_SEND_OK;
 }
 
-int inproc_send_to(void *self, const char *peer_locator, fss_carrier_t *carrier)
+int inproc_send_to_vt(void *self, fss_channel_t *ch, fss_carrier_t *carrier)
 {
     auto *s = static_cast<inproc_state *>(self);
-    fss_endpoint_t *peer = resolve(s, peer_locator);
-    if (!peer)          return FSS_SEND_UNBOUND;
-    if (!peer->receive) return FSS_SEND_NO_RECEIVER;
-    return peer->receive(peer->self, carrier);
+    (void)ch;
+    if (!s->has_channel || !s->n_targets) return FSS_SEND_UNBOUND;
+    if (s->round_trip && s->n_targets > 1) return FSS_SEND_UNBOUND;   /* D4 */
+    if (s->n_targets == 1) {
+        fss_endpoint_t *t = s->targets[0];
+        return (t && t->receive) ? t->receive(t->self, carrier) : FSS_SEND_NO_RECEIVER;
+    }
+    return inproc_fanout(s, carrier);
 }
 
 } // namespace
@@ -184,13 +151,10 @@ extern "C" FSS_EXPORT fss_transport_t *
 fss_transport_create(const char * /*config*/)
 {
     auto *s = new inproc_state;
-    s->transport.self         = s;
-    s->transport.open         = inproc_open;
-    s->transport.close        = inproc_close;
-    s->transport.get_endpoint = inproc_get_endpoint;
-    s->transport.bind         = inproc_bind;
-    s->transport.set_sink     = nullptr;   /* in-proc bind already wires receive (transport_abi.h) */
-    s->transport.send_to      = inproc_send_to;
+    s->transport.self    = s;
+    s->transport.channel = inproc_channel_vt;
+    s->transport.attach  = inproc_attach_vt;
+    s->transport.send_to = inproc_send_to_vt;
     return &s->transport;
 }
 
@@ -199,10 +163,5 @@ fss_transport_destroy(fss_transport_t *t)
 {
     if (!t) return;
     auto *s = static_cast<inproc_state *>(t->self);
-    /* Tear down every node we opened (destroy instance, dlclose its dll). */
-    for (auto &kv : s->nodes) {
-        if (kv.second.node) kv.second.destroy_fn(kv.second.node);
-        if (kv.second.dl)   dlclose(kv.second.dl);
-    }
     delete s;
 }

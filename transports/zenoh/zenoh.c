@@ -54,19 +54,6 @@ static int               g_refcount     = 0;
 static int               g_session_open = 0;
 static pthread_mutex_t   g_session_lock = PTHREAD_MUTEX_INITIALIZER;
 
-/* ── artefact ABI (fss/artefact_abi.h) ────────────────────────────────────── */
-/* open("<node>=<path>[@<inbound-endpoint>]") constructs an artefact LOCALLY
- * (dlopen + fss_create IN THIS PROCESS) and wires its inbound endpoint as the
- * receive sink — the universal "a transport instantiates the artefact" path
- * (transport_abi.h / artefact_abi.h).  Construction is always local (the
- * placement rule: a transport can only construct-here, never reach out and
- * build in another process); a peer in another process is reached with bind, not
- * open.  Only atom BYTES cross the zenoh session; the hosted artefact runs in
- * this process. */
-typedef fss_node_t     *(*fss_create_fn)      (fss_transport_t *, const char *);
-typedef void            (*fss_destroy_fn)     (fss_node_t *);
-typedef fss_endpoint_t *(*fss_get_endpoint_fn)(fss_node_t *, const char *);
-
 /* ── wire framing ─────────────────────────────────────────────────────────── */
 /*
  * A request frame carries enough for the peer to reconstruct the carrier — id,
@@ -75,7 +62,7 @@ typedef fss_endpoint_t *(*fss_get_endpoint_fn)(fss_node_t *, const char *);
  *   [u64 id][u32 meta_len][meta bytes][u32 payload_len][payload bytes]
  *
  * For a self-contained carrier the payload is the flat data region verbatim.
- * For a pointer-carrier (fss:local-ptr fields, e.g. TLM txn::Data) the payload
+ * For a pointer-carrier (fss:local-ptr fields, e.g. TLM bus::Data) the payload
  * is the serialized wire form (fss_carrier_serialize), inlining the pointed-to
  * bytes.  The receiver picks the path from its own fss_carrier_has_pointers on
  * the meta — no flag needed.  The reply frame is the same shape carrying the
@@ -161,20 +148,7 @@ typedef struct {
     z_owned_queryable_t  queryable;      /* request/reply receive side */
     z_owned_subscriber_t subscriber;     /* pub/sub receive side */
     int               recv_declared;
-
-    fss_node_t       *open_sentinel;
-
-    /* Hosted artefact (open("<node>=<path>[@<ep>]")); all NULL when open() took
-     * the legacy sentinel form or a bare endpoint was wired via set_sink. */
-    void                *art_dl;
-    fss_destroy_fn       art_destroy;
-    fss_get_endpoint_fn  art_get_endpoint;
-    fss_node_t          *art_node;
 } zenoh_state;
-
-/* A non-null, non-dereferenced sentinel returned by open(): zenoh does not load
- * artefacts, so there is no real node behind a "node" handle. */
-static int g_open_sentinel;
 
 /* ── outbound: request/reply (z_get) ──────────────────────────────────────── */
 
@@ -436,147 +410,66 @@ static void zenoh_install_sink(zenoh_state *s, fss_endpoint_t *sink)
     s->recv_declared = 1;
 }
 
-/* open(name): the universal "instantiate + connect a node here" verb
- * (transport_abi.h).  "<node>=<path>[@<ep>]" dlopens + fss_create's the artefact
- * on this host and (if @<ep>) wires that inbound endpoint as the receive sink
- * (declaring the queryable/subscriber); returns the real node so get_endpoint
- * can resolve its other endpoints.  A name with no '=' is the legacy sentinel
- * form (host wires the receive side via fss_zenoh_set_sink). */
-static fss_node_t *zenoh_open_vt(void *self, const char *name)
+/* channel(name, round_trip, owner, hints, n): select this view's keyed channel
+ * (transport_abi.h).  The zenoh session is process-global and already open (from
+ * create); a channel is a key-expression + a flow shape.  `name` becomes the key
+ * prefix; `round_trip` picks request/reply (queryable + z_get) vs one-way pub/sub
+ * (subscriber + z_put).  `owner` is ignored — a keyed medium is symmetric, both
+ * sides just declare their keyed entities.  In v0.1 one channel per transport, so
+ * the handle IS the transport state (cast).  `carrier_hints` accepted, ignored
+ * (indicative check: R4). */
+static fss_channel_t *zenoh_channel_vt(void *self, const char *name, int round_trip,
+                                       int owner, const uint64_t *carrier_hints, size_t n)
 {
     zenoh_state *s = (zenoh_state *)self;
-
-    const char *eq = name ? strchr(name, '=') : NULL;
-    if (!eq) {
-        s->open_sentinel = (fss_node_t *)&g_open_sentinel;
-        return s->open_sentinel;
-    }
-    if (s->art_node) {
-        fprintf(stderr, "fss_zenoh: open: an artefact is already hosted\n");
+    (void)owner; (void)carrier_hints; (void)n;   /* symmetric medium; hints: R4 */
+    if (!name || !*name) {
+        fprintf(stderr, "fss_zenoh: empty channel name\n");
         return NULL;
     }
-
-    /* Parse "<node>=<path>[@<inbound-endpoint>]". */
-    char node_name[128], path[512], inbound[128];
-    size_t nlen = (size_t)(eq - name);
-    if (nlen == 0 || nlen >= sizeof(node_name)) {
-        fprintf(stderr, "fss_zenoh: open: bad node name in '%s'\n", name);
-        return NULL;
-    }
-    memcpy(node_name, name, nlen);
-    node_name[nlen] = '\0';
-
-    const char *rest = eq + 1;
-    const char *at   = strchr(rest, '@');
-    inbound[0] = '\0';
-    if (at) {
-        size_t plen = (size_t)(at - rest);
-        if (plen >= sizeof(path)) return NULL;
-        memcpy(path, rest, plen);
-        path[plen] = '\0';
-        snprintf(inbound, sizeof(inbound), "%s", at + 1);
-    } else {
-        snprintf(path, sizeof(path), "%s", rest);
-    }
-
-    void *dl = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    if (!dl) {
-        fprintf(stderr, "fss_zenoh: open: dlopen %s: %s\n", path, dlerror());
-        return NULL;
-    }
-    fss_create_fn       create_fn  = (fss_create_fn)      dlsym(dl, "fss_create");
-    fss_destroy_fn      destroy_fn = (fss_destroy_fn)     dlsym(dl, "fss_destroy");
-    fss_get_endpoint_fn get_ep_fn  = (fss_get_endpoint_fn)dlsym(dl, "fss_get_endpoint");
-    if (!create_fn || !destroy_fn || !get_ep_fn) {
-        fprintf(stderr, "fss_zenoh: open: dlsym on %s: %s\n", path, dlerror());
-        dlclose(dl);
-        return NULL;
-    }
-    fss_node_t *node = create_fn(&s->transport, node_name);
-    if (!node) {
-        fprintf(stderr, "fss_zenoh: open: fss_create failed for '%s'\n", node_name);
-        dlclose(dl);
-        return NULL;
-    }
-
-    s->art_dl           = dl;
-    s->art_destroy      = destroy_fn;
-    s->art_get_endpoint = get_ep_fn;
-    s->art_node         = node;
-
-    if (inbound[0]) {
-        fss_endpoint_t *ep = get_ep_fn(node, inbound);
-        if (!ep) {
-            fprintf(stderr, "fss_zenoh: open: artefact '%s' has no endpoint '%s'\n",
-                    node_name, inbound);
-            destroy_fn(node);
-            dlclose(dl);
-            s->art_dl = NULL; s->art_destroy = NULL;
-            s->art_get_endpoint = NULL; s->art_node = NULL;
-            return NULL;
-        }
-        zenoh_install_sink(s, ep);
-    }
-    return node;
+    if (!g_session_open) return NULL;
+    snprintf(s->key_prefix, sizeof(s->key_prefix), "%s", name);
+    s->pubsub = round_trip ? 0 : 1;
+    return (fss_channel_t *)s;
 }
 
-static void zenoh_close_vt(void *self, fss_node_t *node)
+/* attach(ch, local, role): the single vtable connect verb (transport_abi.h).
+ *   FSS_ROLE_INITIATOR — install the send fn (request/reply or publish) with a
+ *     channel capturing the peer's key (the channel's own key_prefix).
+ *   FSS_ROLE_TARGET — install `local` as the receive sink and declare this
+ *     node's queryable/subscriber on the channel's key. */
+static int zenoh_attach_vt(void *self, fss_channel_t *ch,
+                           fss_endpoint_t *local, fss_role role)
 {
     zenoh_state *s = (zenoh_state *)self;
-    if (s->art_node && node == s->art_node) {
-        if (s->art_destroy) s->art_destroy(node);
-        if (s->art_dl)      dlclose(s->art_dl);
-        s->art_node = NULL; s->art_dl = NULL;
-        s->art_destroy = NULL; s->art_get_endpoint = NULL;
-    }
-}
-
-static fss_endpoint_t *zenoh_get_endpoint_vt(void *self, fss_node_t *node,
-                                             const char *endpoint_name)
-{
-    zenoh_state *s = (zenoh_state *)self;
-    if (s->art_node && node == s->art_node && s->art_get_endpoint)
-        return s->art_get_endpoint(node, endpoint_name);
-    return NULL;   /* no hosted artefact; sink wired via fss_zenoh_set_sink */
-}
-
-/* bind(local, peer_key): install the send fn (request/reply or publish) with a
- * channel capturing the peer's key expression.  The query_channel is owned by
- * the endpoint's send_ctx and freed when the transport is destroyed (tracked in
- * a small fixed table). */
-#define MAX_CHANNELS 64
-static int zenoh_bind_vt(void *self, fss_endpoint_t *local, const char *peer_locator)
-{
-    zenoh_state *s = (zenoh_state *)self;
-    if (!local || !peer_locator) return FSS_SEND_UNBOUND;
+    (void)ch;   /* v0.1: one channel per transport, ch == s */
+    if (!local) return FSS_SEND_UNBOUND;
     if (!g_session_open) return FSS_SEND_UNBOUND;
 
-    query_channel *ch = (query_channel *)calloc(1, sizeof(query_channel));
-    if (!ch) return FSS_SEND_UNBOUND;
-    ch->s = s;
-    snprintf(ch->peer_key, sizeof(ch->peer_key), "%s", peer_locator);
+    if (role == FSS_ROLE_TARGET) {
+        zenoh_install_sink(s, local);
+        return FSS_SEND_OK;
+    }
+
+    query_channel *qc = (query_channel *)calloc(1, sizeof(query_channel));
+    if (!qc) return FSS_SEND_UNBOUND;
+    qc->s = s;
+    snprintf(qc->peer_key, sizeof(qc->peer_key), "%s", s->key_prefix);
 
     local->send     = s->pubsub ? zenoh_put_send : zenoh_query_send;
-    local->send_ctx = ch;
+    local->send_ctx = qc;
     return FSS_SEND_OK;
 }
 
-static int zenoh_send_to_vt(void *self, const char *peer_locator, fss_carrier_t *carrier)
+static int zenoh_send_to_vt(void *self, fss_channel_t *ch, fss_carrier_t *carrier)
 {
     zenoh_state *s = (zenoh_state *)self;
-    if (!peer_locator) return FSS_SEND_UNBOUND;
-    query_channel ch;
-    ch.s = s;
-    snprintf(ch.peer_key, sizeof(ch.peer_key), "%s", peer_locator);
-    return s->pubsub ? zenoh_put_send(&ch, carrier) : zenoh_query_send(&ch, carrier);
-}
-
-/* set_sink(self, local): the vtable inbound-install verb (transport_abi.h).
- * Same effect as the fss_zenoh_set_sink symbol below, reached through the
- * standard vtable so a host needs no per-transport symbol name. */
-static void zenoh_set_sink_vt(void *self, fss_endpoint_t *local)
-{
-    zenoh_install_sink((zenoh_state *)self, local);
+    (void)ch;   /* v0.1: one channel per transport, ch == s */
+    if (!s->key_prefix[0]) return FSS_SEND_UNBOUND;
+    query_channel qc;
+    qc.s = s;
+    snprintf(qc.peer_key, sizeof(qc.peer_key), "%s", s->key_prefix);
+    return s->pubsub ? zenoh_put_send(&qc, carrier) : zenoh_query_send(&qc, carrier);
 }
 
 /* ── public extra symbol ──────────────────────────────────────────────────── */
@@ -667,11 +560,8 @@ FSS_EXPORT fss_transport_t *fss_transport_create(const char *config)
     pthread_mutex_unlock(&g_session_lock);
 
     s->transport.self         = s;
-    s->transport.open         = zenoh_open_vt;
-    s->transport.close        = zenoh_close_vt;
-    s->transport.get_endpoint = zenoh_get_endpoint_vt;
-    s->transport.bind         = zenoh_bind_vt;
-    s->transport.set_sink     = zenoh_set_sink_vt;
+    s->transport.channel      = zenoh_channel_vt;
+    s->transport.attach       = zenoh_attach_vt;
     s->transport.send_to      = zenoh_send_to_vt;
     return &s->transport;
 }
@@ -684,12 +574,6 @@ FSS_EXPORT void fss_transport_destroy(fss_transport_t *transport)
     if (s->recv_declared) {
         if (s->pubsub) z_drop(z_move(s->subscriber));
         else           z_drop(z_move(s->queryable));
-    }
-    /* Tear down a hosted artefact (open("<node>=<path>[@<ep>]")); the receive
-     * side is dropped above, so no handler can be calling into it. */
-    if (s->art_node) {
-        if (s->art_destroy) s->art_destroy(s->art_node);
-        if (s->art_dl)      dlclose(s->art_dl);
     }
     /* This view's recv side is dropped (joining its handlers); close the shared
      * process session only when the LAST view goes away. */

@@ -15,6 +15,7 @@
 
 add_subdirectory(control-protocol)
 add_subdirectory(orchestrator)
+add_subdirectory(placement)
 add_subdirectory(agent-core)
 add_subdirectory(model-loaders/cdylib)
 add_subdirectory(launcher)

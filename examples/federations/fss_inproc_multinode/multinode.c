@@ -19,6 +19,7 @@
  *   2. send_to one-shot path: t->send_to("a/in", ...).
  */
 #include "fss/transport_abi.h"
+#include "fss/runtime/placement.h"
 
 #include <dlfcn.h>
 #include <stdint.h>
@@ -58,40 +59,44 @@ int main(int argc, char *argv[])
         return 1;
     }
 
-    /* Open two independent echo nodes from the same artefact dll. */
-    char open_a[512], open_b[512];
-    snprintf(open_a, sizeof(open_a), "a=%s", argv[2]);
-    snprintf(open_b, sizeof(open_b), "b=%s", argv[2]);
-
-    fss_node_t *node_a = t->open(t->self, open_a);
+    /* Open two independent echo nodes from the same artefact dll via placement. */
+    fss_node_t *node_a = fss_place_construct("a", argv[2]);
     if (!node_a) {
         fprintf(stderr, "[FAIL] open node a\n");
         destroy_fn(t); dlclose(transport_dl);
         return 1;
     }
-    fss_node_t *node_b = t->open(t->self, open_b);
+    fss_node_t *node_b = fss_place_construct("b", argv[2]);
     if (!node_b) {
         fprintf(stderr, "[FAIL] open node b\n");
-        t->close(t->self, node_a);
+        fss_place_destroy(node_a);
         destroy_fn(t); dlclose(transport_dl);
         return 1;
     }
 
-    /* Bind local endpoints to each node's "in" endpoint. */
+    /* Bind local endpoints to each node's "in" endpoint via placement resolve. */
     fss_endpoint_t epA = {0};
     fss_endpoint_t epB = {0};
 
-    if (t->bind(t->self, &epA, "a/in") != FSS_SEND_OK) {
-        fprintf(stderr, "[FAIL] bind a/in\n");
-        t->close(t->self, node_a); t->close(t->self, node_b);
-        destroy_fn(t); dlclose(transport_dl);
-        return 1;
+    {
+        fss_endpoint_t *peer = fss_place_resolve("a/in");
+        if (!peer) {
+            fprintf(stderr, "[FAIL] bind a/in\n");
+            fss_place_destroy(node_a); fss_place_destroy(node_b);
+            destroy_fn(t); dlclose(transport_dl);
+            return 1;
+        }
+        epA.send = peer->receive; epA.send_ctx = peer->self;
     }
-    if (t->bind(t->self, &epB, "b/in") != FSS_SEND_OK) {
-        fprintf(stderr, "[FAIL] bind b/in\n");
-        t->close(t->self, node_a); t->close(t->self, node_b);
-        destroy_fn(t); dlclose(transport_dl);
-        return 1;
+    {
+        fss_endpoint_t *peer = fss_place_resolve("b/in");
+        if (!peer) {
+            fprintf(stderr, "[FAIL] bind b/in\n");
+            fss_place_destroy(node_a); fss_place_destroy(node_b);
+            destroy_fn(t); dlclose(transport_dl);
+            return 1;
+        }
+        epB.send = peer->receive; epB.send_ctx = peer->self;
     }
 
     /* --- Test 1: bound-channel delivery, independent routing --- */
@@ -111,39 +116,42 @@ int main(int argc, char *argv[])
 
     if (pa != 11) {
         fprintf(stderr, "[FAIL] epA: expected pa==11, got %u\n", (unsigned)pa);
-        t->close(t->self, node_a); t->close(t->self, node_b);
+        fss_place_destroy(node_a); fss_place_destroy(node_b);
         destroy_fn(t); dlclose(transport_dl);
         return 1;
     }
     if (pb != 21) {
         fprintf(stderr, "[FAIL] epB: expected pb==21, got %u\n", (unsigned)pb);
-        t->close(t->self, node_a); t->close(t->self, node_b);
+        fss_place_destroy(node_a); fss_place_destroy(node_b);
         destroy_fn(t); dlclose(transport_dl);
         return 1;
     }
 
-    /* --- Test 2: send_to one-shot --- */
+    /* --- Test 2: send_to one-shot via placement --- */
     uint8_t pc = 30;
     fss_carrier_t cc;
     memset(&cc, 0, sizeof(cc));
     cc.data_ptr  = &pc;
     cc.data_size = 1;
-    if (t->send_to(t->self, "a/in", &cc) != FSS_SEND_OK) {
-        fprintf(stderr, "[FAIL] send_to a/in returned non-OK\n");
-        t->close(t->self, node_a); t->close(t->self, node_b);
-        destroy_fn(t); dlclose(transport_dl);
-        return 1;
+    {
+        fss_endpoint_t *peer = fss_place_resolve("a/in");
+        if (!peer || !peer->receive || peer->receive(peer->self, &cc) != FSS_SEND_OK) {
+            fprintf(stderr, "[FAIL] send_to a/in returned non-OK\n");
+            fss_place_destroy(node_a); fss_place_destroy(node_b);
+            destroy_fn(t); dlclose(transport_dl);
+            return 1;
+        }
     }
     if (pc != 31) {
         fprintf(stderr, "[FAIL] send_to: expected pc==31, got %u\n", (unsigned)pc);
-        t->close(t->self, node_a); t->close(t->self, node_b);
+        fss_place_destroy(node_a); fss_place_destroy(node_b);
         destroy_fn(t); dlclose(transport_dl);
         return 1;
     }
 
     /* Teardown. */
-    t->close(t->self, node_a);
-    t->close(t->self, node_b);
+    fss_place_destroy(node_a);
+    fss_place_destroy(node_b);
     destroy_fn(t);
     dlclose(transport_dl);
 

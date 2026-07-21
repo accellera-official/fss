@@ -1,12 +1,12 @@
-# fss_shm_hosted_echo — Phase-1 smoke test: shm's universal open() hosts an
-# artefact (fss_minimal_echo) in-process and a carrier round-trips to it.
-# argv[1] = fss_shm module, argv[2] = fss_minimal_echo module.
+# fss_shm_hosted_echo — Phase-1 smoke test: shm's universal set_sink hosts an
+# artefact (fss_minimal_echo) in-process via placement and a carrier round-trips
+# to it.  argv[1] = fss_shm module, argv[2] = fss_minimal_echo module.
 
 add_executable(fss_shm_hosted_echo shm_hosted_echo.c)
 
 target_link_libraries(fss_shm_hosted_echo PRIVATE
     ${CMAKE_DL_LIBS}
-    fss-abi)
+    fss-abi fss-placement)
 
 set_target_properties(fss_shm_hosted_echo PROPERTIES
     C_STANDARD 11

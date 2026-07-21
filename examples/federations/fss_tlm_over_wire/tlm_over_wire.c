@@ -8,7 +8,7 @@
 
 /*
  * tlm_over_wire.c — a real TLM b_transport crossing a process boundary over
- * zenoh, with the pointer payload (txn::Data) inlined by the generic carrier
+ * zenoh, with the pointer payload (bus::Data) inlined by the generic carrier
  * serializer (fss/c/wire.h).  This is the end-to-end proof that pointer-
  * carriers federate over the wire — the half the round-trip transport enabled.
  *
@@ -28,11 +28,12 @@
  *   argv[3] = memory artefact dylib
  *
  * The carrier is the flat TLM form (id = FSS_TLM_ID, in-process meta with
- * txn::Data as fss:local-ptr); the transport serializes txn::Data's pointed-to
+ * bus::Data as fss:local-ptr); the transport serializes bus::Data's pointed-to
  * bytes onto the wire and the receiver's deserialize repoints it into a local
  * buffer before the SystemC foreign-receive path runs b_transport.
  */
 #include "fss/transport_abi.h"
+#include "fss/runtime/placement.h"
 #include "fss/endpoint.h"
 #include "fss/known_carriers/tlm_id.h"   /* FSS_TLM_ID / FSS_TLM_META */
 #include "fss/core_protocols/sim.h"      /* FSS_SIM_ID */
@@ -74,13 +75,13 @@ static void build_txn(uint8_t *region, uint8_t *payload, uint32_t cmd,
     memcpy(region + OFF_COMMAND, &cmd,  sizeof(cmd));
     memcpy(region + OFF_LENGTH,  &len,  sizeof(len));
     uint8_t *pp = payload;
-    memcpy(region + OFF_DATA, &pp, sizeof(pp));   /* txn::Data local-ptr */
+    memcpy(region + OFF_DATA, &pp, sizeof(pp));   /* bus::Data local-ptr */
     memset(c, 0, sizeof(*c));
     /* The host builds the complete (live-layout) TLM carrier — FSS_TLM_ID +
      * FSS_TLM_META, txn fields at their real offsets, the TypeId/vtable slot
      * left zero (the host has no live GP).  The zenoh transport FLATTENS it on
      * transmit (drops the non_serializable core::TypeId, re-hashes to the flat
-     * id, inlines txn::Data), so the wire carries the flat form and the SystemC
+     * id, inlines bus::Data), so the wire carries the flat form and the SystemC
      * receiver takes its foreign/meta-walk path — never mistaking these bytes
      * for a live tlm_generic_payload. */
     c->id        = FSS_TLM_ID;
@@ -91,12 +92,13 @@ static void build_txn(uint8_t *region, uint8_t *payload, uint32_t cmd,
 }
 
 /* Deliver a sim::event{Started} (code 2) to "<node>/fss/sim" to elaborate+run. */
-static void start_artefact(fss_transport_t *t, const char *sim_locator) {
+static void start_artefact(const char *sim_locator) {
     uint8_t buf[4]; uint32_t code = 2; memcpy(buf, &code, 4);   /* sim::EventCode::Started */
     fss_carrier_t c; memset(&c, 0, sizeof(c));
     c.id = FSS_SIM_ID; c.data_ptr = buf; c.data_size = 4;
     c.meta_ptr = (void *)FSS_SIM_META; c.meta_size = FSS_SIM_META_LEN;
-    t->send_to(t->self, sim_locator, &c);
+    fss_endpoint_t *ep = fss_place_resolve(sim_locator);
+    if (ep && ep->receive) ep->receive(ep->self, &c);
 }
 
 int main(int argc, char *argv[]) {
@@ -122,26 +124,29 @@ int main(int argc, char *argv[]) {
         destroy_fn_t  idestroy = (destroy_fn_t) dlsym(idl, "fss_transport_destroy");
         if (!zcreate || !set_sink || !icreate) { fprintf(stderr, "[FAIL] child dlsym\n"); _exit(1); }
 
-        /* Load the memory artefact over in-proc, get its TLM target endpoint. */
+        /* Load the memory artefact via placement, get its TLM target endpoint. */
         fss_transport_t *it = icreate(NULL);
-        char openspec[1024];
-        snprintf(openspec, sizeof(openspec), "mem=%s", mem);
-        fss_node_t *node = it->open(it->self, openspec);
+        fss_node_t *node = fss_place_construct("mem", mem);
         if (!node) { fprintf(stderr, "[FAIL] child open memory artefact\n"); _exit(1); }
 
         /* Resolve the target endpoint, then start the artefact (elaborate+run). */
-        fss_endpoint_t *tgt = it->get_endpoint(it->self, node, "socket");
-        start_artefact(it, "mem/fss/sim");
+        fss_endpoint_t *tgt = fss_place_endpoint(node, "socket");
+        start_artefact("mem/fss/sim");
 
         if (!tgt) { fprintf(stderr, "[FAIL] child get_endpoint(socket)\n"); _exit(1); }
 
-        /* Bridge zenoh → the artefact's target endpoint. */
-        fss_transport_t *zt = zcreate("key=" KEY ";listen=" ENDPOINT);
+        /* Bridge zenoh → the artefact's target endpoint.  Round-trip channel
+         * (TLM b_transport writes a response back); attach the target as sink. */
+        fss_transport_t *zt = zcreate("listen=" ENDPOINT);
         if (!zt) { fprintf(stderr, "[FAIL] child zenoh create\n"); _exit(1); }
-        set_sink(zt, tgt);
+        fss_channel_t *zch = zt->channel(zt->self, KEY, 1 /*round_trip*/, 1 /*owner*/, NULL, 0);
+        if (!zch) { fprintf(stderr, "[FAIL] child zenoh channel " KEY "\n"); _exit(1); }
+        zt->attach(zt->self, zch, tgt, FSS_ROLE_TARGET);
+        (void)set_sink;
 
         msleep(1500);
         zdestroy(zt);
+        fss_place_destroy(node);
         if (idestroy) idestroy(it);
         _exit(0);
     }
@@ -153,11 +158,14 @@ int main(int argc, char *argv[]) {
     destroy_fn_t zdestroy = (destroy_fn_t)dlsym(zdl, "fss_transport_destroy");
 
     msleep(400);
-    fss_transport_t *zt = zcreate("key=" KEY ";connect=" ENDPOINT);
+    fss_transport_t *zt = zcreate("connect=" ENDPOINT);
     if (!zt) { fprintf(stderr, "[FAIL] parent zenoh create\n"); int ws; waitpid(pid,&ws,0); return 1; }
 
+    fss_channel_t *zch = zt->channel(zt->self, KEY, 1 /*round_trip*/, 0 /*attacher*/, NULL, 0);
+    if (!zch) { fprintf(stderr, "[FAIL] parent zenoh channel " KEY "\n"); zdestroy(zt); int ws; waitpid(pid,&ws,0); return 1; }
+
     fss_endpoint_t ep = {0};
-    if (zt->bind(zt->self, &ep, KEY) != FSS_SEND_OK || !ep.send) {
+    if (zt->attach(zt->self, zch, &ep, FSS_ROLE_INITIATOR) != FSS_SEND_OK || !ep.send) {
         fprintf(stderr, "[FAIL] parent bind\n");
         zdestroy(zt); int ws; waitpid(pid,&ws,0); return 1;
     }
@@ -200,7 +208,7 @@ int main(int argc, char *argv[]) {
 
     if (pass) {
         printf("[OK] tlm-over-wire: b_transport write+read round-tripped over zenoh "
-               "with txn::Data inlined\n");
+               "with bus::Data inlined\n");
         return 0;
     }
     return 1;

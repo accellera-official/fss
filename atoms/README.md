@@ -28,7 +28,7 @@ The atom mechanism is normatively specified in
 | Namespace  | Purpose                                                       |
 |------------|---------------------------------------------------------------|
 | `core::`   | FSS format primitives (Extensions, the sub-meta marker).      |
-| `txn::`    | Transactional interaction: locator + operation + payload + result (TLM read/write is one instantiation). |
+| `bus::`    | Transactional interaction: locator + operation + payload + result (TLM read/write is one instantiation). |
 | `config::` | Configuration parameter exchange (generic; SystemC-CCI is one binding mapping). |
 | `sim::`    | Simulation lifecycle: phase transitions and the readiness wave. |
 | `time::`   | Simulation-time windows (`Lower`/`Upper` bound at a `Unit` resolution) for federation time-sync. |
@@ -40,7 +40,7 @@ Anticipated future namespaces (added when concrete consumers appear):
 
 1. Pick a namespace; create a new one if no existing namespace fits.
    Reserve `core::` for FSS format primitives.  (Prefer reusing a shared
-   `txn::` role over minting a near-duplicate atom; a field that is genuinely
+   `bus::` role over minting a near-duplicate atom; a field that is genuinely
    protocol-specific and not reusable vocabulary is defined *inline* in its
    carrier composition, not here — cf. `tlm::GpOption`, `can::Ide`.)
 2. Choose the qname, `wire` type, and version (start at `1`).  A shared role

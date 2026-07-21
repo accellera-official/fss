@@ -24,7 +24,7 @@ endif()
 add_executable(fss_sc_federation_host federation.c)
 
 target_link_libraries(fss_sc_federation_host PRIVATE
-    fss-abi ${CMAKE_DL_LIBS})
+    fss-abi fss-placement ${CMAKE_DL_LIBS})
 
 # federation.c includes the generated fss/core_protocols/sim.h (FSS_SIM_ID).
 target_include_directories(fss_sc_federation_host PRIVATE

@@ -1,5 +1,5 @@
 {
-  qname:            'txn::Operation',
+  qname:            'bus::Operation',
   version:          1,
   wire:             'uint',
   description:      'The operation: Read=request data, Write=deliver data, Ignore=address-only/no-op. Width and wire encoding are per-carrier (a CAN frame overrides the encoding).',

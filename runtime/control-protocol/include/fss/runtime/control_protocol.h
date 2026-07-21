@@ -39,8 +39,8 @@ extern "C" {
 enum {
     FSS_OP_PING      = 0,
     FSS_OP_CONSTRUCT = 1,   /* arg0=node name, arg1=model locator (dll path) */
-    FSS_OP_SERVER    = 2,   /* inbound channel: create[-rr] arg1, set_sink -> arg0 (node/ep) */
-    FSS_OP_CLIENT    = 3,   /* outbound channel: attach[-rr] arg1, bind arg0 (node/ep) -> arg1/arg2 */
+    FSS_OP_SERVER    = 2,   /* inbound channel: create[-rr] arg1, attach TARGET -> arg0 (node/ep) */
+    FSS_OP_CLIENT    = 3,   /* outbound channel: attach[-rr] arg1, attach INITIATOR arg0 (node/ep) -> arg1/arg2 */
     FSS_OP_ARM       = 4,   /* local_sim(arg0 node/ep, SIM_BOUND) */
     FSS_OP_BIND      = 5,   /* in-process edge INSIDE the agent: arg0 (node/ep) .send -> arg1 (node/ep) */
     FSS_OP_STOP      = 6,   /* a non-counting agent's teardown trigger (orchestrator-driven) */

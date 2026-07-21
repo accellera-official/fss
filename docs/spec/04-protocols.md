@@ -20,7 +20,7 @@ A composition entry MUST contain:
 
 | key            | meaning                                                                                          |
 |----------------|--------------------------------------------------------------------------------------------------|
-| `atom`         | The full atom record from the imported barrel (e.g. `txn.Locator`), carrying `qname`, `version`, `wire`, `mutable_by`, `read_by`, `phase`, etc. |
+| `atom`         | The full atom record from the imported barrel (e.g. `bus.Locator`), carrying `qname`, `version`, `wire`, `mutable_by`, `read_by`, `phase`, etc. |
 | `byte_offset`  | Offset within the data region where this atom's bytes begin.                                     |
 
 A composition entry MAY contain:
@@ -28,7 +28,7 @@ A composition entry MAY contain:
 | key         | when to include                                                                                   |
 |-------------|---------------------------------------------------------------------------------------------------|
 | `byte_size` | REQUIRED for `bstr`, `tstr`, `uint`, and `int` (no implicit size; see [02-encodings.md](02-encodings.md) §CDDL profile).  MUST NOT be present for fixed-width CDDL types (`uint .size N`, `int .size N`, `float32`/`float64`, `bool`) — the `wire` width is authoritative.  MAY be omitted for `fss:local-ptr` / `fss:local-ptr-nul` (implicit 8 = sizeof(void*) on 64-bit); an explicit value overrides.  MUST NOT be present on a `sub-meta` entry (it carries no data bytes). |
-| `layout`    | In-process flat-layout override (e.g. `txn::Data` is a plain `bstr` in the registry but `fss:local-ptr` in the in-process TLM composition), or `sub-meta` for an extension slot.  See [02-encodings.md](02-encodings.md) §FSS layout constructs. |
+| `layout`    | In-process flat-layout override (e.g. `bus::Data` is a plain `bstr` in the registry but `fss:local-ptr` in the in-process TLM composition), or `sub-meta` for an extension slot.  See [02-encodings.md](02-encodings.md) §FSS layout constructs. |
 | `attrs`     | Layout-specific parameters (`length_at` for `fss:local-ptr`, etc.).                               |
 | `encoding`  | Override the atom's `default_encoding` for this carrier's wire values, while retaining the shared meaning names.  The effective encoding (this field if present, else `default_encoding`) is recorded in the carrier meta and contributes to the carrier id (see [02-encodings.md](02-encodings.md) §Deferred enum encoding). |
 
@@ -41,27 +41,27 @@ The wire-format meta (defined in [01-carrier.md](01-carrier.md) §Entry shape) i
 // portable wire form is NOT authored: a transport derives it at runtime by
 // dropping the non_serializable core::TypeId atom, inlining the fss:local-ptr
 // payloads, and re-hashing (see 02-encodings.md §core::TypeId, §Flat form).
-local txn  = import '../../atoms/txn.libsonnet';
+local bus  = import '../../atoms/bus.libsonnet';
 local core = import '../../atoms/core.libsonnet';
 
 {
   name: 'tlm::transaction',
   atoms: [
     { atom: core.TypeId,          byte_offset:  0, byte_size: 8 },   // vtable ptr; non_serializable
-    { atom: txn.Locator,          byte_offset:  8, byte_size: 8 },   // uint, 8 bytes
-    { atom: txn.Operation,        byte_offset: 16, byte_size: 4 },   // uint, 4 bytes; default enc Read=0/Write=1/Ignore=2
-    { atom: txn.Data,             byte_offset: 24,
+    { atom: bus.Locator,          byte_offset:  8, byte_size: 8 },   // uint, 8 bytes
+    { atom: bus.Operation,        byte_offset: 16, byte_size: 4 },   // uint, 4 bytes; default enc Read=0/Write=1/Ignore=2
+    { atom: bus.Data,             byte_offset: 24,
       layout: 'fss:local-ptr',
-      attrs:  { length_at: 'txn::Length' } },
-    { atom: txn.Length,           byte_offset: 32, byte_size: 4 },   // uint, 4 bytes
-    { atom: txn.Status,           byte_offset: 36, byte_size: 4 },   // int, 4 bytes; enc Ok=1/Incomplete=0/…
-    { atom: txn.DmiAllowed,       byte_offset: 40 },
-    { atom: txn.ByteEnable,       byte_offset: 48,
+      attrs:  { length_at: 'bus::Length' } },
+    { atom: bus.Length,           byte_offset: 32, byte_size: 4 },   // uint, 4 bytes
+    { atom: bus.Status,           byte_offset: 36, byte_size: 4 },   // int, 4 bytes; enc Ok=1/Incomplete=0/…
+    { atom: bus.DmiAllowed,       byte_offset: 40 },
+    { atom: bus.ByteEnable,       byte_offset: 48,
       layout: 'fss:local-ptr',
-      attrs:  { length_at: 'txn::ByteEnableLength' } },
-    { atom: txn.ByteEnableLength, byte_offset: 56 },
-    { atom: txn.StreamingWidth,   byte_offset: 60 },
-    // tlm::GpOption — TLM memory-management artifact; not a reusable txn:: atom;
+      attrs:  { length_at: 'bus::ByteEnableLength' } },
+    { atom: bus.ByteEnableLength, byte_offset: 56 },
+    { atom: bus.StreamingWidth,   byte_offset: 60 },
+    // tlm::GpOption — TLM memory-management artifact; not a reusable bus:: atom;
     // no meaning on b_transport.  Defined inline (cf. 03-atoms.md §Sharing principle).
     { atom: {
         qname:            'tlm::GpOption',
@@ -106,9 +106,9 @@ A protocol's behaviour is specified at two scales:
 
 ## Roles
 
-The `initiator` and `target` roles are positional in a binding —
-the spec does NOT specify which side of `bind(local, peer_locator)` is
-`initiator` and which is `target`.  The
+The `initiator` and `target` roles are the two sides of an `attach` —
+the same `fss_role` a transport takes (`FSS_ROLE_INITIATOR` /
+`FSS_ROLE_TARGET`).  The
 protocol's behaviour determines the roles: the side that constructs
 and sends a carrier is its initiator; the side that mutates and
 returns it is its target.  Symmetric protocols use `either` and
@@ -125,9 +125,12 @@ configuration flag: a transport selects request/reply vs send-only by
 inspecting the protocol, never by hand.  It is the same predicate that
 forbids fan-out of write-back protocols (see
 [00-object-model.md](00-object-model.md) §Fan-in and fan-out).  By this
-rule `tlm::transaction` (`txn::Status`), `config::param_request`
+rule the register-write carriers that carry `bus::Status`
+(`tlm::transaction`, `fmireg::write`, `rustreg::write`), `config::param_request`
 (`config::Status`), `control::instr` (`control::Status`), and `sim::event` (`sim::Status`) are round-trip,
-while `can::frame` and `time::window` are one-way.
+while the CAN frames (`sccan::frame`, `fmican::frame`, `rustcan::frame`,
+`pycan::frame`), a `bus::Status`-less register-write (`pyreg::write`), and
+`time::window` are one-way.
 
 ## Extensions: `core::Extensions`
 
@@ -212,7 +215,7 @@ they remain in the carrier for downstream hops.
 
 Protocol compositions are authored as Jsonnet (`.jsonnet`), importing
 per-namespace barrel files from `atoms/` and referencing atoms
-by field access (e.g. `txn.Locator`).  The `atom` field in each entry
+by field access (e.g. `bus.Locator`).  The `atom` field in each entry
 holds the full atom record; intrinsic data resolves at compile time.
 
 The atom registry at `atoms/` is shared by two kinds of carrier composition:

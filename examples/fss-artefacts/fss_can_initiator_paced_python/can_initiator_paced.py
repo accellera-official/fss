@@ -11,29 +11,33 @@ that emits 16 CAN TX register-WRITEs on "socket", one every 12 quanta (12 µs).
 Back-pressure is pacing — the producer is SLOWER than the controller's 10-quantum
 drain, so the FIFO (cap 4) never overflows and all 16 frames are delivered.
 
+R12 — hop1 is a REGISTER WRITE into the controller, and this initiator emits its
+OWN native carrier for it: pyreg::write ({bus::Locator u64@0, bus::Operation u64@8,
+bus::Length u64@16, bus::Data@24 inline(8)}).  All fields are bus:: atoms, so the
+controller reads it by meta-resolving qnames with no bridge.  bus::Data is carried
+INLINE (the classic register form: ≤8 bytes), so there is no payload pointer to
+keep alive.  pyreg::write is ONE-WAY (no bus::Status): a paced producer never polls.
+
 Loader contract (tick extension): tick(now_ps) is called once per quantum (1 µs)
 by the loader's clock thread.  Returns an iterable of send-specs
 (out_name, carrier_id, data, meta) — same tuple shape as start().  Has tick() →
 loader gives it stop-on-detach (no done() needed; the controller's detach stops us).
 """
-import ctypes
 import json
 import struct
 
-from tlm_flat import (
-    FSS_TLM_FLAT_ID,
-    FSS_TLM_FLAT_META,
-    FSS_TLM_OFF_txn_Locator,
-    FSS_TLM_OFF_txn_Operation,
-    FSS_TLM_OFF_txn_Length,
-    FSS_TLM_OFF_txn_Data,
-    FSS_TLM_OFF_txn_StreamingWidth,
+from pyreg_write import (
+    FSS_PYREG_FLAT_ID,
+    FSS_PYREG_FLAT_META,
+    FSS_PYREG_OFF_bus_Locator,
+    FSS_PYREG_OFF_bus_Operation,
+    FSS_PYREG_OFF_bus_Length,
+    FSS_PYREG_OFF_bus_Data,
 )
 
 CAN_ID = 0x100
 DLC = 8
-GP_BYTES = 72          # covers every flat field offset (highest is tlm::GpOption@64)
-PAYLOAD_OFF = GP_BYTES  # payload appended right after the GP fields
+REG_BYTES = 32          # pyreg::write core data region (Locator/Operation/Length/Data)
 DEFAULT_FRAMES = 16
 DEFAULT_PRODUCE_EVERY = 12   # quanta between frames (strictly > drain's 10 → no overflow)
 
@@ -47,7 +51,6 @@ class CanInitiatorPaced:
         self.name = name
         self._ticks = 0
         self._sent = 0
-        self._keep = []   # keep ctypes buffers alive (Data is a self-pointer)
         self._frames = DEFAULT_FRAMES
         self._produce_every = DEFAULT_PRODUCE_EVERY
 
@@ -69,18 +72,14 @@ class CanInitiatorPaced:
             return []
 
         i = self._sent
-        buf = (ctypes.c_uint8 * (GP_BYTES + 8))()
-        addr = ctypes.addressof(buf)
-        struct.pack_into("<Q", buf, FSS_TLM_OFF_txn_Locator, CAN_ID)
-        struct.pack_into("<I", buf, FSS_TLM_OFF_txn_Operation, 1)  # Write
-        struct.pack_into("<I", buf, FSS_TLM_OFF_txn_Length, DLC)
-        struct.pack_into("<I", buf, FSS_TLM_OFF_txn_StreamingWidth, DLC)
+        # Build a pyreg::write register-write; bus::Data carried INLINE.
+        reg = bytearray(REG_BYTES)
+        struct.pack_into("<Q", reg, FSS_PYREG_OFF_bus_Locator, CAN_ID)
+        struct.pack_into("<Q", reg, FSS_PYREG_OFF_bus_Operation, 1)  # Write
+        struct.pack_into("<Q", reg, FSS_PYREG_OFF_bus_Length, DLC)
         # Payload: byte0 = frame index, bytes 1..7 = 1..7 (matches can_initiator.py).
-        buf[PAYLOAD_OFF] = i & 0xFF
+        reg[FSS_PYREG_OFF_bus_Data] = i & 0xFF
         for b in range(1, 8):
-            buf[PAYLOAD_OFF + b] = b
-        # txn::Data (fss:local-ptr) → payload within this same buffer.
-        struct.pack_into("<Q", buf, FSS_TLM_OFF_txn_Data, addr + PAYLOAD_OFF)
-        self._keep.append(buf)
+            reg[FSS_PYREG_OFF_bus_Data + b] = b
         self._sent += 1
-        return [("socket", FSS_TLM_FLAT_ID, buf, FSS_TLM_FLAT_META)]
+        return [("socket", FSS_PYREG_FLAT_ID, bytes(reg), FSS_PYREG_FLAT_META)]

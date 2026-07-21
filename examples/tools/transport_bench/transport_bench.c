@@ -19,10 +19,11 @@
  *       the call.
  *
  *   shm mode:
- *     - fork(); child = create("create:bench") + fss_shm_set_sink (counting sink
- *       that just increments a counter until N frames received, then signals done
- *       via a pipe).  Parent = create("attach:bench") + bind + time N ep.send()
- *       calls.  The SPSC ring (256 slots) uses sem_wait/sem_post as doorbell;
+ *     - fork(); child = create("") + channel("bench", owner=1) + attach TARGET
+ *       (counting sink that increments a counter until N frames received, then
+ *       signals done via a pipe).  Parent = create("") + channel("bench",
+ *       owner=0) + attach INITIATOR + time N ep.send() calls.  The SPSC ring
+ *       (256 slots) uses sem_wait/sem_post as doorbell;
  *       each send crosses the process boundary via two semaphore ops PLUS one
  *       memcpy of the data region into the ring slot.
  *
@@ -43,6 +44,7 @@
 
 #include "fss/transport_abi.h"
 #include "fss/endpoint.h"
+#include "fss/runtime/placement.h"
 
 #include <dlfcn.h>
 #include <stdint.h>
@@ -104,17 +106,18 @@ static int bench_inproc(const char *inproc_mod, const char *echo_mod, long N)
     fss_transport_t *t = create_fn(NULL);
     if (!t) { fprintf(stderr, "[FAIL] inproc create\n"); dlclose(dl); return 1; }
 
-    /* open the echo artefact as node "echo" */
-    char open_spec[512];
-    snprintf(open_spec, sizeof(open_spec), "echo=%s", echo_mod);
-    fss_node_t *node = t->open(t->self, open_spec);
+    /* open the echo artefact as node "echo" via placement */
+    fss_node_t *node = fss_place_construct("echo", echo_mod);
     if (!node) { fprintf(stderr, "[FAIL] open echo node\n"); destroy_fn(t); dlclose(dl); return 1; }
 
     fss_endpoint_t ep = {0};
-    if (t->bind(t->self, &ep, "echo/in") != FSS_SEND_OK || !ep.send) {
+    /* Direct wire: resolve echo/in and install send */
+    fss_endpoint_t *peer = fss_place_resolve("echo/in");
+    if (!peer) {
         fprintf(stderr, "[FAIL] bind echo/in\n");
-        t->close(t->self, node); destroy_fn(t); dlclose(dl); return 1;
+        fss_place_destroy(node); destroy_fn(t); dlclose(dl); return 1;
     }
+    ep.send = peer->receive; ep.send_ctx = peer->self;
 
     uint8_t buf[16];
     fss_carrier_t c;
@@ -131,7 +134,7 @@ static int bench_inproc(const char *inproc_mod, const char *echo_mod, long N)
                run + 1, (t1 - t0) / (double)N, (unsigned)buf[0], N);
     }
 
-    t->close(t->self, node);
+    fss_place_destroy(node);
     destroy_fn(t);
     dlclose(dl);
     return 0;
@@ -188,15 +191,20 @@ static int bench_shm(const char *shm_mod, long N)
             fprintf(stderr, "[FAIL] child dlsym: %s\n", dlerror()); _exit(1);
         }
 
-        fss_transport_t *t = create_fn("create:bench");
+        fss_transport_t *t = create_fn("");
         if (!t) { fprintf(stderr, "[FAIL] child create transport\n"); _exit(1); }
+
+        /* Provision the one-way channel (owner), then attach the counting sink. */
+        fss_channel_t *ch = t->channel(t->self, "bench", 0 /*round_trip*/, 1 /*owner*/, NULL, 0);
+        if (!ch) { fprintf(stderr, "[FAIL] child channel bench\n"); _exit(1); }
 
         /* The child must drain ALL runs' frames before signalling done. */
         shm_rx_state rx = {0, total, pipefd[1]};
         fss_endpoint_t sink = {0};
         sink.self    = &rx;
         sink.receive = shm_sink_receive;
-        set_sink(t, &sink);
+        t->attach(t->self, ch, &sink, FSS_ROLE_TARGET);
+        (void)set_sink;
 
         /* Wait with generous timeout (60 s) for all total frames. */
         for (int i = 0; i < 60000 && rx.count < total; i++)
@@ -220,21 +228,29 @@ static int bench_shm(const char *shm_mod, long N)
         fprintf(stderr, "[FAIL] parent dlsym: %s\n", dlerror()); return 1;
     }
 
-    /* Retry attach while child creates the segment. */
-    fss_transport_t *t = NULL;
-    for (int i = 0; i < 400 && !t; i++) {
-        t = create_fn("attach:bench");
-        if (!t) msleep(5);
-    }
+    /* Create the session, then attach to the channel, retrying while the child
+     * creates the segment. */
+    fss_transport_t *t = create_fn("");
     if (!t) {
-        fprintf(stderr, "[FAIL] parent attach transport (child never created segment)\n");
+        fprintf(stderr, "[FAIL] parent create transport\n");
         dlclose(dl);
+        int ws = 0; waitpid(pid, &ws, 0);
+        return 1;
+    }
+    fss_channel_t *ch = NULL;
+    for (int i = 0; i < 400 && !ch; i++) {
+        ch = t->channel(t->self, "bench", 0 /*round_trip*/, 0 /*attacher*/, NULL, 0);
+        if (!ch) msleep(5);
+    }
+    if (!ch) {
+        fprintf(stderr, "[FAIL] parent attach channel (child never created segment)\n");
+        destroy_fn(t); dlclose(dl);
         int ws = 0; waitpid(pid, &ws, 0);
         return 1;
     }
 
     fss_endpoint_t ep = {0};
-    if (t->bind(t->self, &ep, "bench/bench_rx") != FSS_SEND_OK || !ep.send) {
+    if (t->attach(t->self, ch, &ep, FSS_ROLE_INITIATOR) != FSS_SEND_OK || !ep.send) {
         fprintf(stderr, "[FAIL] parent bind bench/bench_rx\n");
         destroy_fn(t); dlclose(dl);
         int ws = 0; waitpid(pid, &ws, 0);

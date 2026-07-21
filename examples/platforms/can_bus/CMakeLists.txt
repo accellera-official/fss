@@ -57,7 +57,7 @@ endif()
 
 add_executable(fss_can_platform_host platform_host.c)
 target_link_libraries(fss_can_platform_host PRIVATE
-    fss-abi
+    fss-abi fss-placement
     ${CMAKE_DL_LIBS})
 target_include_directories(fss_can_platform_host PRIVATE
     $<TARGET_PROPERTY:fss-sim-id,INTERFACE_INCLUDE_DIRECTORIES>
@@ -216,3 +216,32 @@ foreach(init ${_INIT_LANGS})
     endforeach()
   endforeach()
 endforeach()
+
+# ── Combined single-artefact CAN federation (label "combined") ───────────────
+# One artefact builds all three CAN models in ONE SystemC kernel; the two internal
+# edges are ordinary in-process FSS edges that take the binding's same-thread fast
+# path.  This isolates the FSS carrier cost from the federation/time-sync cost:
+# contrast COMBINED PERF with the three-kernel platform_can_inproc_inproc_sc_sc_sc
+# number.  Correctness test at the default frame count; the perf run is manual
+# (pass --frames N).
+if(TARGET fss_can_combined_systemc)
+    add_executable(fss_can_combined_host combined_host.c)
+    target_link_libraries(fss_can_combined_host PRIVATE
+        fss-abi fss-placement ${CMAKE_DL_LIBS})
+    target_include_directories(fss_can_combined_host PRIVATE
+        $<TARGET_PROPERTY:fss-sim-id,INTERFACE_INCLUDE_DIRECTORIES>
+        $<TARGET_PROPERTY:fss-config-id,INTERFACE_INCLUDE_DIRECTORIES>)
+    set_target_properties(fss_can_combined_host PROPERTIES
+        C_STANDARD 11 C_STANDARD_REQUIRED ON)
+    add_dependencies(fss_can_combined_host
+        fss_can_combined_systemc fss-sim-id-gen fss-config-id-gen)
+
+    add_test(NAME fss_can_combined
+        COMMAND fss_can_combined_host
+            --combined $<TARGET_FILE:fss_can_combined_systemc>
+            --frames 16)
+    set_tests_properties(fss_can_combined PROPERTIES
+        PASS_REGULAR_EXPRESSION "PLATFORM CAN COMBINED PASS: acked=16/16"
+        TIMEOUT 120
+        LABELS "combined")
+endif()

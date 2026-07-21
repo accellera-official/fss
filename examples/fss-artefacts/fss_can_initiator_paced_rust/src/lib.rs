@@ -14,7 +14,14 @@
 //! the same frame is retried next tick.  Once all 16 are accepted, idles (keeps the
 //! clock alive) until the controller detaches, triggering teardown cascade.
 //!
-//!   "socket"   outbound — flat tlm::transaction WRITE round-trip; bound to ctrl/"tx".
+//! R12 — hop1 is a REGISTER WRITE into the controller, and this initiator emits its
+//! OWN native carrier for it: rustreg::write ({bus::Data@0 inline(8), bus::Locator
+//! u32@8, bus::Length u32@12, bus::Operation u32@16, bus::Status i32@20}), NOT a
+//! repacked flat TLM.  All fields are bus:: atoms, so the controller reads it by
+//! meta-resolving qnames with no bridge.  bus::Data is carried INLINE (the classic
+//! register form: ≤8 bytes), so there is no payload pointer to keep alive.
+//!
+//!   "socket"   outbound — rustreg::write register-write (round-trip); bound to ctrl/"tx".
 //!   "fss/time" — timing-peer port (TimeSync, one downstream peer = controller).
 
 use fss::{Artefact, Carrier, Endpoint, Node, TimeSync};
@@ -23,15 +30,15 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 #[allow(dead_code, non_upper_case_globals)]
-mod tlm {
-    include!(concat!(env!("FSS_TLM_FLAT_RS")));
+mod rustreg {
+    include!(concat!(env!("FSS_RUSTREG_RS")));
 }
-use tlm::*;
+use rustreg::*;
 
 const FRAMES: u32 = 16;
 const CAN_ID: u32 = 0x100;
 const DLC: u32 = 8;
-const GP_BYTES: usize = 72; // covers all field offsets incl. GpOption@64
+const REG_BYTES: usize = 24; // rustreg::write core data region
 
 /// Stable *mut Endpoint promised to outlive the clock thread (Node owns it).
 struct SendPtr(*mut Endpoint);
@@ -78,42 +85,35 @@ impl Artefact for CanInitiatorPacedRust {
                         return; // idle — keep clock alive until peer detaches
                     }
                     let i = sent;
-                    let mut payload = [0u8; 8];
-                    payload[0] = (i & 0xFF) as u8; // frame index → last_b0=15 on frame 15
-                    for (b, slot) in payload.iter_mut().enumerate().skip(1) {
-                        *slot = b as u8;
-                    }
 
-                    let mut gp = [0u8; GP_BYTES];
-                    gp[FSS_TLM_OFF_txn_Locator..FSS_TLM_OFF_txn_Locator + 8]
-                        .copy_from_slice(&(CAN_ID as u64).to_le_bytes());
-                    gp[FSS_TLM_OFF_txn_Operation..FSS_TLM_OFF_txn_Operation + 4]
+                    // Build a rustreg::write register-write; bus::Data carried INLINE.
+                    let mut reg = [0u8; REG_BYTES];
+                    reg[FSS_RUSTREG_OFF_bus_Data] = (i & 0xFF) as u8; // payload[0] = frame index
+                    for b in 1..8usize {
+                        reg[FSS_RUSTREG_OFF_bus_Data + b] = b as u8;
+                    }
+                    reg[FSS_RUSTREG_OFF_bus_Locator..FSS_RUSTREG_OFF_bus_Locator + 4]
+                        .copy_from_slice(&CAN_ID.to_le_bytes());
+                    reg[FSS_RUSTREG_OFF_bus_Length..FSS_RUSTREG_OFF_bus_Length + 4]
+                        .copy_from_slice(&DLC.to_le_bytes());
+                    reg[FSS_RUSTREG_OFF_bus_Operation..FSS_RUSTREG_OFF_bus_Operation + 4]
                         .copy_from_slice(&1u32.to_le_bytes()); // Write=1
-                    gp[FSS_TLM_OFF_txn_Length..FSS_TLM_OFF_txn_Length + 4]
-                        .copy_from_slice(&DLC.to_le_bytes());
-                    gp[FSS_TLM_OFF_txn_StreamingWidth..FSS_TLM_OFF_txn_StreamingWidth + 4]
-                        .copy_from_slice(&DLC.to_le_bytes());
-                    // fss:local-ptr: payload address valid across the synchronous call
-                    let pp = payload.as_ptr() as u64;
-                    gp[FSS_TLM_OFF_txn_Data..FSS_TLM_OFF_txn_Data + 8]
-                        .copy_from_slice(&pp.to_le_bytes());
-                    // Clear Status before the round-trip
-                    gp[FSS_TLM_OFF_txn_Status..FSS_TLM_OFF_txn_Status + 4]
-                        .copy_from_slice(&0i32.to_le_bytes());
+                    reg[FSS_RUSTREG_OFF_bus_Status..FSS_RUSTREG_OFF_bus_Status + 4]
+                        .copy_from_slice(&0i32.to_le_bytes()); // clear before round-trip
 
                     let mut c = Carrier {
-                        id: FSS_TLM_FLAT_ID,
-                        data_ptr: gp.as_mut_ptr() as *mut c_void,
-                        data_size: GP_BYTES as u64,
-                        meta_ptr: FSS_TLM_FLAT_META.as_ptr() as *mut c_void,
-                        meta_size: FSS_TLM_FLAT_META.len() as u64,
+                        id: FSS_RUSTREG_FLAT_ID,
+                        data_ptr: reg.as_mut_ptr() as *mut c_void,
+                        data_size: REG_BYTES as u64,
+                        meta_ptr: FSS_RUSTREG_FLAT_META.as_ptr() as *mut c_void,
+                        meta_size: FSS_RUSTREG_FLAT_META.len() as u64,
                     };
                     unsafe {
                         fss::send_on(socket as *mut Endpoint, &mut c);
                     }
-                    // Read Status written back by the in-proc controller
+                    // Read Status written back by the in-proc controller.
                     let status = i32::from_le_bytes(
-                        gp[FSS_TLM_OFF_txn_Status..FSS_TLM_OFF_txn_Status + 4]
+                        reg[FSS_RUSTREG_OFF_bus_Status..FSS_RUSTREG_OFF_bus_Status + 4]
                             .try_into()
                             .unwrap(),
                     );

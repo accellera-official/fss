@@ -27,7 +27,7 @@ endif()
 add_executable(fss_load_probe load_probe.cpp)
 
 target_link_libraries(fss_load_probe PRIVATE
-    ${CMAKE_DL_LIBS} fss-known-carrier-tlm fss-lang-c-meta SystemC::systemc)
+    ${CMAKE_DL_LIBS} fss-known-carrier-tlm fss-lang-c-meta fss-placement SystemC::systemc)
 
 target_include_directories(fss_load_probe PRIVATE
     $<TARGET_PROPERTY:fss-sim-id,INTERFACE_INCLUDE_DIRECTORIES>)

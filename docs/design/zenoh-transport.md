@@ -91,7 +91,7 @@ A real SystemC-TLM `b_transport` crosses the boundary over zenoh, proven by the
 `fss_tlm_over_wire` federation test (a host writes then reads a SystemC memory
 artefact's RAM; the read returns the written bytes with an Ok status).  This
 needs more than the round-trip: a TLM carrier is a **pointer-carrier** — its
-`data_ptr` points to a separate payload of `txn::Length` bytes (and
+`data_ptr` points to a separate payload of `bus::Length` bytes (and
 `byte_enable_ptr` to another) — so the pointer is meaningless to the peer.
 
 The fix is the **generic carrier serializer** (`languages/core-c`,
@@ -103,7 +103,7 @@ The fix is the **generic carrier serializer** (`languages/core-c`,
 2. **Deserialize** (transport receive): rebuild the flat region and repoint each
    pointer field at the inlined bytes laid into a scratch arena
    (`fss_carrier_deserialize`).  The SystemC receiver's existing foreign/flat
-   path then reads `txn::Data` as a (now valid, local) pointer and runs
+   path then reads `bus::Data` as a (now valid, local) pointer and runs
    `b_transport`.
 3. **Write-back** (transport reply): the receiver re-serializes the mutated
    carrier; the sender overlays scalars (Status) and copies read data back into
@@ -115,7 +115,7 @@ same capability for free.  Before transmitting, the transport calls
 `fss_meta_flatten`: it **drops the non-serialisable `core::TypeId` atom** (and
 inlines the `fss:local-ptr` payloads) and **re-hashes the reduced meta** to derive
 the **flat carrier id** (`0xa16da8f9ada715fe`), distinct from `FSS_TLM_ID`
-(`0x2d78b3549c3da10d`, the live id).  The wire therefore carries the flat id and
+(`0xb22e5166992195b9`, the live id).  The wire therefore carries the flat id and
 the flat meta — never the live id — so the receiver's `id == FSS_TLM_ID` fast-path
 gate is false and it never casts deserialised wire bytes as a live object.  This
 id split is the whole mechanism; see `docs/spec/02-encodings.md` §core::TypeId and

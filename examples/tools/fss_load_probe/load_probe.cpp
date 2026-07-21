@@ -9,18 +9,21 @@
 /*
  * fss_load_probe — in-proc receive-path smoke test for a SystemC FSS artefact.
  *
- * Opens an artefact .dylib via the in-proc transport and exercises bind +
- * fss_send on the data path, send_to for lifecycle, and the three receive
- * paths plus reject:
+ * Opens an artefact .dylib via the in-proc transport and exercises the data
+ * path + lifecycle + the three receive paths plus reject.  The in-proc
+ * transport is a direct-wire (channel/attach are NULL): edges are wired by
+ * resolving the peer endpoint through the placement facility and installing
+ * ep->send = peer->receive, with no transport on the path:
  *
- *   Bind data     — t->bind(&ep_data, "socket") installs ep_data's outbound
- *                   channel; data carriers go via fss_send(&ep_data, ...).
- *   Start         — sim::event{Started} via send_to("fss/sim") (one-shot;
- *                   no standing control channel) → elaborate + run.
+ *   Bind data     — fss_place_resolve("spi/socket") + ep_data.send = peer->receive
+ *                   installs ep_data's outbound channel; data carriers go via
+ *                   fss_send(&ep_data, ...).
+ *   Start         — sim::event{Started} delivered to "spi/fss/sim" via a
+ *                   placement resolve + direct receive → elaborate + run.
  *   Path 1 (fast) — carrier carries a live tlm_generic_payload; id = FSS_TLM_ID.
  *                   The receiver static_casts and dispatches it (zero copy).
  *   Path 3/4      — a FOREIGN id with the portable flat layout + meta; the
- *                   receiver resolves the txn:: fields by qname (miss=path 4,
+ *                   receiver resolves the bus:: fields by qname (miss=path 4,
  *                   then hit=path 3) and populates a payload.  Sent twice.
  *   Reject        — unknown id, no meta: must NOT be dispatched.
  *   Stop          — sim::event{Stopped} via send_to("fss/sim").
@@ -30,6 +33,7 @@
  * payloads and drives the transport).
  */
 #include "fss/transport_abi.h"
+#include "fss/runtime/placement.h"
 #include "fss/known_carriers/tlm_id.h"   /* generated: FSS_TLM_ID / FSS_TLM_META (live carrier) */
 #include "fss/core_protocols/sim.h"      /* generated: FSS_SIM_ID */
 
@@ -156,7 +160,7 @@ static bool path34(fss_transport_t *t, fss_endpoint_t *ep)
             return false;
         }
     }
-    std::printf("[path3/4] OK — resolved txn:: fields from meta (miss then cached)\n");
+    std::printf("[path3/4] OK — resolved bus:: fields from meta (miss then cached)\n");
     return true;
 }
 
@@ -247,10 +251,8 @@ int sc_main(int argc, char *argv[])
     fss_transport_t *t = create_fn(NULL);
     if (!t) { std::fprintf(stderr, "transport create failed\n"); dlclose(dl); return 1; }
 
-    /* Open the artefact as node "spi". */
-    char open_str[1024];
-    std::snprintf(open_str, sizeof(open_str), "spi=%s", argv[2]);
-    fss_node_t *node = t->open(t->self, open_str);
+    /* Open the artefact as node "spi" via the placement facility. */
+    fss_node_t *node = fss_place_construct("spi", argv[2]);
     int rc = 1;
     if (!node) {
         std::fprintf(stderr, "open failed\n");
@@ -260,28 +262,34 @@ int sc_main(int argc, char *argv[])
 
     /* Bind the probe's local data endpoint to the artefact's "socket". */
     fss_endpoint_t ep_data{};
-    if (t->bind(t->self, &ep_data, "spi/socket") != FSS_SEND_OK) {
-        std::fprintf(stderr, "bind(spi/socket) failed\n");
-        t->close(t->self, node);
-        destroy_fn(t); dlclose(dl);
-        return rc;
+    {
+        fss_endpoint_t *peer = fss_place_resolve("spi/socket");
+        if (!peer) {
+            std::fprintf(stderr, "bind(spi/socket) failed\n");
+            fss_place_destroy(node);
+            destroy_fn(t); dlclose(dl);
+            return rc;
+        }
+        ep_data.send = peer->receive; ep_data.send_ctx = peer->self;
     }
 
-    /* Lifecycle pings go one-shot via send_to (no standing control channel):
-     * START — sim::event{Started} → elaborate + run.  send_to resolves
-     * "spi/fss/sim" and delivers; the artefact's sim_receive → start() blocks
-     * until elaborated_ is set. */
+    /* Lifecycle pings via placement resolve + direct deliver:
+     * START — sim::event{Started} → elaborate + run. */
     uint8_t sim_buf[4] = {};
     uint32_t started_code = SIM_EVENTCODE_STARTED;  /* 2 */
     std::memcpy(sim_buf, &started_code, sizeof(started_code));
     fss_carrier_t started_carrier {};
     started_carrier.id = FSS_SIM_ID; started_carrier.data_ptr = sim_buf; started_carrier.data_size = sizeof(sim_buf);
     started_carrier.meta_ptr = (void *)FSS_SIM_META; started_carrier.meta_size = FSS_SIM_META_LEN;
-    if (t->send_to(t->self, "spi/fss/sim", &started_carrier) != FSS_SEND_OK) {
-        std::fprintf(stderr, "send_to(spi/fss/sim, Started) failed\n");
-        t->close(t->self, node);
-        destroy_fn(t); dlclose(dl);
-        return rc;
+    {
+        fss_endpoint_t *sim_ep = fss_place_resolve("spi/fss/sim");
+        if (!sim_ep || !sim_ep->receive ||
+            sim_ep->receive(sim_ep->self, &started_carrier) != FSS_SEND_OK) {
+            std::fprintf(stderr, "send_to(spi/fss/sim, Started) failed\n");
+            fss_place_destroy(node);
+            destroy_fn(t); dlclose(dl);
+            return rc;
+        }
     }
 
     if (path1(t, &ep_data) && path34(t, &ep_data) && reject(t, &ep_data)) {
@@ -297,9 +305,12 @@ int sc_main(int argc, char *argv[])
     fss_carrier_t stopped_carrier {};
     stopped_carrier.id = FSS_SIM_ID; stopped_carrier.data_ptr = stop_buf; stopped_carrier.data_size = sizeof(stop_buf);
     stopped_carrier.meta_ptr = (void *)FSS_SIM_META; stopped_carrier.meta_size = FSS_SIM_META_LEN;
-    t->send_to(t->self, "spi/fss/sim", &stopped_carrier);
+    {
+        fss_endpoint_t *sim_ep = fss_place_resolve("spi/fss/sim");
+        if (sim_ep && sim_ep->receive) sim_ep->receive(sim_ep->self, &stopped_carrier);
+    }
 
-    t->close(t->self, node);
+    fss_place_destroy(node);
     destroy_fn(t);
     dlclose(dl);
     return rc;

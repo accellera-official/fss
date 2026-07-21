@@ -9,7 +9,7 @@ add_executable(fss_tlm_over_wire tlm_over_wire.c)
 
 target_link_libraries(fss_tlm_over_wire PRIVATE
     ${CMAKE_DL_LIBS}
-    fss-abi
+    fss-abi fss-placement
     fss-known-carrier-tlm        # FSS_TLM_ID / FSS_TLM_META
     fss-sim-id)                  # FSS_SIM_ID
 

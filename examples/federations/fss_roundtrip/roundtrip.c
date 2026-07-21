@@ -15,12 +15,17 @@
  * shape SystemC TLM b_transport needs (a response flows back); CAN-style
  * one-way pub/sub cannot do it.
  *
- * Transport-agnostic: the module + role config strings are argv, so the SAME
- * test body runs over the SHM reply-ring and over zenoh query/reply.
+ * Transport-agnostic: the module + per-role session configs + channel name are
+ * argv, so the SAME test body runs over the SHM reply-ring and over zenoh
+ * query/reply.
  *   argv[1] = transport module (.so/.dylib)
- *   argv[2] = creator config   (e.g. "create-rr:rttest" | "key=fss/rt;...")
- *   argv[3] = attacher config  (e.g. "attach-rr:rttest" | "key=fss/rt;...")
- *   argv[4] = peer locator to bind/send to (e.g. "rttest/ep" | "fss/rt")
+ *   argv[2] = creator session config   (shm: "" ; zenoh: "listen=...")
+ *   argv[3] = attacher session config  (shm: "" ; zenoh: "connect=...")
+ *   argv[4] = channel name             (shm segment | zenoh key, "rttest" | "fss/rt")
+ *
+ * Each process create()s with its role's session config, then opens the channel
+ * `argv[4]` round-trip: the child as owner (round_trip=1, owner=1), the parent
+ * as attacher (round_trip=1, owner=0, retrying until the owner is up).
  *
  * Carrier (self-contained — no out-of-region pointers, so it crosses by a flat
  * copy):  byte[0] = a request tag the receiver INCREMENTS; byte[1] = a status
@@ -72,14 +77,14 @@ static int sink_receive(void *self, fss_carrier_t *c)
 int main(int argc, char *argv[])
 {
     if (argc != 5) {
-        fprintf(stderr, "usage: %s <module> <creator-cfg> <attacher-cfg> <peer-locator>\n",
+        fprintf(stderr, "usage: %s <module> <creator-cfg> <attacher-cfg> <channel-name>\n",
                 argv[0]);
         return 2;
     }
     const char *module    = argv[1];
     const char *creator   = argv[2];
     const char *attacher  = argv[3];
-    const char *peer      = argv[4];
+    const char *channel   = argv[4];
 
     pid_t pid = fork();
     if (pid < 0) { perror("fork"); return 1; }
@@ -101,9 +106,14 @@ int main(int argc, char *argv[])
         fss_transport_t *t = create(creator);
         if (!t) { fprintf(stderr, "[FAIL] child create transport\n"); _exit(1); }
 
+        /* Own the round-trip channel, then attach the sink to it. */
+        fss_channel_t *ch = t->channel(t->self, channel, 1 /*round_trip*/, 1 /*owner*/, NULL, 0);
+        if (!ch) { fprintf(stderr, "[FAIL] child channel %s\n", channel); destroy(t); _exit(1); }
+
         fss_endpoint_t sink = {0};
         sink.receive = sink_receive;
-        set_sink(t, &sink);
+        t->attach(t->self, ch, &sink, FSS_ROLE_TARGET);
+        (void)set_sink;
 
         /* Stay alive long enough to service the request(s), then exit. */
         msleep(800);
@@ -122,22 +132,30 @@ int main(int argc, char *argv[])
         fprintf(stderr, "[FAIL] parent dlsym: %s\n", dlerror()); return 1;
     }
 
-    /* Attach, retrying while the child sets up the receive side. */
-    fss_transport_t *t = NULL;
-    for (int i = 0; i < 400 && !t; i++) {
-        t = create(attacher);
-        if (!t) msleep(5);
-    }
+    /* Create the session, then attach to the channel, retrying while the child
+     * sets up the receive side. */
+    fss_transport_t *t = create(attacher);
     if (!t) {
-        fprintf(stderr, "[FAIL] parent create/attach (peer never appeared)\n");
+        fprintf(stderr, "[FAIL] parent create transport\n");
         dlclose(dl);
+        int ws = 0; waitpid(pid, &ws, 0);
+        return 1;
+    }
+    fss_channel_t *ch = NULL;
+    for (int i = 0; i < 400 && !ch; i++) {
+        ch = t->channel(t->self, channel, 1 /*round_trip*/, 0 /*attacher*/, NULL, 0);
+        if (!ch) msleep(5);
+    }
+    if (!ch) {
+        fprintf(stderr, "[FAIL] parent attach channel (peer never appeared)\n");
+        destroy(t); dlclose(dl);
         int ws = 0; waitpid(pid, &ws, 0);
         return 1;
     }
 
     fss_endpoint_t ep = {0};
-    if (t->bind(t->self, &ep, peer) != FSS_SEND_OK || !ep.send) {
-        fprintf(stderr, "[FAIL] parent bind '%s'\n", peer);
+    if (t->attach(t->self, ch, &ep, FSS_ROLE_INITIATOR) != FSS_SEND_OK || !ep.send) {
+        fprintf(stderr, "[FAIL] parent bind '%s'\n", channel);
         destroy(t); dlclose(dl);
         int ws = 0; waitpid(pid, &ws, 0);
         return 1;

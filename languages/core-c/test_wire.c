@@ -9,12 +9,12 @@
 /*
  * test_wire.c — round-trip test for the generic carrier serializer (fss/c/wire.h).
  *
- * Builds a TLM carrier (FSS_TLM_META) whose data region holds a txn::Data
+ * Builds a TLM carrier (FSS_TLM_META) whose data region holds a bus::Data
  * fss:local-ptr pointing at a separate payload buffer, serializes it to a flat
  * wire buffer, deserializes into fresh region+scratch buffers, and asserts:
  *   - the payload bytes survived the round-trip,
  *   - the rebuilt data_ptr is a VALID pointer into scratch (not the original),
- *   - txn::Length is unchanged.
+ *   - bus::Length is unchanged.
  * This is the mechanism that lets a TLM b_transport cross a process/host
  * boundary (the inlined payload), independent of any transport.
  */
@@ -39,9 +39,9 @@ int main(void) {
     memset(region, 0, sizeof(region));
 
     uint32_t length = sizeof(payload);
-    memcpy(region + OFF_LENGTH, &length, sizeof(length));     /* txn::Length */
+    memcpy(region + OFF_LENGTH, &length, sizeof(length));     /* bus::Length */
     uint8_t *pp = payload;
-    memcpy(region + OFF_DATA, &pp, sizeof(pp));                /* txn::Data (local-ptr) */
+    memcpy(region + OFF_DATA, &pp, sizeof(pp));                /* bus::Data (local-ptr) */
 
     fss_carrier_t c;
     memset(&c, 0, sizeof(c));
@@ -83,13 +83,13 @@ int main(void) {
     /* ---- checks ---------------------------------------------------------- */
     uint32_t out_len = 0;
     memcpy(&out_len, out_region + OFF_LENGTH, sizeof(out_len));
-    if (out_len != length) { printf("  FAIL txn::Length %u (want %u)\n", out_len, length); fails++; }
-    else                     printf("  ok   txn::Length survived = %u\n", out_len);
+    if (out_len != length) { printf("  FAIL bus::Length %u (want %u)\n", out_len, length); fails++; }
+    else                     printf("  ok   bus::Length survived = %u\n", out_len);
 
     uint8_t *out_pp = NULL;
     memcpy(&out_pp, out_region + OFF_DATA, sizeof(out_pp));
     if (!out_pp) {
-        printf("  FAIL rebuilt txn::Data pointer is NULL\n"); fails++;
+        printf("  FAIL rebuilt bus::Data pointer is NULL\n"); fails++;
     } else if (out_pp == payload) {
         printf("  FAIL rebuilt pointer still points at the ORIGINAL payload (no copy)\n"); fails++;
     } else if (memcmp(out_pp, payload, sizeof(payload)) != 0) {

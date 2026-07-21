@@ -7,4 +7,5 @@
   Locator:   import 'control/Locator.libsonnet',
   PeerEp:    import 'control/PeerEp.libsonnet',
   Transport: import 'control/Transport.libsonnet',
+  PlanJson:  import 'control/PlanJson.libsonnet',
 }

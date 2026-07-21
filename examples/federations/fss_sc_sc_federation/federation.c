@@ -44,6 +44,7 @@
  * orchestrates and reports transport-level failures.
  */
 #include "fss/transport_abi.h"
+#include "fss/runtime/placement.h"
 #include "fss/core_protocols/sim.h"   /* generated: FSS_SIM_ID */
 
 #include <dlfcn.h>
@@ -58,8 +59,8 @@
 #define SIM_EVENTCODE_STARTED 2u
 #define SIM_EVENTCODE_STOPPED 5u
 
-/* Deliver a one-shot sim::event{code} to a "<node>/fss/sim" control port. */
-static int send_sim_event(fss_transport_t *t, const char *locator, uint32_t code)
+/* Deliver a one-shot sim::event{code} to a "<node>/fss/sim" control port via placement. */
+static int send_sim_event(const char *locator, uint32_t code)
 {
     uint8_t buf[4] = { 0 };
     memcpy(buf, &code, sizeof(code));
@@ -69,7 +70,9 @@ static int send_sim_event(fss_transport_t *t, const char *locator, uint32_t code
     c.data_ptr  = buf;
     c.data_size = sizeof(buf);
     c.meta_ptr  = (void *)FSS_SIM_META; c.meta_size = FSS_SIM_META_LEN;
-    return t->send_to(t->self, locator, &c);
+    fss_endpoint_t *ep = fss_place_resolve(locator);
+    if (!ep || !ep->receive) return FSS_SEND_UNBOUND;
+    return ep->receive(ep->self, &c);
 }
 
 int main(int argc, char *argv[])
@@ -116,39 +119,31 @@ int main(int argc, char *argv[])
         return 1;
     }
 
-    /* Open the target first, then the initiator (open order is independent of
-     * start order; both just construct + park in the bind window). */
+    /* Open the target first, then the initiator via placement. */
     {
-        char open_mem[1024], open_ini[1024];
-        snprintf(open_mem, sizeof(open_mem), "mem=%s", argv[2]);
-        snprintf(open_ini, sizeof(open_ini), "ini=%s", argv[3]);
-        mem = t->open(t->self, open_mem);
+        mem = fss_place_construct("mem", argv[2]);
         if (!mem) { fprintf(stderr, "[FAIL] open mem\n"); goto cleanup; }
-        ini = t->open(t->self, open_ini);
+        ini = fss_place_construct("ini", argv[3]);
         if (!ini) { fprintf(stderr, "[FAIL] open ini\n"); goto cleanup; }
     }
 
     /* Resolve the initiator's outbound endpoint and bind it to mem's target.
-     * get_endpoint binds the model's initiator port to the wrapper's bridge;
-     * bind installs ini_ep->send = mem's "socket" receive. */
-    ini_ep = t->get_endpoint(t->self, ini, "socket");
+     * Direct wire: ini_ep->send = mem's "socket" receive. */
+    ini_ep = fss_place_endpoint(ini, "socket");
     if (!ini_ep) { fprintf(stderr, "[FAIL] get_endpoint(ini, socket)\n"); goto cleanup; }
-    if (t->bind(t->self, ini_ep, "mem/socket") != FSS_SEND_OK) {
-        fprintf(stderr, "[FAIL] bind(ini/socket -> mem/socket)\n");
-        goto cleanup;
+    {
+        fss_endpoint_t *peer = fss_place_resolve("mem/socket");
+        if (!peer) { fprintf(stderr, "[FAIL] bind(ini/socket -> mem/socket)\n"); goto cleanup; }
+        ini_ep->send = peer->receive; ini_ep->send_ctx = peer->self;
     }
 
-    /* Start the TARGET first: it must be elaborated and running before the
-     * initiator drives its first transaction (else that b_transport, dispatched
-     * cross-kernel into mem, would have no running kernel to service it). */
-    if (send_sim_event(t, "mem/fss/sim", SIM_EVENTCODE_STARTED) != FSS_SEND_OK) {
+    /* Start the TARGET first. */
+    if (send_sim_event("mem/fss/sim", SIM_EVENTCODE_STARTED) != FSS_SEND_OK) {
         fprintf(stderr, "[FAIL] send_to(mem/fss/sim, Started)\n");
         goto cleanup;
     }
-    /* Then start the INITIATOR: its SC_THREAD runs the write/read round-trip
-     * across the federation and prints the verdict.  send_to returns once ini
-     * is elaborated; its run() executes concurrently on ini's kernel thread. */
-    if (send_sim_event(t, "ini/fss/sim", SIM_EVENTCODE_STARTED) != FSS_SEND_OK) {
+    /* Then start the INITIATOR. */
+    if (send_sim_event("ini/fss/sim", SIM_EVENTCODE_STARTED) != FSS_SEND_OK) {
         fprintf(stderr, "[FAIL] send_to(ini/fss/sim, Started)\n");
         goto cleanup;
     }
@@ -157,15 +152,15 @@ int main(int argc, char *argv[])
     usleep(300 * 1000);
 
     /* Stop both kernels (idempotent with the stop signalled at destroy). */
-    send_sim_event(t, "ini/fss/sim", SIM_EVENTCODE_STOPPED);
-    send_sim_event(t, "mem/fss/sim", SIM_EVENTCODE_STOPPED);
+    send_sim_event("ini/fss/sim", SIM_EVENTCODE_STOPPED);
+    send_sim_event("mem/fss/sim", SIM_EVENTCODE_STOPPED);
 
     printf("[OK] federation: ini(socket) bound to mem(socket); both lifecycles driven\n");
     rc = 0;
 
 cleanup:
-    if (ini) t->close(t->self, ini);
-    if (mem) t->close(t->self, mem);
+    if (ini) fss_place_destroy(ini);
+    if (mem) fss_place_destroy(mem);
     if (t)   destroy_fn(t);
     if (transport_dl) dlclose(transport_dl);
     return rc;
