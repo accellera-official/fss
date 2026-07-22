@@ -38,29 +38,55 @@ Recorded here so they are not forgotten.
   pull plane; the separate channel stays. Cost: loses the pre-pull kill-switch
   (mitigated by killing the process).
 
-## 3. Cross-process federation throughput is not cleanly measurable
+## 3. Cross-process federation throughput: two blockers fixed, one deep one remains
 
-Surfaced while trying to build a language$\times$transport$\times$time result. In
-the **cross-process** transports the per-transaction federation time cannot be
-measured cleanly:
+Surfaced while trying to build a language$\times$transport$\times$time result.
+Three separate problems blocked cross-process measurement; **two are now fixed**
+and the third (a deep time-sync limitation) is characterised precisely below.
 
-- **Zenoh drops frames at scale.** The best-effort Zenoh pub/sub delivers only a
-  fraction at any `N` well above the matrix's 16 (measured `dev count=175/200` at
-  N=200), so a full run never completes and there is no steady-state throughput.
-  It passes the matrix only because that runs at N=16. Needs flow-control /
-  reliable delivery (or an ack window) before Zenoh throughput means anything.
-- **shm SC/Rust runs intermittently deadlock at higher `N`.** The known
-  `b_transport`-vs-time teardown transient (the `--repeat until-pass` case, the
-  psystemc-deferred passive-`b_transport` fix) blocks the 2nd frame-count needed
-  for a steady-state estimate: 3/3 hangs for rust and sc at N=4000. fmi/python
-  completed (steady ~164 / ~260 us via two-point subtraction).
-- **Teardown sits inside the timing bracket.** `platform_host` brackets the run
-  including child fork/teardown (~250 ms fixed), so cross-process `ns_per_txn` is
-  fixed-dominated at low `N` (633 us at N=500) and needs two-point subtraction
-  `(T(N2)-T(N1))/(N2-N1)` to recover steady-state.
+- **Zenoh dropped frames at scale — FIXED.** Zenoh's default congestion control
+  is `DROP` (best-effort), so under sustained one-way traffic the session buffer
+  filled and frames were silently dropped (`dev count=175/200` at N=200). The
+  one-way `z_put` now sets `Z_CONGESTION_CONTROL_BLOCK` + `is_express`
+  (`transports/zenoh/zenoh.c`), so a full buffer applies backpressure instead of
+  losing the frame. Verified: N=200 delivers 200/200 (was 175/200).
+- **Teardown sat inside the timing bracket — FIXED.** `platform_host` used to
+  bracket the run including child fork/teardown (~250 ms fixed). The rate is now
+  taken AT THE SINK (the device's counting shim stamps the 1st and Nth frame and
+  reports `(t_last - t_first)/(N-1)`), printed BEFORE teardown by whichever
+  process hosts the sink. This excludes both federation bring-up and the fixed
+  shutdown, so the per-txn number is the true steady-state cost at any `N`. The
+  parent's completion wait now scales with `N` (`completion_ms`) so a legitimate
+  large-`N` run is not cut off mid-stream.
+- **shm/zenoh SC & Rust deadlock at high `N` — HANG FIXED, delivery cap remains
+  (deep, psystemc-deferred).** The teardown *hang* is fixed: `dispatch_thread`
+  now wakes every `endpoint_receive` waiter blocked in `cv.wait` before it stops
+  (and refuses to enqueue once stopping), so a run always **terminates cleanly**
+  instead of hanging the machine 3/3. What is NOT fixed is full delivery at high
+  `N`: cross-process delivery still caps (~1200-1600 frames shm, ~350 zenoh; the
+  cap is a probabilistic MTBF, not a fixed count). Root cause, diagnosed here:
+    * **SystemC** — a *data-vs-time-suspend* deadlock. The fss/time window driver
+      gates the kernel with `sc_suspend_all`; while suspended, the dispatch
+      `SC_THREAD` is not scheduled, so an incoming (cross-process) `b_transport`
+      whose doorbell wakes the kernel is still not serviced. The sender's shm
+      ring then fills, its kernel blocks in the blocking send, and it can no
+      longer emit the window the suspended peer needs. In-proc never hits this
+      (the hand-off is synchronous and lock-stepped).
+    * **Rust** — a *clock runaway*: a controller's `granted_upper` becomes
+      unbounded under cross-process window lag and its clock races seconds ahead
+      of its peers (`max_clock_gap` in the billions of ns), then it detaches and
+      truncates the run.
+  A localised SystemC fix (making `dispatch_thread` unsuspendable for its whole
+  life) *did* let shm SC deliver 4000, but it unbalanced the time-gate's suspend
+  accounting and regressed `fmi_sc_fmi` into a clock runaway, so it was reverted.
+  The correct fix is the psystemc "foreign thread safely enters the suspended
+  kernel" capability (the round-trip hop-1 path needs it too), which is out of
+  scope for a localised change.
 
-Net: only **in-process** federation timing is clean here (the language-cube 3D in
-the paper). A language$\times$transport surface awaits the above cleanups.
+Net: cross-process throughput is now cleanly **measurable up to the per-transport
+cap** (well over a thousand shm frames, a few hundred zenoh — ample steady-state
+samples), and runs no longer hang. A full high-`N` language$\times$transport
+surface still awaits the psystemc-level time-sync fix.
 
 ## Dead code (cleanup, harmless)
 

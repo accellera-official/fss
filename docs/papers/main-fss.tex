@@ -94,7 +94,7 @@ taxonomy: without agreement on the meaning of communication, no communication is
 possible~\cite{lewis1969convention}.
 
 Our hypothesis is that agreeing at the level of the \fssterm{atoms}\footnote{%
-Terms of art are bold-italicised at first use.} of communication, the reusable semantic elements a
+Terms of art are bold-italicised at first use and collected in Appendix~\ref{app:terms}.} of communication, the reusable semantic elements a
 message is built from, maximizes interoperability, and that a bare protocol
 identifier cannot. Any id-only scheme (a hash, a magic number, a UUID) forces
 every bridge to know the full, unboundedly-growing catalogue of protocols. Atoms
@@ -1284,8 +1284,9 @@ layouts are invented for this example.
 % endpoint to one or more targets and carries one carrier.
 Every node exposes the
 standard control ports under the reserved \texttt{fss/} prefix, plus the data
-ports its model needs (Table~\ref{tab:endpoints}); controlling a node is thus
-ordinary carrier delivery to a named endpoint, never a side channel.
+ports its model needs.
+%(Table~\ref{tab:endpoints}); 
+
 
 \emph{Topology and configuration are pulled.} The orchestrator provisions the
 channel fabric up front, each artefact then attaches its endpoints and \emph{pulls}
@@ -1350,29 +1351,29 @@ standerdised by the FSS WG, or, at the very least, different artefacts lifecycle
 % The two data hops are point-to-point channels. Which transport carries any
 % channel, control or data, is a deployment choice, not compiled in.
 
-\begin{table*}[t]
-  \centering
-  \caption{Endpoints, channels and carriers of the worked example. The
-  \texttt{fss/} control ports exist on every node; the data ports are those of
-  the CAN-bus roles. Port names are illustrative.}
-  \label{tab:endpoints}
-  \begin{tabularx}{\linewidth}{@{}l l l X@{}}
-    \toprule
-    Port (endpoint) & Role & Carrier & When it flows \\
-    \midrule
-    \multicolumn{4}{@{}l}{\emph{Standard control ports, on every node}}\\
-    \texttt{fss/sim}    & target    & \texttt{sim::event}            & readiness; a node emits \texttt{Elaborated} up-chain when running (Table~\ref{tab:phases}). MUST. \\
-    \texttt{fss/config} & initiator & \texttt{config::param\_request} & each node \emph{pulls} a \texttt{Get} in its bind window; the reply is applied before elaboration. MAY. \\
-    \texttt{fss/time}   & both      & \texttt{time::window}          & a \texttt{(Lower, Upper)} window exchanged one-way at a \texttt{Unit} resolution. MAY. \\
-    \midrule
-    \multicolumn{4}{@{}l}{\emph{Data ports, CAN-bus roles}}\\
-    initiator \texttt{tx}   & initiator & register-write \emph{(sender's own; \eg~\texttt{tlm::transaction})} & one per TX-register write; round-trip where the sender's carrier carries \texttt{bus::Status}. \\
-    controller \texttt{reg} & target    & register-write \emph{(any framework's)} & receives the register write, resolved by \texttt{bus::} qname from its meta. \\
-    controller \texttt{can} & initiator & CAN frame \emph{(sender's own; \eg~\texttt{sccan::frame})} & one per derived frame; one-way. \\
-    device \texttt{rx}      & target    & CAN frame \emph{(any framework's)} & receives the frame, resolved by \texttt{bus::} qname from its meta. \\
-    \bottomrule
-  \end{tabularx}
-\end{table*}
+% \begin{table*}[t]
+%   \centering
+%   \caption{Endpoints, channels and carriers of the worked example. The
+%   \texttt{fss/} control ports exist on every node; the data ports are those of
+%   the CAN-bus roles. Port names are illustrative.}
+%   \label{tab:endpoints}
+%   \begin{tabularx}{\linewidth}{@{}l l l X@{}}
+%     \toprule
+%     Port (endpoint) & Role & Carrier & When it flows \\
+%     \midrule
+%     \multicolumn{4}{@{}l}{\emph{Standard control ports, on every node}}\\
+%     \texttt{fss/sim}    & target    & \texttt{sim::event}            & readiness; a node emits \texttt{Elaborated} up-chain when running (Table~\ref{tab:phases}). MUST. \\
+%     \texttt{fss/config} & initiator & \texttt{config::param\_request} & each node \emph{pulls} a \texttt{Get} in its bind window; the reply is applied before elaboration. MAY. \\
+%     \texttt{fss/time}   & both      & \texttt{time::window}          & a \texttt{(Lower, Upper)} window exchanged one-way at a \texttt{Unit} resolution. MAY. \\
+%     \midrule
+%     \multicolumn{4}{@{}l}{\emph{Data ports, CAN-bus roles}}\\
+%     initiator \texttt{tx}   & initiator & register-write \emph{(sender's own; \eg~\texttt{tlm::transaction})} & one per TX-register write; round-trip where the sender's carrier carries \texttt{bus::Status}. \\
+%     controller \texttt{reg} & target    & register-write \emph{(any framework's)} & receives the register write, resolved by \texttt{bus::} qname from its meta. \\
+%     controller \texttt{can} & initiator & CAN frame \emph{(sender's own; \eg~\texttt{sccan::frame})} & one per derived frame; one-way. \\
+%     device \texttt{rx}      & target    & CAN frame \emph{(any framework's)} & receives the frame, resolved by \texttt{bus::} qname from its meta. \\
+%     \bottomrule
+%   \end{tabularx}
+% \end{table*}
 
 \subsection*{Carriers}
 
@@ -1472,7 +1473,7 @@ The first result is that, indeed, it is possible to federate simulations in this
 Simply enabling interoperability is easy, and costless, and who knows, might help - who knew!
 When you move between languages, ignoring the transport, the cost of reconstructing a transaction structure from the data and CDDL meta description ends up being, in our experiment, about 4x the cost of just being able to cast and use it.
 However, moving to a shared memory setup makes a significant difference, moving from about 2ns per hop going between two models to about 600ns. Clearly this is due to the semaphore doorbell and process switch involved.
-Staying with the shared memory setup, languages made a difference too (though this is highly influenced by the code we have written in each language). Though it is more of a comment on our own code than an endorsement of any specific language, just for fun we can plot the various languages against each other, see 
+Staying with the shared memory setup, languages made a difference too (though this is highly influenced by the code we have written in each language). The full map of performance accross all variants of transport and language is shown in 
 Figure~\ref{fig:perf-3d}. One (not so interesting) observation is that the critical
 part of the system is, of course, the controller, and that throughput is dominated by time synchronisation. Hence the graph in Figure~\ref{fig:perf-b} shows the breakdown between languages coloured for the controller.
 
@@ -1519,11 +1520,8 @@ part of the system is, of course, the controller, and that throughput is dominat
 
 \begin{figure}[t]
   \centering
-  \includegraphics[width=0.85\columnwidth]{figures/fig_perf_3d.pdf}
-  \caption{The same in-process federation cost across the language cube
-  (initiator $\times$ controller $\times$ device); colour is µs/txn on a log scale
-  and each axis is ordered cheapest to dearest. The gradient runs almost entirely
-  along the controller axis: the busiest node sets the federation's pace.}
+  \includegraphics[width=1\columnwidth]{figures/fig_perf_576_surface.pdf}
+  \caption{Simulation performance in transactions per us, for all language and transport variants. (nb ip:in process, shm:shared memory)}
   \label{fig:perf-3d}
 \end{figure}
 
@@ -1765,55 +1763,45 @@ This is not a complete solution to the federation problem; it is a complete
 solution to one well-bounded part of it, carrying the bytes, on top of
 which the harder, open work of agreeing \emph{what} to carry can proceed without
 every tool pair re-inventing a bridge.
-The standard is small, the implementations work, and the numbers are honest.
-Time, perhaps, to talk about the next standard.
+%The standard is small, the implementations work, and the numbers are honest.
+%Time, perhaps, to talk about the next standard.
 
-% [CUT for length (~1 page): the glossary. Every term is bold-italicised and
-% defined in-body at first use, so the table is redundant. Restore by deleting
-% the \iffalse below and its matching \fi before \bibliography.]
-\iffalse
+\bibliography{export}
+\bibliographystyle{IEEEtran}
+
 \appendix
 \section{Terms}
 \label{app:terms}
 
-Every term of art is bold-italicised (\fssterm{like this}) at its first use in
-the body, where it is defined in context. Table~\ref{tab:terms} collects them.
 
-\begin{table}[h]
-  \centering
-  \caption{FSS vocabulary, as used throughout this paper.}
-  \label{tab:terms}
-  \begin{tabularx}{\linewidth}{@{}lX@{}}
-    \toprule
-    Term & Meaning \\
-    \midrule
-    \textbf{Atom}         & A named, versioned semantic \emph{role} (the \emph{logical} layer), independent of byte layout. \\
-    \textbf{Meta}         & Canonical-CBOR description of the data region: one entry per atom giving its \texttt{qname}, \texttt{wire} type, \texttt{byte\_offset}, \texttt{byte\_size}. \\
-    \textbf{Carrier}      & The unit of communication: a 40-byte header (content-addressed \texttt{id}) referencing a flat \emph{data} region and a CBOR \emph{meta}. \\
-    \textbf{Composition}  & An ordered placement of atoms at fixed byte offsets, authored in Jsonnet; compiling it yields a carrier's meta. \\
-    \textbf{Protocol}     & A composition named and used as a unit (the \emph{physical} layer); its carrier \texttt{id} is its ``magic id''. \\
-    \textbf{Endpoint}     & A named carrier sink, and once bound a source: the \{\texttt{self}, \texttt{receive}, \texttt{send}, \texttt{send\_ctx}\} quad. \\
-    \textbf{Port}         & A named endpoint; the \texttt{fss/} path prefix is reserved for standard control ports. \\
-    \textbf{Locator}      & The name a transport resolves to reach a peer endpoint (\texttt{<node-path>/<port>}). \\
-    \textbf{Artefact}     & A loadable \texttt{.so}/\texttt{.dylib}/\texttt{.dll} exporting \texttt{fss\_create} / \texttt{fss\_get\_endpoint} / \texttt{fss\_destroy}; constructs a model and resolves the endpoints on it. \\
-    \textbf{Transport}    & A \texttt{dlopen} plugin that attaches endpoints to a channel; then relays each carrier or steps aside behind a direct send. \\
-    \textbf{Attach}       & The one primitive a transport adds over an artefact: join a local endpoint to a named channel in a role (initiator or target), installing the endpoint's outbound \texttt{send} for an initiator. \\
-    \textbf{Model}        & The actual simulation component (SystemC module, FMU, Rust/Python) an artefact wraps; not itself an FSS object. \\
-    \textbf{Binding}      & Per-language glue turning a model into an artefact; normative only at the carrier boundary it presents. \\
-    \textbf{Node/Participant}         & A live artefact instance in the topology; properly a \emph{participant}. \\
-    \textbf{Orchestrator} & A \emph{role}, not an object kind: a process that loads nodes, attaches endpoints, and drives lifecycle, configuration or time. A deployment may have several (Section~\ref{sec:abis}). \\
-    \textbf{Agent}        & The artefact-agnostic process body owning \texttt{main}: it loads the control transport named in its \fssterm{breadcrumb}, pulls instructions from the control channel, and constructs and attaches as instructed. Not itself standardised, but must speak the breadcrumb and control carrier. \\
-    \textbf{Launcher}     & Whatever brings an agent process into being (fork, \texttt{exec}, \texttt{ssh}, a scheduler); outside the standard. It hands the agent its born-with facts by process inheritance. \\
-    \textbf{Breadcrumb}   & The facts a launcher hands an agent to bootstrap control: which transport to load and which channel to query for topology, as a small JSON string. Delivered by process inheritance or an in-process init entry; its grammar is standard. \\
-    \textbf{Control channel} & The channel an agent pulls topology instructions from: a request returns the next \texttt{control::instr} carrier. Named in the breadcrumb. FSS fixes the carrier and \texttt{control::} vocabulary; the \emph{plan} (which edges, in what order) stays the runtime's. \\
-    \textbf{Transport-plugin ABI} & The interface a transport \texttt{.so} presents to be loaded and driven without the driver knowing its medium: factory symbols plus a vtable (attach a local endpoint to a channel in a role, plus a punctual \texttt{send\_to}). A new transport is a new plugin, no recompile. \\
-    \textbf{Topology surface} & Bindings stated from outside the artefact as \texttt{control::instr} carriers pulled from the control channel; not a fourth C contract but a carrier convention the agent interprets into attach calls. \\
-    \bottomrule
-  \end{tabularx}
-\end{table}
-\fi
-% [end of \iffalse-fenced glossary]
+% Run-in bold headers (not a \description list): IEEEtran's tight list metrics
+% collide the term with its definition, so each term leads its own paragraph.
+\newcommand{\gterm}[2]{\par\smallskip\noindent\textbf{#1.}\enspace #2}
+{\setlength{\parindent}{0pt}
+\gterm{Atom}{A named, versioned semantic \emph{role} (the \emph{logical} layer), independent of byte layout.}
+\gterm{Meta}{Canonical-CBOR description of the data region: one entry per atom giving its \texttt{qname}, \texttt{wire} type, \texttt{byte\_offset}, \texttt{byte\_size}.}
+\gterm{Carrier}{The unit of communication: a 40-byte header (content-addressed \texttt{id}) referencing a flat \emph{data} region and a CBOR \emph{meta}.}
+\gterm{Composition}{An ordered placement of atoms at fixed byte offsets, authored in Jsonnet; compiling it yields a carrier's meta.}
+\gterm{Protocol}{A composition named and used as a unit (the \emph{physical} layer); its carrier \texttt{id} is its ``magic id''.}
+\gterm{Endpoint}{A named carrier sink, and once bound a source: the \{\texttt{self}, \texttt{receive}, \texttt{send}, \texttt{send\_ctx}\} quad.}
+\gterm{Port}{A named endpoint; the \texttt{fss/} path prefix is reserved for standard control ports.}
+\gterm{Locator}{The name a transport resolves to reach a peer endpoint (\texttt{<node-path>/<port>}).}
+\gterm{Artefact}{A loadable \texttt{.so}/\texttt{.dylib}/\texttt{.dll} exporting \texttt{fss\_create} / \texttt{fss\_get\_endpoint} / \texttt{fss\_destroy}; constructs a model and resolves the endpoints on it.}
+\gterm{Transport}{A \texttt{dlopen} plugin that attaches endpoints to a channel; then relays each carrier or steps aside behind a direct send.}
+\gterm{Channel}{A named connection a transport hosts; endpoints \emph{attach} to it in a role. Point-to-point (1:1) is the degenerate case, multipoint (a bus, many of either role) the general one. How the medium is created, and which side creates versus joins it, is transport-private.}
+\gterm{Attach}{The one primitive a transport adds over an artefact: join a local endpoint to a named channel in a role (initiator or target), installing the endpoint's outbound \texttt{send} for an initiator.}
+\gterm{Initiator / Target}{The two \emph{roles} an endpoint attaches to a channel in: an initiator \emph{sends} into the channel; a target \emph{receives}, arrivals delivered to its \texttt{receive}.}
+\gterm{Model}{The actual simulation component (SystemC module, FMU, Rust/Python) an artefact wraps; not itself an FSS object.}
+\gterm{Binding}{Per-language glue turning a model into an artefact; normative only at the carrier boundary it presents.}
+\gterm{Node / Participant}{A live artefact instance in the topology; properly a \emph{participant}.}
+\gterm{Orchestrator}{A \emph{role}, not an object kind: a process that loads nodes, attaches endpoints, and drives lifecycle, configuration or time. A deployment may have several (Section~\ref{sec:abis}).}
+\gterm{Agent}{The artefact-agnostic process body owning \texttt{main}: it loads the control transport named in its \fssterm{breadcrumb}, pulls instructions from the control channel, and constructs and attaches as instructed. Not itself standardised, but must speak the breadcrumb and control carrier.}
+\gterm{Launcher}{Whatever brings an agent process into being (fork, \texttt{exec}, \texttt{ssh}, a scheduler); outside the standard. It hands the agent its born-with facts by process inheritance.}
+\gterm{Breadcrumb}{The facts a launcher hands an agent to bootstrap control: which transport to load and which channel to query for topology, as a small JSON string. Delivered by process inheritance or an in-process init entry; its grammar is standard.}
+\gterm{Control channel}{The channel an agent pulls topology instructions from: a request returns the next \texttt{control::instr} carrier. Named in the breadcrumb. FSS fixes the carrier and \texttt{control::} vocabulary; the \emph{plan} (which edges, in what order) stays the runtime's.}
+\gterm{Transport-plugin ABI}{The interface a transport \texttt{.so} presents to be loaded and driven without the driver knowing its medium: factory symbols plus a vtable (attach a local endpoint to a channel in a role, plus a punctual \texttt{send\_to}). A new transport is a new plugin, no recompile.}
+\gterm{Topology}{The wiring a node must realise: which endpoints attach to which channels in which roles. Pulled from the control channel as \texttt{control::instr} carriers.}
+\gterm{Topology surface}{Bindings stated from outside the artefact as \texttt{control::instr} carriers pulled from the control channel; not a fourth C contract but a carrier convention the agent interprets into attach calls.}
+\par}
 
-\bibliography{export}
-\bibliographystyle{IEEEtran}
 \end{document}

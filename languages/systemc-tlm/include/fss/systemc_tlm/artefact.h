@@ -779,15 +779,23 @@ private:
         request r{ entry->fw_if, gp, &cm, &cv, &done };
         {
             std::lock_guard<std::mutex> lk(art->queue_mu_);
+            /* Do NOT enqueue once the kernel is tearing down.  dispatch_thread's
+             * stop path drains the queue and wakes every waiter ONCE, then exits;
+             * a request pushed after that would reference this thread's stack cv
+             * with nobody left to notify it — the b_transport-vs-time teardown
+             * hang seen at high N.  The check is under queue_mu_, the same lock
+             * dispatch_thread's stop-drain holds, so it is exact: we either
+             * enqueue before that drain (and it wakes us) or observe the flag and
+             * bail.  A null doorbell means the kernel already stopped — same
+             * bail (reject rather than block on a reply that will never come). */
+            if (art->stop_flag_.load(std::memory_order_acquire) || !art->doorbell_)
+                return FSS_SEND_NO_RECEIVER;
             art->queue_.push_back(r);
         }
         /* Ring the doorbell: async_request_update is the one thread-safe way to
          * poke the kernel from this (host) thread.  It wakes the OS-blocked
          * kernel, whose doorbell::update() delta-notifies the dispatch
-         * SC_THREAD, which drains the queue.  A null doorbell means the kernel
-         * has already stopped — reject rather than block on a reply that will
-         * never come. */
-        if (!art->doorbell_) return FSS_SEND_NO_RECEIVER;
+         * SC_THREAD, which drains the queue. */
         art->doorbell_->async_request_update();
 
         {
@@ -1163,6 +1171,30 @@ private:
             owner->doorbell_ = nullptr;
         }
 
+        /* Wake every host/reader thread blocked in endpoint_receive (cv.wait) so
+         * none hangs when we stop.  stop_flag_ is already set before this runs, so
+         * endpoint_receive refuses to enqueue anything new (checked under
+         * queue_mu_) — this drain is therefore final. */
+        void wake_pending()
+        {
+            std::deque<request> leftover;
+            {
+                std::lock_guard<std::mutex> lk(owner->queue_mu_);
+                leftover.swap(owner->queue_);
+            }
+            for (auto &r : leftover) {
+                { std::lock_guard<std::mutex> lk(*r.mu); *r.done = true; }
+                r.cv->notify_all();
+            }
+        }
+        static void wake_batch(std::deque<request> &batch)
+        {
+            for (auto &r : batch) {
+                { std::lock_guard<std::mutex> lk(*r.mu); *r.done = true; }
+                r.cv->notify_all();
+            }
+        }
+
         void dispatch_thread()
         {
             while (true) {
@@ -1190,6 +1222,7 @@ private:
                      * we will never send again. */
                     for (int i = 0; i < owner->n_time_ports_; ++i)
                         if (owner->time_ports_[i].sync) owner->time_ports_[i].sync->detach();
+                    wake_pending();   /* unblock any endpoint_receive waiter before we go */
                     sc_core::sc_stop();
                     return;
                 }
@@ -1210,6 +1243,10 @@ private:
                         owner->stop_flag_.store(true, std::memory_order_release);
                         for (int i = 0; i < owner->n_time_ports_; ++i)
                             if (owner->time_ports_[i].sync) owner->time_ports_[i].sync->detach();
+                        /* This batch was swapped out of queue_ above but not yet
+                         * run; wake those waiters too, then anything still queued. */
+                        wake_batch(local);
+                        wake_pending();
                         sc_core::sc_stop();
                         return;
                     }

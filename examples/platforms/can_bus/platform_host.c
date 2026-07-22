@@ -39,13 +39,17 @@
  * cross-process spike: shm + zenoh sync, bounded skew, detach cascade crosses the
  * boundary, 16/16 delivered.)
  *
- * MEASUREMENT.  A "transaction" = one can::frame delivered end-to-end.  The
- * principle brackets the delivery window with CLOCK_MONOTONIC (start just before
- * the initiator's Started, stop when all N are delivered/children exit) and prints
+ * MEASUREMENT.  A "transaction" = one can::frame delivered end-to-end.  The rate
+ * is taken AT THE SINK: the device's counting shim stamps the wall-clock of the
+ * 1st and the Nth frame received and reports (t_last - t_first)/(N-1) as
  *   PLATFORM CAN PERF: frames=F ns_per_txn=N txns_per_sec=T
- * alongside the correctness oracle.  Simulation time and wall-clock are decoupled;
- * wall-clock is only the stopwatch.  ns/txn converges to the transport's data cost
- * as the data plane is made to dominate each quantum (more frames per quantum).
+ * The process that hosts the sink prints this BEFORE teardown, so the fixed
+ * shutdown cost (grace sleep + transport destroy + process exit, ~250ms) is never
+ * inside the window — the old bracket-around-children-exit folded it in and could
+ * not be measured cleanly at any N.  The parent prints the PASS oracle separately.
+ * Simulation time and wall-clock are decoupled; wall-clock is only the stopwatch.
+ * The steady-state rate is time-sync-bound (paced models advance in windowed
+ * quanta), not the raw transport hand-off rate.
  *
  * CLI:  --hop1 <kind>:<plugin> --hop2 <kind>:<plugin>
  *       --initiator <p> --controller <p> --device <p> [--frames N]
@@ -235,14 +239,54 @@ static fss_transport_t *make_client_channel(transport_lib *lib, int kind, int ro
     return t;
 }
 
-typedef struct { fss_endpoint_t *inner; volatile int *count; } counting_ctx;
+/* A delivery-counting sink shim.  When `target` > 0 it also brackets the
+ * STEADY-STATE delivery window at the sink: the wall-clock of the 1st and the
+ * Nth frame received.  Reporting (t_last - t_first)/(target-1) excludes BOTH
+ * federation bring-up and teardown — the fixed ~250ms shutdown (grace sleep +
+ * transport destroy + process exit) is never inside the measured window — so a
+ * cross-process ns/txn is the true per-transaction cost, not a teardown-
+ * dominated artefact (which is why the old bracket-around-child-exit could not
+ * be measured cleanly).  A sink has ONE receiving thread, so the count has a
+ * single writer; stamps are written before the count is published, so a waiter
+ * that observes `target` is guaranteed to see the final stamp. */
+typedef struct {
+    fss_endpoint_t *inner;
+    volatile int   *count;
+    int             target;            /* frames to measure; 0 => count only */
+    struct timespec t_first, t_last;   /* sink steady-state bracket */
+} counting_ctx;
 static int counting_receive(void *self, fss_carrier_t *c)
 {
     counting_ctx *cs = (counting_ctx *)self;
     int rc = (cs->inner && cs->inner->receive)
                  ? cs->inner->receive(cs->inner->self, c) : FSS_SEND_NO_RECEIVER;
-    if (rc == FSS_SEND_OK) (*cs->count)++;
+    if (rc == FSS_SEND_OK) {
+        if (cs->target > 0) {
+            struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
+            int n = *cs->count;                  /* single writer: this thread */
+            if (n == 0)              cs->t_first = now;
+            if (n + 1 == cs->target) cs->t_last  = now;
+        }
+        (*cs->count)++;
+    }
     return rc;
+}
+
+/* Print the sink's steady-state PERF line.  Called by whichever process hosts
+ * the true sink (device can_rx), BEFORE any teardown, and fflush'd because the
+ * children _exit() (which does not flush stdio).  The parent prints the PASS
+ * oracle separately; the perf number is intentionally decoupled from it. */
+static void print_perf(const counting_ctx *cs)
+{
+    if (!cs || cs->target < 2) return;
+    double ns = (double)(cs->t_last.tv_sec  - cs->t_first.tv_sec) * 1e9
+              + (double)(cs->t_last.tv_nsec - cs->t_first.tv_nsec);
+    int    spans = cs->target - 1;             /* inter-arrival intervals */
+    double ns_per_txn   = ns / (double)spans;
+    double txns_per_sec = ns > 0.0 ? (double)spans * 1e9 / ns : 0.0;
+    printf("PLATFORM CAN PERF: frames=%d ns_per_txn=%.1f txns_per_sec=%.0f\n",
+           cs->target, ns_per_txn, txns_per_sec);
+    fflush(stdout);
 }
 
 /* Each protocol travels on its OWN channel — time::window on fss/time (one-way,
@@ -258,6 +302,16 @@ static int wait_for_count(volatile int *count, int target, int timeout_ms)
     }
     return *count >= target;
 }
+
+/* Completion-wait budget for N frames to arrive end-to-end.  The steady-state
+ * delivery rate is time-sync-bound (paced models advance in windowed quanta, so
+ * cross-process throughput is tens-to-hundreds of frames/s, not the raw
+ * transport rate), so the wait MUST scale with N or a large-N run gives up
+ * mid-stream and tears down early — which is what made high-N runs look like
+ * failures/hangs.  The base covers federation bring-up jitter.  This is a
+ * generous ceiling, not the measurement; the PERF number is the sink's own
+ * first→last bracket.  (The federation-READY barrier stays a fixed 30s.) */
+static int completion_ms(int frames) { return 10000 + 15 * frames; }
 
 static void local_sim(fss_endpoint_t *sim, uint32_t code)
 {
@@ -369,9 +423,11 @@ static int run_device_child(int hop2_kind, const char *hop2_plugin, const char *
     fss_endpoint_t *dev_cfg  = fss_place_endpoint(dev, "fss/config");
     if (!can_rx || !dev_time) { fprintf(stderr, "[FAIL] dev child: endpoints\n"); _exit(1); }
 
-    /* data sink: count frames into the device's can_rx. */
+    /* data sink: count frames into the device's can_rx.  This is the true
+     * federation SINK — measure the steady-state delivery window here. */
     volatile int count = 0;
-    counting_ctx cs = { can_rx, &count };
+    counting_ctx cs; memset(&cs, 0, sizeof(cs));
+    cs.inner = can_rx; cs.count = &count; cs.target = frames;
     fss_endpoint_t sink; memset(&sink, 0, sizeof(sink));
     sink.self = &cs; sink.receive = counting_receive;
     t_data->attach(t_data->self, data_ch, &sink, FSS_ROLE_TARGET);
@@ -413,7 +469,9 @@ static int run_device_child(int hop2_kind, const char *hop2_plugin, const char *
      * Elaborated UP to the controller on its dedicated fss/sim channel — the foot
      * of the readiness wave. */
     local_sim(sim, SIM_BOUND);
-    int ok = wait_for_count(&count, frames, 10000);
+    int ok = wait_for_count(&count, frames, completion_ms(frames));
+    /* Report the steady-state delivery rate BEFORE teardown (the sink is here). */
+    if (ok) print_perf(&cs);
     /* give teardown windows a moment to propagate before tearing transports */
     msleep(200);
     local_sim(sim, SIM_STOPPED);
@@ -505,6 +563,11 @@ static int run_controller_child(int hop1_kind, const char *hop1_plugin,
     fss_transport_t *cfgsv_c = NULL;             /* hop2 config responder server (shm_shm) */
     fss_endpoint_t cfg_sink_c; memset(&cfg_sink_c, 0, sizeof(cfg_sink_c));
     int l2t_loaded = 0;
+    /* When hop2 is inproc the device is co-hosted HERE, so this process owns the
+     * true sink and measures the steady-state delivery window. */
+    volatile int dev_count2 = 0;
+    counting_ctx dev_cs2; memset(&dev_cs2, 0, sizeof(dev_cs2));
+    int have_dev_sink = 0;
     if (hop2_kind == K_INPROC) {
         if (load_transport(hop2_plugin, &l2)) _exit(1);
         t2 = l2.create(NULL);
@@ -518,10 +581,14 @@ static int run_controller_child(int hop1_kind, const char *hop1_plugin,
         /* device co-hosted here: it PULLs config from this child's local responder
          * (the same in-proc fan-in install the parent uses for its co-hosted nodes). */
         wire_local_config(fss_place_endpoint(dev, "fss/config"), cfg_json_c);
-        /* inproc bind: can_tx.send -> dev/can_rx.receive (direct wire) */
+        /* inproc bind: can_tx.send -> dev/can_rx.receive.  Route through the
+         * counting sink so this process (host of the device) measures the
+         * steady-state delivery window. */
         { fss_endpoint_t *peer = fss_place_resolve("dev/can_rx");
           if (!peer) { fprintf(stderr, "[FAIL] ctrl child: bind can_tx -> dev/can_rx\n"); _exit(1); }
-          can_tx->send = peer->receive; can_tx->send_ctx = peer->self; }
+          dev_cs2.inner = peer; dev_cs2.count = &dev_count2; dev_cs2.target = frames;
+          can_tx->send = counting_receive; can_tx->send_ctx = &dev_cs2;
+          have_dev_sink = 1; }
         /* inproc fss/time both directions, windows only.  ctrl→dev via placement.
          * dev→ctrl: wire the identity send=peer->receive by hand. */
         { fss_endpoint_t *peer = fss_place_resolve("dev/fss/time");
@@ -580,7 +647,10 @@ static int run_controller_child(int hop1_kind, const char *hop1_plugin,
      * reports Elaborated on ctrl/fss/sim/dev; it then announces Elaborated UP to the
      * initiator on its own fss/sim channel (sink at the parent = init/fss/sim/ctrl). */
     local_sim(ctrl_sim, SIM_BOUND);
-    int ok = wait_for_count(&count, frames, 10000);
+    int ok = wait_for_count(&count, frames, completion_ms(frames));
+    /* If the device is co-hosted here (hop2 inproc), this process is the sink:
+     * wait for the last frame to land and report the steady-state rate. */
+    if (have_dev_sink) { wait_for_count(&dev_count2, frames, completion_ms(frames)); print_perf(&dev_cs2); }
     msleep(200);
     local_sim(ctrl_sim, SIM_STOPPED);
     /* Teardown order has TWO opposite constraints per fss/time channel (see
@@ -764,7 +834,7 @@ int main(int argc, char *argv[])
             dev_sim = fss_place_endpoint(dev_node, "fss/sim");
             if (!dev_can_rx || !dev_time) { fprintf(stderr, "[FAIL] principle: dev eps\n"); goto pdone; }
             wire_local_config(fss_place_endpoint(dev_node, "fss/config"), cfg_json);
-            dev_cs.inner = dev_can_rx; dev_cs.count = &dev_count;
+            dev_cs.inner = dev_can_rx; dev_cs.count = &dev_count; dev_cs.target = frames;
             can_tx->send = counting_receive; can_tx->send_ctx = &dev_cs;
             /* hop2 inproc fss/time both ways (windows only).  Direct wire via placement. */
             { fss_endpoint_t *peer = fss_place_resolve("dev/fss/time");
@@ -883,29 +953,24 @@ int main(int argc, char *argv[])
     if (!wait_for_flag(&fed.ready, 30000))
         fprintf(stderr, "[WARN] federation did not report ready within timeout\n");
 
-    /* Stopwatch: bracket the delivery window from federation-running.  Sim-time
-     * and wall-clock are decoupled — this only measures how long the transport
-     * takes to move N frames end-to-end (see header). */
-    struct timespec t0, t1;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-
+    /* Completion + measurement.  The PERF number is taken at the SINK (steady-
+     * state, see counting_receive/print_perf) by whichever process hosts the
+     * device — never bracketed around teardown.  Here the parent only decides
+     * DELIVERY (the PASS oracle): for all-inproc it owns the sink, so it waits on
+     * dev_count and prints PERF itself; for a cross hop the sink is a child that
+     * already printed PERF, and the parent confirms correctness via child exit. */
     {
         int delivered;
         if (!cross1 && !cross2) {
-            wait_for_count(&dev_count, frames, 10000);
+            wait_for_count(&dev_count, frames, completion_ms(frames));
             delivered = dev_count;
         } else {
             delivered = all_children_ok(kids, nkids) ? frames : -1;
         }
-        clock_gettime(CLOCK_MONOTONIC, &t1);
         if (delivered >= frames) {
-            double ns = (double)(t1.tv_sec - t0.tv_sec) * 1e9
-                      + (double)(t1.tv_nsec - t0.tv_nsec);
-            double ns_per_txn = ns / (double)frames;
-            double txns_per_sec = ns > 0.0 ? (double)frames * 1e9 / ns : 0.0;
             printf("PLATFORM CAN PASS: acked=%d/%d\n", frames, frames);
-            printf("PLATFORM CAN PERF: frames=%d ns_per_txn=%.1f txns_per_sec=%.0f\n",
-                   frames, ns_per_txn, txns_per_sec);
+            if (!cross1 && !cross2) print_perf(&dev_cs);   /* sink is here */
+            fflush(stdout);
             rc = 0;
         } else {
             fprintf(stderr, "[FAIL] delivered=%d/%d\n", delivered, frames);

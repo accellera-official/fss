@@ -260,9 +260,18 @@ static int zenoh_put_send(void *send_ctx, fss_carrier_t *carrier)
 
     z_put_options_t opts;
     z_put_options_default(&opts);
+    /* zenoh's default congestion control is DROP (best-effort, tuned for lossy
+     * sample streams): under sustained one-way traffic the session TX buffer
+     * fills and frames are SILENTLY dropped, so a device sees e.g. 175/200.  A
+     * carrier is a discrete transaction, not a sample we may skip — select BLOCK
+     * so a full buffer applies backpressure to the sender instead of losing the
+     * frame, and is_express to bypass batching so each frame is emitted promptly.
+     * This is what makes a cross-process run deliver all N and be measurable. */
+    opts.congestion_control = Z_CONGESTION_CONTROL_BLOCK;
+    opts.is_express         = true;
     if (z_put(z_loan(g_session), z_loan(ke), z_move(payload), &opts) < 0)
         return FSS_SEND_UNBOUND;
-    return FSS_SEND_OK;   /* fire-and-forget: no peer status */
+    return FSS_SEND_OK;   /* reliable (BLOCK): backpressure, no silent drop */
 }
 
 /* ── inbound: decode a request frame into a deliverable carrier ───────────── *
