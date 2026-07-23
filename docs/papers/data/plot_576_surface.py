@@ -5,9 +5,11 @@ Input : docs/papers/data/sweep_576.csv
 Output: fig_perf_576_surface.{pdf,png}
 
 Grid  : X = 9 transport hop-pairs (ordered cheapest->dearest by median),
-        Y = 64 language triples   (ordered best->worst by mean-over-transports),
+        Y = 64 language triples   (ordered fast->slow by IN-PROCESS cost, the one
+                                   regime where language differentiates ~16x),
         Z = us/txn (federation @ sink, log10).  Every one of the 576 cells is a
-        vertex; the 31 non-delivering cells are gaps (NaN) so the sheet is honest.
+        vertex; any non-delivering cell is a gap (NaN) so the sheet is honest
+        (the current orchestrator sweep delivers all 576).
 
 The sheet rises with BOTH axes: transport boundaries (X) lift the whole ridge,
 language choice (Y) tilts each transport's profile — and the Y-tilt flattens as X
@@ -49,9 +51,14 @@ for yi, (i, c, d) in enumerate(TRIPLES):
         if v is not None:
             Z[yi, xi] = v
 
-# order X by median cost (cheapest -> dearest), Y by mean-over-transports
+# order X by median cost (cheapest -> dearest).  Order Y by the inproc/inproc
+# cost — the ONE regime where language actually differentiates (~16x); ordering
+# by the mean-over-transports instead scatters that signal (the other 8 hop-pairs
+# are cross-process, where the ~1.2ms time-sync floor flattens language to ~1.5x,
+# so a mean-ordered Y is near-constant and the near edge looks like noise).
 xorder = sorted(range(len(HOPS)), key=lambda xi: np.nanmedian(Z[:, xi]))
-yorder = sorted(range(len(TRIPLES)), key=lambda yi: np.nanmean(Z[yi, :]))
+_ii = HOPS.index(("inproc", "inproc"))
+yorder = sorted(range(len(TRIPLES)), key=lambda yi: Z[yi, _ii])
 Z = Z[np.ix_(yorder, xorder)]
 HOPS_S = [HOPS[xi] for xi in xorder]
 TRIPLES_S = [TRIPLES[yi] for yi in yorder]
@@ -61,8 +68,9 @@ X, Y = np.meshgrid(np.arange(len(HOPS_S)), np.arange(len(TRIPLES_S)))
 
 fig = plt.figure(figsize=(15, 11))
 ax = fig.add_subplot(111, projection="3d")
-# fill the 31 gaps by nearest-in-row so the sheet is continuous (gaps still shown
+# fill any gaps by nearest-in-row so the sheet is continuous (gaps still shown
 # honestly in the heatmap companion); a continuous sheet reads the shape far better.
+# With the current orchestrator sweep there are no gaps, so this is a no-op.
 Zfill = Zlog.copy()
 for yi in range(Zfill.shape[0]):
     row = Zfill[yi]
@@ -72,15 +80,16 @@ for yi in range(Zfill.shape[0]):
     good = ~np.isnan(row)
     row[~good] = np.interp(idx[~good], idx[good], row[good])
 surf = ax.plot_surface(X, Y, Zfill, cmap="viridis_r", rstride=1, cstride=1,
-                       linewidth=0.1, edgecolor="0.5", antialiased=True, alpha=0.97,
+                       linewidth=0, edgecolor="none", antialiased=True, alpha=0.97,
                        vmin=np.nanmin(Zlog), vmax=np.nanmax(Zlog))
 ax.set_xticks(range(len(HOPS_S)))
 ax.set_xticklabels([f"{a}/{b}".replace("inproc", "ip") for a, b in HOPS_S],
                    fontsize=9, rotation=25, ha="right")
 ax.set_xlabel("\ntransport  hop1/hop2  (cheap -> dear)", fontsize=11, labelpad=22)
-ax.set_ylabel("\nlanguage triple (best -> worst)", fontsize=11, labelpad=18)
-# label a few Y ticks (init/ctrl/dev) so the axis is readable without clutter
-yt = list(range(0, len(TRIPLES_S), 8))
+ax.set_ylabel("\nlanguage triple (by in-process cost, fast -> slow)", fontsize=11, labelpad=18)
+# label a few Y ticks (init/ctrl/dev) so the axis is readable without clutter,
+# always including the first (best) and last (worst) so both endpoints are named.
+yt = sorted(set(list(range(0, len(TRIPLES_S), 8)) + [len(TRIPLES_S) - 1]))
 ax.set_yticks(yt)
 ax.set_yticklabels(["/".join(TRIPLES_S[t]) for t in yt], fontsize=7)
 zt = [1, 2, 3]  # 10,100,1000 us
@@ -91,7 +100,7 @@ ax.set_title("Federation cost surface: language x transport x speed (576 cells)\
              fontsize=12)
 cb = fig.colorbar(surf, ax=ax, shrink=0.5, pad=0.09, ticks=[1, 2, 3])
 cb.ax.set_yticklabels(["10", "100", "1000"]); cb.set_label("us/txn (log)")
-ax.view_init(elev=30, azim=-62)
+ax.view_init(elev=30, azim=-110)
 # tighten the 3D bounding cube (a wide/flat box wastes far less page than the
 # default near-cube) and crop the figure margin on save — 3D axes otherwise leave
 # a large whitespace border in the PDF.
