@@ -37,27 +37,27 @@ if(JSONNET_EXE AND PYTHON3_EXE)
         set(_c   ${_gen_dir}/${_stem}.h)
         add_custom_command(OUTPUT ${_c}
             COMMAND ${CMAKE_COMMAND} -E make_directory ${_gen_dir}
-            COMMAND ${PYTHON3_EXE} ${CMAKE_SOURCE_DIR}/tools/fss_compile.py
+            COMMAND ${PYTHON3_EXE} ${CMAKE_SOURCE_DIR}/reference/tools/fss_compile.py
                     --emit-c-header ${_prefix} ${_shape} ${_c}
-            DEPENDS ${_shape} ${CMAKE_SOURCE_DIR}/tools/fss_compile.py
+            DEPENDS ${_shape} ${CMAKE_SOURCE_DIR}/reference/tools/fss_compile.py
             COMMENT "Generating ${_prefix}_ID from ${_stem}.jsonnet" VERBATIM)
         list(APPEND _canbus_c_headers ${_c})
 
         set(_rs ${_gen_dir}/${_stem}.rs)
         add_custom_command(OUTPUT ${_rs}
             COMMAND ${CMAKE_COMMAND} -E make_directory ${_gen_dir}
-            COMMAND ${PYTHON3_EXE} ${CMAKE_SOURCE_DIR}/tools/fss_compile.py
+            COMMAND ${PYTHON3_EXE} ${CMAKE_SOURCE_DIR}/reference/tools/fss_compile.py
                     --emit-rust-flat ${_prefix} ${_shape} ${_rs}
-            DEPENDS ${_shape} ${CMAKE_SOURCE_DIR}/tools/fss_compile.py
+            DEPENDS ${_shape} ${CMAKE_SOURCE_DIR}/reference/tools/fss_compile.py
             COMMENT "Generating ${_prefix} flat Rust constants" VERBATIM)
         list(APPEND _canbus_c_headers ${_rs})
 
         set(_py ${_gen_py_dir}/${_stem}.py)
         add_custom_command(OUTPUT ${_py}
             COMMAND ${CMAKE_COMMAND} -E make_directory ${_gen_py_dir}
-            COMMAND ${PYTHON3_EXE} ${CMAKE_SOURCE_DIR}/tools/fss_compile.py
+            COMMAND ${PYTHON3_EXE} ${CMAKE_SOURCE_DIR}/reference/tools/fss_compile.py
                     --emit-py-flat ${_prefix} ${_shape} ${_py}
-            DEPENDS ${_shape} ${CMAKE_SOURCE_DIR}/tools/fss_compile.py
+            DEPENDS ${_shape} ${CMAKE_SOURCE_DIR}/reference/tools/fss_compile.py
             COMMENT "Generating ${_prefix} flat Python constants" VERBATIM)
         list(APPEND _canbus_c_headers ${_py})
 

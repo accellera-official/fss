@@ -7,10 +7,21 @@ mechanism for naming reusable semantic field shapes, and conventions
 for composing atoms into protocols.  This document set is the
 normative spec.
 
+## Layers
+
+The FSS repository is organised in three tiers.  See
+[`docs/design/repo-vs-impl.md`](../design/repo-vs-impl.md) for detail.
+
+| Tier | What | Directories |
+|------|------|-------------|
+| **1 — Fundamental interoperability layer (normative)** | The carrier mechanism: carrier struct, canonical-CBOR meta, closed CDDL flat-layout profile, atom definition shape, identity computation, the identify-before-consume rule, conformance MUSTs 1–7. The C ABIs. | `docs/spec/`, `abi/` |
+| **2 — Standard vocabulary (FSS Working Group; intended normative)** | The concrete atom set beyond `core::`, protocol compositions, known-carrier packagings, and the topology language. Versioned and curated by the FSS WG; evolves through the WG process. | `atoms/`, `protocols/`, `known_carriers/`, `topology/` |
+| **3 — Reference implementation** | Tools, language bindings, transports, runtime/orchestrator, examples. Implements the standard; other implementations may differ and still interoperate at the carrier level. | `reference/` |
+
 The data layer has two halves.  **Logical** — atoms (`atoms/`, see
 [03-atoms.md](03-atoms.md)) name reusable semantic *roles* (a locator,
 an operation) independent of bytes.  **Physical** — carrier
-compositions (`known_carriers/`, `core_protocols/`, see
+compositions (`known_carriers/`, `protocols/`, see
 [04-protocols.md](04-protocols.md)) pin those roles to concrete byte
 offsets, widths, and enum encodings.  One logical role can appear in
 many physical layouts, which is what lets different protocols share a

@@ -46,6 +46,17 @@ atom registry are stable.  Specific values noted as **WORKING CANDIDATE**
 in the spec (notably the hash function `FNV-1a-64`) are subject to
 change before standardisation.
 
+## Layers
+
+The repo is organised in three tiers.  See
+[`docs/design/repo-vs-impl.md`](docs/design/repo-vs-impl.md) for detail.
+
+| Tier | What | Directories |
+|------|------|-------------|
+| **1 — Fundamental interoperability layer (normative)** | Carrier struct, canonical-CBOR meta, CDDL flat-layout profile, atom definition shape, identity computation, identify-before-consume rule, conformance MUSTs 1–7. C ABIs. | `docs/spec/`, `abi/` |
+| **2 — Standard vocabulary (FSS Working Group; intended normative)** | The concrete atom set, protocol compositions, known-carrier packagings, topology language. Versioned and curated by the FSS WG. | `atoms/`, `protocols/`, `known_carriers/`, `topology/` |
+| **3 — Reference implementation** | Tools, language bindings, transports, runtime/orchestrator, examples. | `reference/` |
+
 ## Layout
 
 ```
@@ -55,30 +66,41 @@ docs/
 └── design/            design notes (open issues, exploration)
 
 abi/                   ★ NORMATIVE — reference C ABI (carrier, endpoint, transport, artefact)
-languages/             per-language FSS runtime bindings
-├── c/  systemc/  rust/  python/
-transports/            per-transport implementations
-├── inproc/            in-process transport
-├── shm/               shared-memory transport
-└── zenoh/             network / cross-host transport
 
-atoms/                 atom registry (core::, txn::, config::, sim::, time::) — shared by all
+atoms/                 atom registry (core::, bus::, config::, sim::, time::, control::) — shared by all
 
-core_protocols/        FSS-owned protocols (carrier shape + behavioural spec)
+protocols/             FSS-owned protocols (carrier shape + behavioural spec)
 ├── config/            parameter configuration (Jsonnet only)
-└── sim-events/        simulation lifecycle (Jsonnet only)
+├── sim-events/        simulation lifecycle (Jsonnet only)
+├── time-sync/         time-window synchronisation (Jsonnet only)
+└── control/           orchestration control (Jsonnet only)
 
 known_carriers/        externally-defined protocols (FSS packages the carrier shape)
 └── tlm/               TLM read/write carrier (IEEE 1666.1 §6; Jsonnet + C binding)
 
-examples/              clean models (CAN targets: fmi/sc/python/rust + SystemC TLM) + FSS drivers
+topology/              topology language (Tier-2 WG artefact; under development)
+
+reference/             non-normative reference implementations
+├── languages/         per-language FSS runtime bindings, all under reference/languages/:
+│   ├── core-c/        carrier-agnostic meta resolver + wire serialiser + hash (plain C)
+│   ├── systemc-tlm/   artefact wrapper + TLM carrier translation
+│   ├── rust/          #[repr(C)] ABI mirror + fss_export_artefact! macro
+│   ├── python-loader/ C cdylib embedding CPython so a .py model is a dlopen'd artefact
+│   └── fmi/           FMI-3.0 co-simulation importer (FMI-LS-BUS FMU → FSS artefact)
+├── transports/        per-transport implementations
+│   ├── inproc/        in-process transport
+│   ├── shm/           shared-memory transport
+│   └── zenoh/         network / cross-host transport
+├── runtime/           launcher / orchestrator / agents
+├── examples/          clean models (CAN targets: fmi/sc/python/rust + SystemC TLM) + FSS drivers
+└── tools/             standalone Python tooling (fss_compile.py)
 ```
 
 ## How to read
 
-- **The standard itself**: `docs/spec/README.md` then `01-carrier.md` through `06-conformance.md` (~570 lines total).
-- **Atoms and protocols**: `atoms/README.md`, the per-protocol READMEs in `core_protocols/`, and the carrier READMEs in `known_carriers/`.
-- **Something that actually runs**: `examples/README.md`.
+- **The standard itself**: `docs/spec/README.md` then `00-object-model.md` through `06-conformance.md`.
+- **Atoms and protocols**: `atoms/README.md`, the per-protocol READMEs in `protocols/`, and the carrier READMEs in `known_carriers/`.
+- **Something that actually runs**: `reference/examples/README.md`.
 - **Architectural picture**: `docs/design/`.
 
 ## Quick start

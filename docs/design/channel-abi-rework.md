@@ -232,8 +232,8 @@ say so in the commit.
 - **R0 — audit (read-only, do first).** Enumerate every call site of transport
   `open`/`close`/`get_endpoint`, `bind`/`set_sink`, and the `create-rr`/
   `attach-rr` dialect (`fss_chan_server_cfg`/`client_cfg`/`bind_loc`) across
-  `transports/{inproc,shm,zenoh}`, `runtime/agent-core`, `runtime/orchestrator`,
-  `runtime/launcher`, and the standalone/no-topology path. Classify each as
+  `reference/transports/{inproc,shm,zenoh}`, `reference/runtime/agent-core`, `reference/runtime/orchestrator`,
+  `reference/runtime/launcher`, and the standalone/no-topology path. Classify each as
   (data-edge / control / construction / standalone-only / dead). Output the true
   blast radius. NO code change. This sizes R1–R4 and confirms `open` is dead for
   data edges before removing it.
@@ -292,10 +292,10 @@ say so in the commit.
   per-op structs). This both flips push→pull and collapses N control round-trips
   to one. Concretely:
   - **New carrier `control::plan`** (`atoms/control/PlanJson.libsonnet` = a large
-    inline char slot, e.g. 2048; `core_protocols/control/plan.jsonnet` =
+    inline char slot, e.g. 2048; `protocols/control/plan.jsonnet` =
     `{ control::PlanJson, control::Status }`, round-trip via Status
     `mutable_by:'target'`). Regenerate id/meta via `fss_compile.py`; add a build
-    rule beside `core_protocols/control/`. The existing `control::instr` (288 B
+    rule beside `protocols/control/`. The existing `control::instr` (288 B
     struct) STAYS as the EXECUTION representation — the plan JSON is parsed into a
     sequence of `fss_ctrl_instr`, each run through the UNCHANGED `agent_do_instr`.
   - **JSON plan schema** (compact keys): an array of step objects
@@ -374,7 +374,7 @@ initiators/controllers do *not* interoperate through their own native
 constructs — they hand-build the **TLM generic-payload flat image**: they
 hardcode `GP_BYTES = 72` and write the `bus::` atoms at the compiler-generated
 `FSS_TLM_OFF_*` offsets, shipping `FSS_TLM_FLAT_ID`/`FSS_TLM_FLAT_META`
-(`examples/fss-artefacts/fss_can_initiator_paced_{rust/src/lib.rs,python/can_initiator_paced.py,fmi/can_fmi_tx_paced.c}`).
+(`reference/examples/fss-artefacts/fss_can_initiator_paced_{rust/src/lib.rs,python/can_initiator_paced.py,fmi/can_fmi_tx_paced.c}`).
 So all four languages emit the *same* TLM-derived carrier. That demonstrates
 "four languages can produce/consume one agreed carrier," but **not** the actual
 goal: that independently-modelled components interoperate from their *native*
@@ -403,9 +403,9 @@ four languages emit `tlm::transaction`, which is the cheat).
 ## Cross-references
 
 - v0.1 code: `abi/include/fss/transport_abi.h`,
-  `transports/{inproc/inproc.cpp,shm/shm.c,zenoh/zenoh.c}`,
-  `runtime/agent-core/agent_core.c` (`OP_SERVER`/`OP_CLIENT`/`OP_CONSTRUCT`),
-  `runtime/orchestrator/{orchestrator.c,engine.c}` (`fss_chan_*_cfg`, `drive`).
+  `reference/transports/{inproc/inproc.cpp,shm/shm.c,zenoh/zenoh.c}`,
+  `reference/runtime/agent-core/agent_core.c` (`OP_SERVER`/`OP_CLIENT`/`OP_CONSTRUCT`),
+  `reference/runtime/orchestrator/{orchestrator.c,engine.c}` (`fss_chan_*_cfg`, `drive`).
 - Existing rules this generalises: `docs/spec/00-object-model.md` (fan-in/out),
   `docs/spec/04-protocols.md` (directionality derived from `mutable_by:'target'`),
   `docs/spec/05-abi-conventions.md` (current ABI conventions).

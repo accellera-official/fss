@@ -52,7 +52,7 @@ default (e.g. 16) or per-binding?
 
 ## 7. Simulation-lifecycle protocol
 
-`core_protocols/sim-events/` is a single-carrier skeleton (one phase-transition
+`protocols/sim-events/` is a single-carrier skeleton (one phase-transition
 or time-advance per round-trip).  The real protocol — phase choreography
 (Bound→Elaborated→…→Stopped), time-grant negotiation, asynchronous
 responses, a mid-elaboration host-binding window — is unspecified.
@@ -68,7 +68,7 @@ along the federation chain: the sink starts first, each node announces
 downstream peer has, and the head reports the federation ready to the
 orchestrator.  `fss/time` is therefore pure fire-and-forget (the earlier
 first-window `FSS_SEND_OK` confirm is removed).  This composes node-to-node and
-node-to-orchestrator; see `core_protocols/sim-events/README.md`.  A
+node-to-orchestrator; see `protocols/sim-events/README.md`.  A
 *federation-wide* coordinator barrier for arbitrary DAGs (vs a chain) is still open.
 
 KNOWN LIMITATION (pre-existing, surfaced under load): a synchronous cross-kernel
@@ -108,15 +108,15 @@ than adopting a codegen toolchain.
 
 We DO generate the **drift-prone constants** — `fss_compile.py --emit-c-header`
 emits a carrier's `FSS_<X>_ID` + canonical `FSS_<X>_META[]` (build-time, e.g.
-`fss/known_carriers/tlm_id.h`, `fss/core_protocols/sim.h`).  Those can't be hand-
+`fss/known_carriers/tlm_id.h`, `fss/protocols/sim.h`).  Those can't be hand-
 maintained sensibly and must track the composition exactly; the hand-written
 *accessors* (offsets) stay hand-written.  Offset drift is guarded by
 the `c_meta_resolver` test (Path B resolved from the generated meta must equal
 the hand-written Path-A offsets).
 
 The generic, protocol-independent **meta resolver** (`qname → offset`, cached
-by `(id, qname)`) EXISTS at `languages/systemc-tlm/include/fss/c/meta.h` +
-`languages/systemc-tlm/meta.c`; its first consumer is the SystemC receiver's Path B.
+by `(id, qname)`) EXISTS at `reference/languages/systemc-tlm/include/fss/c/meta.h` +
+`reference/languages/systemc-tlm/meta.c`; its first consumer is the SystemC receiver's Path B.
 Rust/Python get their own when a consumer in those languages needs Path B.
 
 Revisit accessor codegen only if many-protocols × many-languages makes hand-

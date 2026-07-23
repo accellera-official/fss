@@ -22,16 +22,16 @@ This is the COMPLETE (live) carrier — the real in-memory layout of a
 | Offset | Size | Atom                    |
 |--------|------|-------------------------|
 | 0      | 8    | `core::TypeId` (vtable ptr; native-object marker, `non_serializable`) |
-| 8      | 8    | `txn::Locator`          |
-| 16     | 4    | `txn::Operation` (`Read=0, Write=1, Ignore=2`) |
-| 24     | 8    | `txn::Data` (local-ptr) |
-| 32     | 4    | `txn::Length`           |
-| 36     | 4    | `txn::Status` (signed `tlm_response_status`) |
-| 40     | 1    | `txn::DmiAllowed`       |
-| 48     | 8    | `txn::ByteEnable` (local-ptr) |
-| 56     | 4    | `txn::ByteEnableLength` |
-| 60     | 4    | `txn::StreamingWidth`   |
-| 64     | 4    | `tlm::GpOption` (inline; not a generic `txn::` atom) |
+| 8      | 8    | `bus::Locator`          |
+| 16     | 4    | `bus::Operation` (`Read=0, Write=1, Ignore=2`) |
+| 24     | 8    | `bus::Data` (local-ptr) |
+| 32     | 4    | `bus::Length`           |
+| 36     | 4    | `bus::Status` (signed `tlm_response_status`) |
+| 40     | 1    | `bus::DmiAllowed`       |
+| 48     | 8    | `bus::ByteEnable` (local-ptr) |
+| 56     | 4    | `bus::ByteEnableLength` |
+| 60     | 4    | `bus::StreamingWidth`   |
+| 64     | 4    | `tlm::GpOption` (inline; not a generic `bus::` atom) |
 | —      | —    | `core::Extensions` (sub-meta; no data bytes) |
 
 (Offsets are the pinned `tlm_generic_payload` layout — vtable at 0, `sizeof` 136;
@@ -39,10 +39,10 @@ This is the COMPLETE (live) carrier — the real in-memory layout of a
 
 Per-field mutability, role, and phase are intrinsic to each atom; see [`atoms/`](../../atoms/) for the atom catalogue.
 
-Atom definitions: [`atoms/txn/`](../../atoms/txn/) and
+Atom definitions: [`atoms/bus/`](../../atoms/bus/) and
 [`atoms/core/`](../../atoms/core/).
 
-`txn::Data` uses layout `fss:local-ptr` in-process (declared in
+`bus::Data` uses layout `fss:local-ptr` in-process (declared in
 `transaction.jsonnet` as a per-entry layout override; the atom's registry wire type
 is `bstr`).
 `core::Extensions` permits hops to wrap the carrier without changing

@@ -3,9 +3,9 @@
 Carrier shapes for **externally-defined** protocols where FSS packages
 the carrier without owning the protocol design itself.
 
-## How this differs from `core_protocols/`
+## How this differs from `protocols/`
 
-| | `known_carriers/`                | `core_protocols/`                  |
+| | `known_carriers/`                | `protocols/`                  |
 |---|---|---|
 | Protocol design | external (IEEE, OSCI, vendor)   | FSS                                 |
 | Carrier shape   | FSS expresses                    | FSS owns                            |
@@ -25,7 +25,7 @@ defined elsewhere.
 ## Layout
 
 Each carrier under `known_carriers/<name>/` mirrors the layout used
-by `core_protocols/`:
+by `protocols/`:
 
 - `README.md` — what the carrier represents; pointer to the external spec.
 - `<carrier>.jsonnet` — the atom composition (e.g. `transaction.jsonnet`).
@@ -35,6 +35,6 @@ by `core_protocols/`:
 There is no hand-written C accessor: a carrier is language-neutral.
 Consumers either recognise the carrier id and use native accessors (for
 TLM, the live `tlm_generic_payload`), or resolve fields by qname from the
-carrier meta at runtime (the generic resolver in `languages/c/`).
+carrier meta at runtime (the generic resolver in `reference/languages/core-c/`).
 
-The atom registry is shared with `core_protocols/` — see [`atoms/`](../atoms/).
+The atom registry is shared with `protocols/` — see [`atoms/`](../atoms/).

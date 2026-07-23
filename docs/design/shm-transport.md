@@ -7,7 +7,7 @@
 
 ## 1. Why cross-process changes things
 
-The in-proc transport (`transports/inproc/inproc.cpp`) installs
+The in-proc transport (`reference/transports/inproc/inproc.cpp`) installs
 `peer->receive` directly as `local->send`.  Delivery is a function call;
 the carrier's `data_ptr`/`meta_ptr` are live process-virtual-address pointers.
 
@@ -63,7 +63,7 @@ id) and `fss_carrier_serialize`s the pointed-to bytes into the slot; `shm_reader
 deserialises into a local region+scratch before delivery, and the round-trip
 reply re-serialises the mutated carrier so `fss_carrier_apply_reply` lands the
 read-data back in the caller's buffers — the same mechanism proven over zenoh
-(see §6), verified end-to-end by `examples/federations/fss_tlm_over_shm`.  (A
+(see §6), verified end-to-end by `reference/examples/federations/fss_tlm_over_shm`.  (A
 zero-copy `MAP_FIXED` same-address arena was prototyped and **rejected** — the
 copy is negligible against the doorbell; see the Decision note below.)
 

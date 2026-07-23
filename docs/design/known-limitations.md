@@ -8,7 +8,7 @@ Recorded here so they are not forgotten.
 ## 1. Control-plane bootstrap transport is hard-coded to `shm`
 
 - **What:** the breadcrumb's `transport` is the compile-time constant
-  `FSS_CONTROL_XPORT = "shm"` (`runtime/orchestrator/engine.c:37`). Both
+  `FSS_CONTROL_XPORT = "shm"` (`reference/runtime/orchestrator/engine.c:37`). Both
   orchestrator&harr;agent channels (topology *pull* and lifecycle *push*) are
   created on it.
 - **Impact:** a genuinely remote federation cannot work: a remote agent
@@ -48,7 +48,7 @@ and the third (a deep time-sync limitation) is characterised precisely below.
   is `DROP` (best-effort), so under sustained one-way traffic the session buffer
   filled and frames were silently dropped (`dev count=175/200` at N=200). The
   one-way `z_put` now sets `Z_CONGESTION_CONTROL_BLOCK` + `is_express`
-  (`transports/zenoh/zenoh.c`), so a full buffer applies backpressure instead of
+  (`reference/transports/zenoh/zenoh.c`), so a full buffer applies backpressure instead of
   losing the frame. Verified: N=200 delivers 200/200 (was 175/200).
 - **Teardown sat inside the timing bracket — FIXED.** `platform_host` used to
   bracket the run including child fork/teardown (~250 ms fixed). The rate is now
@@ -88,18 +88,44 @@ cap** (well over a thousand shm frames, a few hundred zenoh — ample steady-sta
 samples), and runs no longer hang. A full high-`N` language$\times$transport
 surface still awaits the psystemc-level time-sync fix.
 
-## Dead code (cleanup, harmless)
+## 4. Model locator capped at 128 bytes — RESOLVED (models pass by name)
 
-- **Unused `sim::EventCode` values.** Only `Bound`, `Elaborated`, `Stopped` are
-  live. `Started` is *handled* as a `Bound` alias but never emitted (only a Rust
-  unit test sends it, `languages/rust/src/lib.rs:1516`); `Paused`/`Resumed` are
-  never emitted or handled (`sim_receive` default: no-op). Defined in
+- **What it was:** in a cross-process launch the orchestrator marshalled each
+  node's *absolute model path* into `fss_ctrl_instr.arg1`
+  (`char arg1[128]`), which IS the 128-byte `control::Locator` field of the
+  standard `control::instr` carrier (`protocols/control/instr.jsonnet:20`,
+  `byte_size: 128`). A model whose absolute path exceeded 127 bytes was
+  truncated and the agent failed to `dlopen` it — so on a machine with a long
+  checkout path the longest reference artefacts (the Rust models under
+  `…/target/release/deps/…`, ~143 chars) broke the corresponding cross-process
+  matrix cells.
+- **Fix:** the plan now carries a short model **name** (e.g.
+  `fss_can_target_paced_rust`, ≤33 chars), never a path. Both the in-proc host
+  and the remote agent resolve it to a plugin file against a model search dir
+  (`--model-dir`) via `fss_model_plugin_path` — exactly the "name → plugin,
+  never a path" discipline transports already use
+  (`reference/runtime/orchestrator/orchestrator.c`, `fss_transport_plugin_path`).
+  No carrier layout or `FSS_CONTROL_ID` change: `arg1` stays `char[128]` and now
+  comfortably holds the name. Absolute paths no longer cross the FSS
+  plan/host/agent boundary at all.
+
+## Non-normative gaps (cleanup backlog)
+
+- **`sim::Started` never emitted.** Only `Bound`, `Elaborated`, `Stopped` are
+  live in the reference implementation. `Started` is *handled* as a `Bound`
+  alias but never emitted (only a Rust unit test sends it,
+  `reference/languages/rust/src/lib.rs:1516`). Defined in
   `atoms/sim/EventCode.libsonnet`.
-- **Vestigial `done` latch.** The orchestrator's federation-status handler maps
-  `Stopped` &rarr; `done` (`runtime/orchestrator/orchestrator.c:154`), but no
-  artefact ever sends `Stopped` upward: `send_sim_up` only ever sends
-  `Elaborated` (`artefact.h:1353`). Completion is detected by frame count / child
-  exit, so `done` is never set.
+- **`sim::Paused` / `sim::Resumed` not yet acted on.** These are standard
+  lifecycle states (Tier-2 WG vocabulary in `atoms/sim/EventCode.libsonnet`);
+  they have defined semantics in the carrier protocol. The reference
+  implementation's `sim_receive` does not yet respond to them — a reference
+  gap, not dead code to remove.
+- **Vestigial `done` latch — REMOVED.** The orchestrator's federation-status
+  handler previously mapped `Stopped` &rarr; `done`; `done` was never set
+  because no artefact ever sends `Stopped` upward (`send_sim_up` only sends
+  `Elaborated`; completion is detected by frame count / child exit). The `done`
+  latch has been removed.
 
 ## Reference facts (so the above is unambiguous)
 

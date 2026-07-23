@@ -71,24 +71,31 @@ struct layouts and symbol names to interoperate.
 
 ## Working-candidate values
 
-The following spec values are subject to change before standardisation:
+The following spec value is subject to change before standardisation:
 
-- Hash function: FNV-1a-64 (working candidate).
-- The `core::` namespace contents beyond `core::Extensions`.
-- The temporal-annotation vocabulary (only the three listed roles
-  and three listed phases for now).
+- Hash function: FNV-1a-64 (working candidate; the single genuinely
+  undecided open question).
 
 Implementations targeting interoperability with the FSS reference
 stack MUST track the working candidate; once standardisation is
-complete, implementations MUST follow the standardised values.
+complete, implementations MUST follow the standardised value.
 
-## Out of scope
+The `core::` namespace contents beyond `core::Extensions`, and the
+temporal-annotation vocabulary (`mutable_by`, `read_by`, `phase`
+roles) are part of the Tier-2 standard vocabulary curated by the FSS
+Working Group — versioned, intended normative, and evolving through
+the WG process.  They are NOT frozen but they are NOT working
+candidates in the same sense: they are the WG's current ratified set,
+and an implementation MUST use registered qnames exactly as the WG has
+specified (conformance req. 5).
 
-This spec does NOT define:
+## Out of scope of the Tier-1 spec
 
-- Specific protocols.  Protocols are defined under `core_protocols/`
-  and `known_carriers/` as Jsonnet compositions + READMEs, and may
-  evolve independently of the spec.
+The Tier-1 mechanism (this spec document set) does NOT define:
+
+- Specific atom values or protocols.  Atoms are defined in `atoms/`
+  and protocols in `protocols/` and `known_carriers/` — Tier-2 WG
+  artefacts that evolve on their own schedule.
 - Specific transports.  Transports follow the informative
   conventions in [05-abi-conventions.md](05-abi-conventions.md).
 - Language bindings.  C is the reference; Rust, Python, etc. are
@@ -96,5 +103,5 @@ This spec does NOT define:
 - Discovery and configuration.  These are protocol concerns, not
   spec concerns.
 - Lifecycle and time advancement beyond the carrier mechanism.
-  The `sim::event` carrier (in `core_protocols/sim-events/`) is the
+  The `sim::event` carrier (in `protocols/sim-events/`) is the
   defined vehicle; multi-message phase choreography is design-pending.

@@ -142,8 +142,8 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/abi/CMakeLists.txt)
 endif()
 
 # Protocols — carrier shape definitions (must come before transports that use them).
-if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/core_protocols/CMakeLists.txt)
-    add_subdirectory(core_protocols)
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/protocols/CMakeLists.txt)
+    add_subdirectory(protocols)
 endif()
 
 # Known carriers (e.g. the TLM carrier id/meta) — before core-c, whose tests use
@@ -154,8 +154,8 @@ endif()
 
 # Binding-independent C helpers (fss-lang-c-meta: meta resolver + wire
 # serializer).  Before transports + languages, which all link it.
-if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/languages/core-c/CMakeLists.txt)
-    add_subdirectory(languages/core-c)
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/reference/languages/core-c/CMakeLists.txt)
+    add_subdirectory(reference/languages/core-c)
 endif()
 
 # Transports — one per wire (in-proc today; zenoh, shm later).
@@ -163,35 +163,35 @@ endif()
 # transport NAME (carried in control::instr) to libfss_<name>.<ext> on a single
 # search path (FSS_TRANSPORT_DIR), rather than being handed a full path per edge.
 set(FSS_TRANSPORT_OUTPUT_DIR "${CMAKE_BINARY_DIR}/transports")
-if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/transports/inproc/CMakeLists.txt)
-    add_subdirectory(transports/inproc)
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/reference/transports/inproc/CMakeLists.txt)
+    add_subdirectory(reference/transports/inproc)
 endif()
 
-if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/transports/shm/CMakeLists.txt)
-    add_subdirectory(transports/shm)
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/reference/transports/shm/CMakeLists.txt)
+    add_subdirectory(reference/transports/shm)
 endif()
 
 # Zenoh transport: only when its dir exists AND zenoh-c was fetched (target
 # present).  A default -DFSS_FETCH_ZENOH=OFF build skips it entirely.
-if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/transports/zenoh/CMakeLists.txt
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/reference/transports/zenoh/CMakeLists.txt
    AND TARGET zenohc::lib)
-    add_subdirectory(transports/zenoh)
+    add_subdirectory(reference/transports/zenoh)
 endif()
 
 # Language bindings — per-language FSS runtime (carrier/endpoint + send/receive).
-if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/languages/CMakeLists.txt)
-    add_subdirectory(languages)
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/reference/languages/CMakeLists.txt)
+    add_subdirectory(reference/languages)
 endif()
 
 # Ring-3 runtime — launcher / orchestrator / agents (NON-NORMATIVE machinery that
 # builds a federation).  After the four ABIs + transports + languages it composes;
 # before examples, which consume it.
-if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/runtime/CMakeLists.txt)
-    add_subdirectory(runtime)
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/reference/runtime/CMakeLists.txt)
+    add_subdirectory(reference/runtime)
 endif()
 
 if(FSS_BUILD_EXAMPLES)
-    add_subdirectory(examples)
+    add_subdirectory(reference/examples)
 endif()
 
 if(FSS_BUILD_DOCS)
@@ -203,17 +203,17 @@ if(FSS_BUILD_SLIDES)
 endif()
 
 # ----------------------------------------------------------------------------
-# tools/ — standalone Python tooling
+# reference/tools/ — standalone Python tooling
 # ----------------------------------------------------------------------------
 
-if(EXISTS ${CMAKE_SOURCE_DIR}/tools/test_fss_compile.py)
+if(EXISTS ${CMAKE_SOURCE_DIR}/reference/tools/test_fss_compile.py)
     find_program(JSONNET_EXE jsonnet)
     if(JSONNET_EXE)
         add_test(NAME fss_compile_tests
-                 COMMAND ${CMAKE_SOURCE_DIR}/tools/test_fss_compile.py
+                 COMMAND ${CMAKE_SOURCE_DIR}/reference/tools/test_fss_compile.py
                  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
     else()
-        message(STATUS "tools/test_fss_compile.py skipped — jsonnet not on PATH")
+        message(STATUS "reference/tools/test_fss_compile.py skipped — jsonnet not on PATH")
     endif()
 endif()
 

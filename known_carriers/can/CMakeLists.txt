@@ -13,9 +13,9 @@ if(JSONNET_EXE AND PYTHON3_EXE)
     add_custom_command(
         OUTPUT ${_gen_hdr}
         COMMAND ${CMAKE_COMMAND} -E make_directory ${_gen_dir}
-        COMMAND ${PYTHON3_EXE} ${CMAKE_SOURCE_DIR}/tools/fss_compile.py
+        COMMAND ${PYTHON3_EXE} ${CMAKE_SOURCE_DIR}/reference/tools/fss_compile.py
                 --emit-c-header FSS_CAN ${_can_shape} ${_gen_hdr}
-        DEPENDS ${_can_shape} ${CMAKE_SOURCE_DIR}/tools/fss_compile.py
+        DEPENDS ${_can_shape} ${CMAKE_SOURCE_DIR}/reference/tools/fss_compile.py
         COMMENT "Generating FSS_CAN_ID + FSS_CAN_META from frame.jsonnet"
         VERBATIM)
     add_custom_target(fss-can-id-gen DEPENDS ${_gen_hdr})
@@ -26,9 +26,9 @@ if(JSONNET_EXE AND PYTHON3_EXE)
     add_custom_command(
         OUTPUT ${_gen_rs}
         COMMAND ${CMAKE_COMMAND} -E make_directory ${_gen_dir}
-        COMMAND ${PYTHON3_EXE} ${CMAKE_SOURCE_DIR}/tools/fss_compile.py
+        COMMAND ${PYTHON3_EXE} ${CMAKE_SOURCE_DIR}/reference/tools/fss_compile.py
                 --emit-rust-flat FSS_CAN ${_can_shape} ${_gen_rs}
-        DEPENDS ${_can_shape} ${CMAKE_SOURCE_DIR}/tools/fss_compile.py
+        DEPENDS ${_can_shape} ${CMAKE_SOURCE_DIR}/reference/tools/fss_compile.py
         COMMENT "Generating FSS_CAN flat Rust constants from frame.jsonnet"
         VERBATIM)
     add_custom_target(fss-can-id-rs-gen DEPENDS ${_gen_rs})
@@ -41,9 +41,9 @@ if(JSONNET_EXE AND PYTHON3_EXE)
     add_custom_command(
         OUTPUT ${_gen_py}
         COMMAND ${CMAKE_COMMAND} -E make_directory ${_gen_py_dir}
-        COMMAND ${PYTHON3_EXE} ${CMAKE_SOURCE_DIR}/tools/fss_compile.py
+        COMMAND ${PYTHON3_EXE} ${CMAKE_SOURCE_DIR}/reference/tools/fss_compile.py
                 --emit-py-flat FSS_CAN ${_can_shape} ${_gen_py}
-        DEPENDS ${_can_shape} ${CMAKE_SOURCE_DIR}/tools/fss_compile.py
+        DEPENDS ${_can_shape} ${CMAKE_SOURCE_DIR}/reference/tools/fss_compile.py
         COMMENT "Generating FSS_CAN flat Python constants from frame.jsonnet"
         VERBATIM)
     add_custom_target(fss-can-id-py-gen DEPENDS ${_gen_py})

@@ -4,14 +4,14 @@
 
 ## What the numbers here represent
 
-`examples/platforms/can_bus` is a **correctness and interoperability sweep**,
+`reference/examples/platforms/can_bus` is a **correctness and interoperability sweep**,
 not a throughput benchmark.  Each test instance runs exactly 16 frames (the
 count is baked into each initiator artefact).  Wall-time is therefore dominated
 by orchestration: process fork, `dlopen`, SystemC-kernel / CPython / FMU
 instantiation, and — for zenoh — deliberate discovery settle sleeps.  It does
 not measure per-frame cost.
 
-Per-frame cost is measured separately by `examples/tools/transport_bench` and
+Per-frame cost is measured separately by `reference/examples/tools/transport_bench` and
 prior FSS_BENCH runs; those numbers appear in §Per-operation mechanism cost.
 
 ---
@@ -43,7 +43,7 @@ discovery, not frame throughput.
 
 ## Per-operation mechanism cost (the real latency)
 
-Sources: `examples/tools/transport_bench` (fresh run); prior FSS_BENCH
+Sources: `reference/examples/tools/transport_bench` (fresh run); prior FSS_BENCH
 measurements (labelled below).
 
 | mechanism | cost / frame | note |

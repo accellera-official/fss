@@ -13,7 +13,7 @@ simulated time it should run within.  Time is carried faithfully as SystemC
 | [`time::Lower`](Lower.libsonnet) | 1 | `uint .size 8` | 8 | initiator | target | request | Run **at least** to this (tick count at `Unit`).  0 = no lower requirement. |
 | [`time::Upper`](Upper.libsonnet) | 1 | `uint .size 8` | 8 | initiator | target | request | Do **not** simulate past this (tick count at `Unit`).  `(0, MAX)` = run free; `(0, 0)` = stop. |
 
-Used by the [time-sync protocol](../../core_protocols/time-sync/) (`time::window`
+Used by the [time-sync protocol](../../protocols/time-sync/) (`time::window`
 on the `fss/time` control port).
 
 ## Note

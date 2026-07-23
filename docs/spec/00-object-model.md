@@ -105,7 +105,7 @@ model is not an FSS object and has no FSS ABI.
 
 ### Binding
 
-A **binding** (under `languages/<lang>/`) is the per-language glue
+A **binding** (under `reference/languages/<lang>/`) is the per-language glue
 that turns a model into an artefact.  It is responsible for:
 
 - Constructing the model and registering its endpoints.
@@ -137,8 +137,8 @@ The six kinds above are *things*; a running federation also has two
   orchestrator `fss/config` endpoint that every node pulls from (see
   Fan-in below).  "Orchestrator" is a role, not an object kind — any
   process that drives binds and lifecycle is acting as one (the
-  reference orchestrator is the data-driven engine `runtime/orchestrator/engine.c`
-  (`fss_orchestrate`), invoked via `examples/platforms/can_bus/matrix_host.c`;
+  reference orchestrator is the data-driven engine `reference/runtime/orchestrator/engine.c`
+  (`fss_orchestrate`), invoked via `reference/examples/platforms/can_bus/matrix_host.c`;
   `platform_host.c` remains only as the untouched reference oracle the agent
   matrix is checked against).
 

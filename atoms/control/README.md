@@ -2,8 +2,8 @@
 
 The vocabulary in which an orchestrator states a binding to an agent:
 which node to construct, which channel to serve or attach, when to arm,
-when to tear down.  These atoms compose the [`control::instr`](../../core_protocols/control/instr.jsonnet)
-carrier (see [`core_protocols/control/`](../../core_protocols/control/)).
+when to tear down.  These atoms compose the [`control::instr`](../../protocols/control/instr.jsonnet)
+carrier (see [`protocols/control/`](../../protocols/control/)).
 
 `control::` atoms are declared, versioned, and carried exactly like any
 other atom.  What sets the protocol apart is its **role, not its form**:

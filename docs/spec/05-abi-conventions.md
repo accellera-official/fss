@@ -155,7 +155,7 @@ The breadcrumb (below) already has this shape: a standard `transport` selector
 plus a channel name.
 
 Artefacts are **not** constructed by the transport.  Construction is the job of
-the **placement facility** (`runtime/placement/`, `fss/runtime/placement.h`),
+the **placement facility** (`reference/runtime/placement/`, `fss/runtime/placement.h`),
 which is always LOCAL: `fss_place_construct(node, locator)` `dlopen`s +
 `fss_create`s the artefact in the CALLING process, full stop.  A cross-process
 deployment has a launcher call it in the far process; the two processes are then
@@ -181,7 +181,7 @@ are local to the artefact's namespace; the transport prepends any
 hierarchical prefixes); `fss_destroy` tears it down.
 
 This convention only applies to binary-loader transports.  An out-of-
-process transport (e.g. the zenoh transport, `transports/zenoh/`) instead
+process transport (e.g. the zenoh transport, `reference/transports/zenoh/`) instead
 runs the artefact as a separate process that talks the transport's wire
 protocol; no entry-point ABI is involved.
 
@@ -226,7 +226,7 @@ Defined standard ports:
 `Lower`, do not pass `Upper`") and the peer answers with its own window.  The
 exchange is symmetric and one-way (fire-and-forget — no request/grant pair); a
 node that does no time-sync omits the port.  See
-`core_protocols/time-sync/`.  A federation-wide coordinator barrier (HLA-style
+`protocols/time-sync/`.  A federation-wide coordinator barrier (HLA-style
 TAR/TAG) remains design-pending.
 
 Lifecycle is a **protocol, not an ABI verb**.  A peer delivers `sim::event`
@@ -289,7 +289,7 @@ orchestrator pushes stop.  The agent is otherwise medium-agnostic.
   reading its native configuration:
 
 ```c
-/* runtime/agent-core/include/fss/runtime/agent_core.h */
+/* reference/runtime/agent-core/include/fss/runtime/agent_core.h */
 int fss_topology_transport_init(fss_agent_t *A, const char *breadcrumb_json);
 ```
 
@@ -315,7 +315,7 @@ The orchestrator **provisions the fabric up front** — it creates every channel
 before any node attaches — then owns a per-agent **control channel** and installs
 a stateful responder on it.  A launched agent attaches that channel as the
 INITIATOR and **calls back**: it sends an (empty) `control::plan` request
-(`core_protocols/control/plan.jsonnet`, `FSS_CONTROL_PLAN_ID`) and the responder
+(`protocols/control/plan.jsonnet`, `FSS_CONTROL_PLAN_ID`) and the responder
 fills the `PlanJson` slot — a JSON array of the agent's WHOLE build+wire plan
 (Construct + Server/Client/Bind attach steps) — in the round-trip reply.  Because
 the channels already exist, the plan carries no ordering constraint: the agent

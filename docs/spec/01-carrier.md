@@ -93,7 +93,7 @@ MUST carry an explicit `byte_size`.  (Sub-meta entries carry no
 `byte_size` — they are not data fields.)
 
 Protocol authors typically write a more compact **source-side
-declaration** (a Jsonnet composition under `core_protocols/<name>/`) that
+declaration** (a Jsonnet composition under `protocols/<name>/`) that
 references atoms by qname.  A meta-builder expands this declaration
 using the atom registry (see [03-atoms.md](03-atoms.md)) to produce
 the wire-format meta described here.  The expansion is deterministic:

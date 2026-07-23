@@ -32,7 +32,7 @@ A composition entry MAY contain:
 | `attrs`     | Layout-specific parameters (`length_at` for `fss:local-ptr`, etc.).                               |
 | `encoding`  | Override the atom's `default_encoding` for this carrier's wire values, while retaining the shared meaning names.  The effective encoding (this field if present, else `default_encoding`) is recorded in the carrier meta and contributes to the carrier id (see [02-encodings.md](02-encodings.md) §Deferred enum encoding). |
 
-The wire-format meta (defined in [01-carrier.md](01-carrier.md) §Entry shape) is the EXPANSION of the composition.  Each wire-format entry carries only the **physical** subset of the atom record — `qname`, `version`, `wire`, `byte_offset`, `byte_size`, and (where applicable) `encoding` / `layout` / `attrs` — layered with the per-protocol fields above.  The atom's documentation (`description`, `mutable_by`, `read_by`, `phase`) is dropped: it stays in the registry, resolved by `qname` (see [01-carrier.md](01-carrier.md) §What the meta carries).  A meta-builder (the reference one is `tools/fss_compile.py`) performs this expansion; both ends of a binding expand identically and therefore compute the same id.
+The wire-format meta (defined in [01-carrier.md](01-carrier.md) §Entry shape) is the EXPANSION of the composition.  Each wire-format entry carries only the **physical** subset of the atom record — `qname`, `version`, `wire`, `byte_offset`, `byte_size`, and (where applicable) `encoding` / `layout` / `attrs` — layered with the per-protocol fields above.  The atom's documentation (`description`, `mutable_by`, `read_by`, `phase`) is dropped: it stays in the registry, resolved by `qname` (see [01-carrier.md](01-carrier.md) §What the meta carries).  A meta-builder (the reference one is `reference/tools/fss_compile.py`) performs this expansion; both ends of a binding expand identically and therefore compute the same id.
 
 ```jsonnet
 // known_carriers/tlm/transaction.jsonnet — the COMPLETE (live) carrier: the
@@ -220,12 +220,12 @@ holds the full atom record; intrinsic data resolves at compile time.
 
 The atom registry at `atoms/` is shared by two kinds of carrier composition:
 
-- **`core_protocols/`** — FSS-owned protocols where FSS defines both the carrier
+- **`protocols/`** — FSS-owned protocols where FSS defines both the carrier
   shape and the behavioural specification.  Current protocols: `config/` (`config::param_request`, round-trip), `sim-events/` (`sim::event`, round-trip), `time-sync/` (`time::window`, one-way), and `control/` (`control::instr`, round-trip — the topology-control instruction carrier; `control::Status` is `mutable_by:'target'`).
 - **`known_carriers/`** — carriers for externally-defined protocols (IEEE, OSCI,
   vendor) where FSS provides only the atom composition and magic id.
 
-Each carrier under `core_protocols/<name>/` or `known_carriers/<name>/` provides:
+Each carrier under `protocols/<name>/` or `known_carriers/<name>/` provides:
 
 - `<name>.jsonnet` — the canonical composition.
 - `README.md` — atom composition table with per-field annotations,
@@ -233,7 +233,7 @@ Each carrier under `core_protocols/<name>/` or `known_carriers/<name>/` provides
   choreography.
 
 Generated headers (e.g. `fss/known_carriers/tlm_id.h`,
-`fss/core_protocols/sim.h`) are emitted by `tools/fss_compile.py
+`fss/protocols/sim.h`) are emitted by `reference/tools/fss_compile.py
 --emit-c-header` and carry the carrier ID constant and canonical meta
 bytes.  Hand-written field accessors (offsets against the composition)
 are the intended approach; consumers use the known-id fast path (Path A)

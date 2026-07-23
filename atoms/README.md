@@ -5,7 +5,7 @@ each namespace's `README.md` is the human-readable catalogue of atoms
 in that namespace; each `<namespace>.libsonnet` barrel file is the
 machine-readable mirror that imports all per-atom files in the namespace.
 
-This registry is shared by both `core_protocols/` (FSS-owned protocols) and
+This registry is shared by both `protocols/` (FSS-owned protocols) and
 `known_carriers/` (externally-defined protocol carriers).
 
 ## Layering
@@ -16,7 +16,7 @@ bytes.  They sit between the **flat-layout profile** (mechanical byte
 interpretation, defined in
 [docs/spec/02-encodings.md](../docs/spec/02-encodings.md)) and the
 **physical** layer — **carrier shapes** (compositions of atoms with
-magic ids and behaviour, defined in `core_protocols/` and
+magic ids and behaviour, defined in `protocols/` and
 `known_carriers/`), which pin each role to a concrete offset, width,
 and enum encoding.
 

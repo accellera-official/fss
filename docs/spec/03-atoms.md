@@ -15,10 +15,19 @@ many physical layouts: `bus::Operation` means Read/Write/Ignore whether
 it is a 4-byte TLM field or a 1-byte CAN field.  This split is what lets
 a TLM carrier and a CAN frame share one vocabulary and be bridged.
 
-Atoms are normative: their canonical definitions live in the FSS
-atom registry under [`atoms/`](../../atoms/),
-one subdirectory per namespace.  Implementations MUST use qnames as
-registered when constructing carrier metas.
+The **normative mechanism** here is the atom *definition shape* (the
+object literal structure defined below in §Atom definition) and the
+*qname discipline*: use registered qnames consistently; never redefine
+a registered atom with a different wire type or width; a qname appears
+at most once per carrier meta.
+
+The **atom set** — the concrete entries under [`atoms/`](../../atoms/),
+one subdirectory per namespace — is the standard vocabulary developed
+and ratified by the FSS Working Group.  Entries are versioned; this
+repo carries the WG's current set.  The vocabulary is intended normative
+and evolves through the WG process; it is not frozen, and it is not
+merely a candidate.  Implementations MUST use qnames exactly as
+registered in `atoms/` when constructing carrier metas.
 
 ## Atom definition
 

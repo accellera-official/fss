@@ -423,7 +423,7 @@ Three-tier layering: **field types (CDDL) → atoms → protocols** — split in
 <div class="layer-stack" style="margin: 0.4em auto 0.8em">
   <div class="layer layer-domain">
     <strong>Carrier shapes</strong> <em style="color:#94a3b8">(physical layer)</em> — atom compositions with magic ids and behaviour<br/>
-    <small>FSS-owned: <code>core_protocols/</code> (config, sim-events, time-sync, control) · externally-defined: <code>known_carriers/</code> (TLM/IEEE 1666.1) — concrete offset, width, effective enum encoding</small>
+    <small>FSS-owned: <code>protocols/</code> (config, sim-events, time-sync, control) · externally-defined: <code>known_carriers/</code> (TLM/IEEE 1666.1) — concrete offset, width, effective enum encoding</small>
   </div>
   <div class="layer layer-standard">
     <strong>Atoms</strong> <em style="color:#94a3b8">(logical layer)</em> — named, versioned semantic roles + meaning vocabulary<br/>
@@ -524,16 +524,16 @@ abi/                ← the ABI (normative for dlopen family)
     ├── transport_abi.h  transport vtable (normative for dlopen)
     └── artefact_abi.h   .dylib entry points (normative for dlopen)
 
-languages/          ← one per language, all see the same ABI
-├── core-c/         (carrier-agnostic C helpers: meta, wire, hash)
-├── systemc-tlm/    (SystemC/TLM binding)
+reference/languages/    ← one per language, all see the same ABI
+├── core-c/             (carrier-agnostic C helpers: meta, wire, hash)
+├── systemc-tlm/        (SystemC/TLM binding)
 ├── rust/  fmi/  python/   (cdylib / FMU / ctypes bindings)
-└── python-loader/  (embeds CPython → a .py model is a dlopen'd artefact)
+└── python-loader/      (embeds CPython → a .py model is a dlopen'd artefact)
 
-transports/         ← one per transport, all see the same ABI
-├── inproc/         (identity send; in-process)
-├── shm/            (shared-memory ring + reply-ring, cross-process)
-└── zenoh/          (query-reply + pub-sub, network / cross-host)
+reference/transports/   ← one per transport, all see the same ABI
+├── inproc/             (identity send; in-process)
+├── shm/                (shared-memory ring + reply-ring, cross-process)
+└── zenoh/              (query-reply + pub-sub, network / cross-host)
 ```
 
 <div class="callout green" style="margin-top:0.5em; text-align:center">
@@ -548,7 +548,7 @@ Adding a new transport: same.  Works with every existing language binding.
 <div class="layer-stack" style="margin: 1.2em auto">
   <div class="layer layer-domain">
     <strong>Language bindings</strong><br/>
-    <small>languages/ — SystemC/TLM today; Rust / Python / FMI bindings are demand-driven (not yet built)</small>
+    <small>reference/languages/ — SystemC/TLM today; Rust / Python / FMI bindings are demand-driven (not yet built)</small>
   </div>
   <div class="layer layer-standard">
     <strong>Common C ABI</strong><br/>
@@ -556,7 +556,7 @@ Adding a new transport: same.  Works with every existing language binding.
   </div>
   <div class="layer layer-transport">
     <strong>Transport implementations</strong><br/>
-    <small>transports/ — one per wire: inproc + shm + zenoh built, FMI binary next</small>
+    <small>reference/transports/ — one per wire: inproc + shm + zenoh built, FMI binary next</small>
   </div>
 </div>
 
@@ -579,7 +579,7 @@ Phase-2 round-trip via inproc transport
 <div class="cols">
 <div>
 
-**Host program** (`examples/tools/fss_load_probe/`):
+**Host program** (`reference/examples/tools/fss_load_probe/`):
 
 1. Call `fss_inproc_transport_create("module.dylib")` — dlopen, resolve `fss_create` / `fss_destroy` / `fss_get_endpoint`.
 2. `transport->open(name)` — instantiates the artefact (parks in bind window).
@@ -593,7 +593,7 @@ Phase-2 round-trip via inproc transport
 </div>
 <div>
 
-**Bridge module** (`examples/fss-artefacts/fss_spi_memory_systemc/`):
+**Bridge module** (`reference/examples/fss-artefacts/fss_spi_memory_systemc/`):
 
 - SystemC SPI memory model wrapped behind an FSS endpoint.
 - Incoming carrier pushed to a queue; kernel-thread `SC_THREAD` drains it via `b_transport`.
@@ -837,7 +837,7 @@ The previous 13-file structure with subdirectories <code>carrier/</code>, <code>
 
 - How carriers cross a transport boundary (wire format is the transport's choice).
 - Module discovery / naming (transport-specific).
-- Specific protocols and carrier shapes (under `core_protocols/` and `known_carriers/`; community-published).
+- Specific protocols and carrier shapes (under `protocols/` and `known_carriers/`; community-published).
 - Language bindings (C is the reference; others define their own equivalents).
 
 </div>
@@ -989,14 +989,14 @@ Refactor to display the model: done — 576-cell agent matrix green
 - ✅ CMake + CPM build (fetches deps on demand)
 - ✅ In-proc transport (`dlopen` + dispatch; `bind` + `send_to`)
 - ✅ SHM transport (cross-process; shallow-copy ring + named-semaphore doorbell; `ctest fss_shm_can`)
-- ✅ SystemC language binding (`languages/systemc-tlm/`)
+- ✅ SystemC language binding (`reference/languages/systemc-tlm/`)
 - ✅ Per-DLL kernel isolation (static SystemC + RTLD_LOCAL)
 
 </div>
 <div>
 
 **Working demo — the CAN platform matrix:**
-- ✅ Data-driven orchestrator engine (`runtime/orchestrator/engine.c`) + generic agents (`runtime/agent-core`); launcher injects a standard breadcrumb (`--fss-parent`) to select the control transport; standard `control::instr` carrier (FSS_CONTROL_ID/META) replaces the old private raw carrier
+- ✅ Data-driven orchestrator engine (`reference/runtime/orchestrator/engine.c`) + generic agents (`reference/runtime/agent-core`); launcher injects a standard breadcrumb (`--fss-parent`) to select the control transport; standard `control::instr` carrier (FSS_CONTROL_ID/META) replaces the old private raw carrier
 - ✅ Full **576-cell** matrix green: init × ctrl × dev ∈ {SystemC, Rust, Python, FMI} × hop1 × hop2 ∈ {inproc, shm, zenoh}. The initiator writes the controller's **registers** (hop 1); the controller builds a **CAN frame** (hop 2). Each framework emits its **own native carrier** on each hop it sends (8 distinct layouts), all `bus::`-composed, so every receiver reads any sender by resolving `bus::` qnames from the carrier's meta in its `receive` shim — **no bridge**, every one of the 576 cells interoperating from its native representation
 - ✅ Control transport bootstraps orchestrator↔agent via breadcrumb; per-edge data transport is then chosen **by name** over the control path (`control::Transport` → lazy `dlopen`) — all 3 transports (inproc/shm/zenoh) selectable per edge, e.g. shm on one hop and zenoh on another in one run
 - ✅ Reference `platform_host.c` oracle 256/256, untouched
@@ -1020,7 +1020,7 @@ Refactor to display the model: done — 576-cell agent matrix green
 
 <div class="callout amber" style="margin-top:0.4em">
 <strong>Simulation-lifecycle protocol</strong><br/>
-<small><code>core_protocols/sim-events/</code> has a Jsonnet skeleton with explicit design-pending markers.  Multi-message phase choreography, time-grant negotiation, and mid-elaboration pause are all unresolved.  psystemc support for mid-elaboration pause is a prerequisite.</small>
+<small><code>protocols/sim-events/</code> has a Jsonnet skeleton with explicit design-pending markers.  Multi-message phase choreography, time-grant negotiation, and mid-elaboration pause are all unresolved.  psystemc support for mid-elaboration pause is a prerequisite.</small>
 </div>
 
 <div class="callout green" style="margin-top:0.4em">
@@ -1068,5 +1068,5 @@ Source: `~/work/fss/`
 <div style="color:#94a3b8; font-size:0.85em">
 <code style="background:rgba(255,255,255,0.1); color:#bfdbfe">abi/include/fss/</code> &nbsp;·&nbsp;
 <code style="background:rgba(255,255,255,0.1); color:#bfdbfe">docs/spec/</code> &nbsp;·&nbsp;
-<code style="background:rgba(255,255,255,0.1); color:#bfdbfe">transports/inproc/</code>
+<code style="background:rgba(255,255,255,0.1); color:#bfdbfe">reference/transports/inproc/</code>
 </div>

@@ -8,13 +8,13 @@
 - **Atoms**: `atoms/` (top-level).  6 namespaces: `core::`, `bus::`, `config::`, `sim::`, `time::`, `control::`.  Each atom is a Jsonnet data record (`*.libsonnet`).
 - **Carrier shapes**:
   - `known_carriers/` — externally-defined protocols where FSS just packages the carrier.  Currently: `tlm/transaction.jsonnet` (IEEE 1666.1), `can/frame.jsonnet`.
-  - `core_protocols/` — FSS-defined protocols.  Currently: `config/param_request.jsonnet`, `sim-events/event.jsonnet`, `time-sync/window.jsonnet`, `control/instr.jsonnet`.
-- **Tooling**: `tools/fss_compile.py` resolves a carrier shape to the canonical CBOR meta and computes the FNV-1a-64 carrier id.  Standalone.
-- **Code**: `abi/` (header-only C ABI: carrier, endpoint, transport_abi, artefact_abi — vtable `channel`/`attach`/`send_to`; endpoint `{self, receive, send, send_ctx}`); `transports/inproc/`, `transports/shm/`, `transports/zenoh/` (in-process, shared-memory, and network transports); `languages/core-c/` (carrier meta resolver + wire serialiser + runtime hash); `languages/systemc-tlm/`, `languages/rust/`, `languages/python-loader/`, and the FMI artefacts (the four language bindings).  The full 576-cell cross-language transport matrix is green.
+  - `protocols/` — FSS-defined protocols.  Currently: `config/param_request.jsonnet`, `sim-events/event.jsonnet`, `time-sync/window.jsonnet`, `control/instr.jsonnet`.
+- **Tooling**: `reference/tools/fss_compile.py` resolves a carrier shape to the canonical CBOR meta and computes the FNV-1a-64 carrier id.  Standalone.
+- **Code**: `abi/` (header-only C ABI: carrier, endpoint, transport_abi, artefact_abi — vtable `channel`/`attach`/`send_to`; endpoint `{self, receive, send, send_ctx}`); `reference/transports/inproc/`, `reference/transports/shm/`, `reference/transports/zenoh/` (in-process, shared-memory, and network transports); `reference/languages/core-c/` (carrier meta resolver + wire serialiser + runtime hash); `reference/languages/systemc-tlm/`, `reference/languages/rust/`, `reference/languages/python-loader/`, and the FMI artefacts (the four language bindings).  The full 576-cell cross-language transport matrix is green.
 
 ## Normative carrier ids (working candidate)
 
-Computed by `tools/fss_compile.py`:
+Computed by `reference/tools/fss_compile.py`:
 
 | Carrier shape           | Id                  |
 |-------------------------|---------------------|
@@ -79,14 +79,14 @@ over all of them.
 
 `atoms/` is the **logical layer**: reusable semantic roles and meaning
 vocabulary (`bus::Operation`, `core::Extensions`, …), width-agnostic, each
-declaring a `default_encoding`.  `known_carriers/` and `core_protocols/` are
+declaring a `default_encoding`.  `known_carriers/` and `protocols/` are
 the **physical layer**: concrete compositions that fix byte offset, width, and
 the effective encoding (a composition MAY override an atom's `default_encoding`
 via `encoding:{}`; otherwise it inherits it).
 
 - `known_carriers/<name>/` — externally-defined protocols where FSS only
   packages the carrier shape + magic id (e.g. `tlm/` for IEEE 1666.1).
-- `core_protocols/<name>/` — FSS-defined protocols where FSS owns both the
+- `protocols/<name>/` — FSS-defined protocols where FSS owns both the
   shape and the behavioural spec (`config/`, `sim-events/`, `time-sync/`, `control/`).
 
 Each is a Jsonnet composition over atoms plus a `README.md` (atom table,
@@ -96,22 +96,22 @@ exchange, no negotiation.
 
 ## Tooling
 
-- `tools/fss_compile.py` — resolves a composition via `jsonnet`, builds
+- `reference/tools/fss_compile.py` — resolves a composition via `jsonnet`, builds
   the canonical CBOR meta, applies the sub-meta exclusion, computes the
   carrier id.  Standalone reference compiler.
 - Typed-accessor codegen (`gen-typed-c`) — removed (in git history),
   deferred indefinitely (open issue #10).  Hand-written accessors are
   the intended approach; generated headers (`fss/known_carriers/tlm_id.h`,
-  `fss/core_protocols/sim.h`) cover only the drift-prone constants
+  `fss/protocols/sim.h`) cover only the drift-prone constants
   (ID + canonical meta bytes).
 
 ## Runtime / transports / language bindings
 
 - `abi/` — normative C ABI for the binary-loader transport family
   (carrier, endpoint, transport vtable `channel`/`attach`/`send_to`, artefact entry points).
-- `transports/<name>/` — one per wire (inproc + shm + zenoh built;
+- `reference/transports/<name>/` — one per wire (inproc + shm + zenoh built;
   FMI-binary planned).
-- `languages/<lang>/` — one per language binding (SystemC, Rust,
+- `reference/languages/<lang>/` — one per language binding (SystemC, Rust,
   Python, and FMI artefacts; all four interoperate in the matrix).
 
 Languages and transports never see each other; both are clients of the

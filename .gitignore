@@ -25,6 +25,9 @@ docs/*.html
 # Legacy / archived material
 old/
 
+# Paper working files
+docs/papers/*-tmp.tex
+
 # Session artefacts (Claude Code transcripts / summaries / caches)
 .cache/
 2026-*.txt

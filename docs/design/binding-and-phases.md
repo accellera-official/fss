@@ -21,7 +21,7 @@ Three things the current design does not handle:
    *as each bind arrives*, inside the artefact, on its kernel thread.
 3. **Atomic create+start.** Today the SystemC artefact constructs `top`
    and runs `sc_start(SC_ZERO_TIME)` inside `fss_create`
-   (`languages/systemc-tlm/include/fss/systemc_tlm/artefact.h`).  Elaboration is
+   (`reference/languages/systemc-tlm/include/fss/systemc_tlm/artefact.h`).  Elaboration is
    over before `get_endpoint` returns, so there is no window to bind in.
 
 ## The three relationships
@@ -295,7 +295,7 @@ send-callback model:
 - Transport ABI: `open / close / get_endpoint / bind / send_to`.  `bind`
   installs the outbound channel (in-proc: `local->send = peer->receive`,
   identity, no shim); `send_to` is the one-shot.  No `transport->send`.
-- Deleted the bind *carrier* machinery (`core_protocols/bind/`, `atoms/bind/`,
+- Deleted the bind *carrier* machinery (`protocols/bind/`, `atoms/bind/`,
   `FSS_BIND_ID`, the `endpoint_receive` bind branch).  Receive callbacks
   (`endpoint_receive`, `sim_receive`) now return `int` (status).
 - `load_probe`: `bind(ep_data, "socket")` + `fss_send` for data; `send_to`

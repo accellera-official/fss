@@ -1,6 +1,6 @@
 # Zenoh transport
 
-**Status:** built (v0.1).  `transports/zenoh/`, gated on `FSS_FETCH_ZENOH=ON`
+**Status:** built (v0.1).  `reference/transports/zenoh/`, gated on `FSS_FETCH_ZENOH=ON`
 (CPM-fetches `eclipse-zenoh/zenoh-c` 1.9.0; target `zenohc::lib`).
 
 Where the SHM transport is the same-machine fast path (`shm-transport.md`),
@@ -94,7 +94,7 @@ needs more than the round-trip: a TLM carrier is a **pointer-carrier** — its
 `data_ptr` points to a separate payload of `bus::Length` bytes (and
 `byte_enable_ptr` to another) — so the pointer is meaningless to the peer.
 
-The fix is the **generic carrier serializer** (`languages/core-c`,
+The fix is the **generic carrier serializer** (`reference/languages/core-c`,
 `fss/c/wire.h`), driven entirely by the carrier meta:
 
 1. **Serialize** (transport send): walk the meta; for each `fss:local-ptr`

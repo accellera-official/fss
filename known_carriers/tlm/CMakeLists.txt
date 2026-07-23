@@ -13,9 +13,9 @@ if(JSONNET_EXE AND PYTHON3_EXE)
     add_custom_command(
         OUTPUT ${_gen_hdr}
         COMMAND ${CMAKE_COMMAND} -E make_directory ${_gen_dir}
-        COMMAND ${PYTHON3_EXE} ${CMAKE_SOURCE_DIR}/tools/fss_compile.py
+        COMMAND ${PYTHON3_EXE} ${CMAKE_SOURCE_DIR}/reference/tools/fss_compile.py
                 --emit-c-header FSS_TLM ${_tlm_shape} ${_gen_hdr}
-        DEPENDS ${_tlm_shape} ${CMAKE_SOURCE_DIR}/tools/fss_compile.py
+        DEPENDS ${_tlm_shape} ${CMAKE_SOURCE_DIR}/reference/tools/fss_compile.py
         COMMENT "Generating FSS_TLM_ID + FSS_TLM_META from transaction.jsonnet"
         VERBATIM)
 
@@ -28,9 +28,9 @@ if(JSONNET_EXE AND PYTHON3_EXE)
     add_custom_command(
         OUTPUT ${_gen_rs}
         COMMAND ${CMAKE_COMMAND} -E make_directory ${_gen_dir}
-        COMMAND ${PYTHON3_EXE} ${CMAKE_SOURCE_DIR}/tools/fss_compile.py
+        COMMAND ${PYTHON3_EXE} ${CMAKE_SOURCE_DIR}/reference/tools/fss_compile.py
                 --emit-rust-flat FSS_TLM ${_tlm_shape} ${_gen_rs}
-        DEPENDS ${_tlm_shape} ${CMAKE_SOURCE_DIR}/tools/fss_compile.py
+        DEPENDS ${_tlm_shape} ${CMAKE_SOURCE_DIR}/reference/tools/fss_compile.py
         COMMENT "Generating FSS_TLM flat Rust constants from transaction.jsonnet"
         VERBATIM)
     add_custom_target(fss-tlm-id-rs-gen DEPENDS ${_gen_rs})
@@ -43,9 +43,9 @@ if(JSONNET_EXE AND PYTHON3_EXE)
     add_custom_command(
         OUTPUT ${_gen_py}
         COMMAND ${CMAKE_COMMAND} -E make_directory ${_gen_py_dir}
-        COMMAND ${PYTHON3_EXE} ${CMAKE_SOURCE_DIR}/tools/fss_compile.py
+        COMMAND ${PYTHON3_EXE} ${CMAKE_SOURCE_DIR}/reference/tools/fss_compile.py
                 --emit-py-flat FSS_TLM ${_tlm_shape} ${_gen_py}
-        DEPENDS ${_tlm_shape} ${CMAKE_SOURCE_DIR}/tools/fss_compile.py
+        DEPENDS ${_tlm_shape} ${CMAKE_SOURCE_DIR}/reference/tools/fss_compile.py
         COMMENT "Generating FSS_TLM flat Python constants from transaction.jsonnet"
         VERBATIM)
     add_custom_target(fss-tlm-id-py-gen DEPENDS ${_gen_py})

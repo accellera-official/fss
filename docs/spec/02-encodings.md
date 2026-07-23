@@ -67,7 +67,7 @@ Read: 1 }` to match the FMI-LS-BUS rtr byte value, while retaining the
 > its `.jsonnet`.  The effective encoding is never absent from the
 > *compiled meta*, though: the compiler always writes it in.  To see the
 > resolved layout + encoding for any shape, run
-> `tools/fss_compile.py <shape>.jsonnet` — it prints each field's offset,
+> `reference/tools/fss_compile.py <shape>.jsonnet` — it prints each field's offset,
 > width, and effective `enc={…}`.  The source file is the delta from the
 > atom's defaults; the compiled meta is the full truth.
 

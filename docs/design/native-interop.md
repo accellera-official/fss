@@ -112,7 +112,7 @@ models think in CAN terms, so promote a first-class CAN vocabulary:
   atom), `can::Dlc` (data length code), `can::Data` (≤8-byte payload), `can::Rtr`
   (remote flag). `atoms/can/*` + `atoms/can.libsonnet`.
 - Recompose `known_carriers/can/frame.jsonnet` from `can::` atoms; regenerate the
-  id/meta via `tools/fss_compile.py`. `FSS_CAN_*` ids in `tab:protocol-ids`/
+  id/meta via `reference/tools/fss_compile.py`. `FSS_CAN_*` ids in `tab:protocol-ids`/
   `tab:atoms` will shift → a deliberate, documented oracle update.
 
 This makes TLM↔CAN a *genuine* vocabulary bridge (`txn::Locator`↔`can::Id`,
@@ -180,9 +180,9 @@ so the carriers are settled first.
    has `CanTransmit`), then Rust, then Python? *(Recommended.)*
 
 ## Cross-references
-- The cheat: `examples/fss-artefacts/fss_can_initiator_paced_{fmi/can_fmi_tx_paced.c,
+- The cheat: `reference/examples/fss-artefacts/fss_can_initiator_paced_{fmi/can_fmi_tx_paced.c,
   rust/src/lib.rs,python/can_initiator_paced.py}`; `known_carriers/{tlm/transaction,
-  can/frame}.jsonnet`; `atoms/{txn,can}/*`; `tools/fss_compile.py`.
+  can/frame}.jsonnet`; `atoms/{txn,can}/*`; `reference/tools/fss_compile.py`.
 - Prior context: `docs/design/channel-abi-rework.md` §TODO native-interop;
   `[[fss-channel-abi-rework]]`, `[[fss-consumption-model]]` (every binding walks
   the carrier meta for offsets — the mechanism this generalises).
