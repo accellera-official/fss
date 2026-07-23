@@ -49,7 +49,23 @@ fss_node_t *fss_reg_find(fss_reg_entry *reg, int n, const char *name)
  * It holds NO topology map: it executes whatever instructions arrive. */
 #define MAX_CH 8
 #define MAX_XPORTS 8
+#define MAX_FANOUT 8   /* peers a single one-way source endpoint can fan out to */
 typedef struct { char name[32]; fss_chan_lib lib; int loaded; } fss_xport;
+
+/* A data-plane FAN-OUT record: one local SOURCE endpoint feeding N peer sends
+ * (the agent-core analogue of inproc.cpp's inproc_fanout).  The 1st peer on a
+ * source is wired directly (the identity fast path, unchanged); a 2nd peer turns
+ * the source into a shim (agent_fanout_send) that delivers to every peer in turn.
+ * A peer is a (send, ctx) pair: for an OP_CLIENT source it is a cross channel's
+ * INITIATOR send (shm can't share a segment, so each fan-out target is its OWN
+ * shm channel — the SENDER shims across them); for an OP_BIND source it is the
+ * target's receive, or the frame-count oracle when the target edge is counted. */
+typedef struct {
+    fss_endpoint_t *src;                    /* the local source endpoint being shimmed */
+    fss_carrier_fn  peer_send[MAX_FANOUT];
+    void           *peer_ctx[MAX_FANOUT];
+    int             n;
+} fss_fanout;
 struct fss_agent {
     const fss_model_loader_t *loader;     /* the per-language model seam */
     const char      *xport_dir;           /* dir to resolve libfss_<name>.<ext> data plugins in */
@@ -66,9 +82,11 @@ struct fss_agent {
     fss_reg_entry    reg[FSS_MAX_NODES]; int nreg;
     fss_transport_t *inbound[MAX_CH];  fss_chan_lib *in_lib[MAX_CH];  int n_inbound;   /* servers: destroy BEFORE close(node) */
     fss_transport_t *outbound[MAX_CH]; fss_chan_lib *out_lib[MAX_CH]; int n_outbound;  /* clients: destroy AFTER close(node) */
-    fss_counting_ctx cs;                  /* the frame-count oracle (one data sink) */
-    fss_endpoint_t   count_sink;          /* persistent sink endpoint wrapping the data ep */
-    volatile int     count;
+    fss_counting_ctx cs[MAX_CH];          /* frame-count oracles (one per counted data sink) */
+    fss_endpoint_t   count_sink[MAX_CH];  /* persistent sink endpoints wrapping each counted data ep */
+    int              n_counted;           /* number of FLAG_COUNT sinks in THIS agent (fan-out: >1) */
+    fss_fanout       fanout[MAX_CH]; int n_fanout;  /* one-way source fan-out shims (data-plane) */
+    volatile int     count;               /* total frames across ALL counted sinks in this agent */
     volatile int     counting;            /* set once a FLAG_COUNT sink is installed: this agent hosts dev */
     volatile int     done;
     volatile int     stop;                /* OP_STOP arrived (non-counting agent teardown trigger) */
@@ -93,6 +111,15 @@ static fss_chan_lib *agent_transport(struct fss_agent *A, const char *name)
     return &x->lib;
 }
 
+/* Does a "node/ep" locator name the standard fss/config control port?  A config
+ * edge's TARGET is served by the config RESPONDER (fan-in: N pullers -> 1
+ * responder), not by the model's own config-set sink — see OP_SERVER/OP_BIND. */
+static int is_config_loc(const char *loc)
+{
+    const char *s = loc ? strstr(loc, "fss/config") : NULL;
+    return s && s[10] == '\0';   /* the endpoint tail is exactly "fss/config" */
+}
+
 /* Resolve "node/ep" against the agent's registry via the placement facility.
  * Endpoint resolution goes through fss_place_endpoint for a cdylib node. */
 static fss_endpoint_t *agent_resolve(struct fss_agent *A, const char *node_ep)
@@ -104,6 +131,52 @@ static fss_endpoint_t *agent_resolve(struct fss_agent *A, const char *node_ep)
     fss_node_t *n = fss_reg_find(A->reg, A->nreg, buf);
     if (!n) return NULL;
     return A->loader->get_endpoint(A->loader->self, n, slash + 1);
+}
+
+/* Data-plane fan-out shim: deliver the carrier to every peer of a one-way source
+ * in turn (mirrors inproc.cpp's inproc_fanout).  One-way only, so there is no
+ * write-back to ferry; the per-peer status is aggregated as OK unless a peer
+ * errors (remember the last non-OK). */
+static int agent_fanout_send(void *ctx, fss_carrier_t *c)
+{
+    fss_fanout *f = (fss_fanout *)ctx;
+    int agg = FSS_SEND_OK;
+    for (int i = 0; i < f->n; i++) {
+        int rc = f->peer_send[i] ? f->peer_send[i](f->peer_ctx[i], c) : FSS_SEND_NO_RECEIVER;
+        if (rc != FSS_SEND_OK) agg = rc;
+    }
+    return agg;
+}
+
+/* Wire an outbound peer (send, ctx) onto a local SOURCE endpoint, fanning out
+ * when a source feeds more than one target (1 source -> N targets on a one-way
+ * channel).  1st peer: the identity fast path (src->send = the peer directly —
+ * behaviour is byte-identical to the single-target path).  2nd peer: migrate the
+ * existing wiring and the new peer into a fanout record and install the shim.
+ * 3rd+: append to the record.  `prev_*` is the wiring present on src BEFORE this
+ * edge (NULL if none) — an OP_CLIENT attach overwrites src->send, so the caller
+ * captures it before attach and passes it here. */
+static void agent_fanout_add(struct fss_agent *A, fss_endpoint_t *src,
+                             fss_carrier_fn prev_send, void *prev_ctx,
+                             fss_carrier_fn new_send, void *new_ctx)
+{
+    for (int i = 0; i < A->n_fanout; i++) {   /* already fanning out on this source? append */
+        if (A->fanout[i].src == src && A->fanout[i].n < MAX_FANOUT) {
+            fss_fanout *f = &A->fanout[i];
+            f->peer_send[f->n] = new_send; f->peer_ctx[f->n] = new_ctx; f->n++;
+            src->send = agent_fanout_send; src->send_ctx = f;
+            return;
+        }
+    }
+    if (prev_send && A->n_fanout < MAX_CH) {   /* 2nd peer on this source: start fanning out */
+        fss_fanout *f = &A->fanout[A->n_fanout++];
+        f->src = src; f->n = 0;
+        f->peer_send[f->n] = prev_send; f->peer_ctx[f->n] = prev_ctx; f->n++;
+        f->peer_send[f->n] = new_send;  f->peer_ctx[f->n]  = new_ctx;  f->n++;
+        src->send = agent_fanout_send; src->send_ctx = f;
+        return;
+    }
+    src->send = new_send; src->send_ctx = new_ctx;   /* 1st peer: identity fast path */
 }
 
 /* Interpret ONE control instruction against the agent's state.  Each op mutates
@@ -133,16 +206,27 @@ static int agent_do_instr(struct fss_agent *A, fss_ctrl_instr *in)
         if (!lib) { in->status = 4; break; }
         fss_endpoint_t *ep = agent_resolve(A, in->arg0);
         if (!ep || A->n_inbound >= MAX_CH) { in->status = 1; break; }
+        /* Config fan-in TARGET: init serves the run config to the pullers over this
+         * round-trip channel.  Install the RESPONDER on init's fss/config sink
+         * (self = cfg_json) so the channel's reader thread answers each puller's GET
+         * in place.  fss_config_responder is stateless/reentrant (reads the request,
+         * writes the reply from cfg_json, no shared mutable state), so the N shm
+         * reader threads — one per per-edge round-trip segment — share it with NO
+         * lock (mirror of the proven shm fan-in spike).  init's own model config
+         * receive is unused (it PULLS its config via fss/config.send), so replacing
+         * receive/self here is safe. */
+        if (is_config_loc(in->arg0)) { ep->receive = fss_config_responder; ep->self = A->cfg_json; }
         char cfg[256];
         fss_chan_session_cfg(zenoh, A->zrole, A->zrv, cfg, sizeof(cfg));
         fss_transport_t *t = fss_chan_create_retry(lib, cfg);
         if (!t) { in->status = 2; break; }
         fss_channel_t *ch = fss_chan_open_retry(t, in->arg1, in->roundtrip, 0 /*attach: orchestrator provisioned it (R11)*/);
         if (!ch) { in->status = 2; break; }
-        if (in->flags & FSS_CFLAG_COUNT) {   /* wrap the data sink with the frame oracle */
-            A->cs.inner = ep; A->cs.count = (int *)&A->count;
-            A->count_sink.self = &A->cs; A->count_sink.receive = fss_counting_receive;
-            t->attach(t->self, ch, &A->count_sink, FSS_ROLE_TARGET);
+        if ((in->flags & FSS_CFLAG_COUNT) && A->n_counted < MAX_CH) {   /* wrap the data sink with the frame oracle */
+            int ix = A->n_counted++;
+            A->cs[ix].inner = ep; A->cs[ix].count = (int *)&A->count;
+            A->count_sink[ix].self = &A->cs[ix]; A->count_sink[ix].receive = fss_counting_receive;
+            t->attach(t->self, ch, &A->count_sink[ix], FSS_ROLE_TARGET);
             A->counting = 1;
         } else {
             t->attach(t->self, ch, ep, FSS_ROLE_TARGET);
@@ -166,7 +250,14 @@ static int agent_do_instr(struct fss_agent *A, fss_ctrl_instr *in)
         if (zenoh && !A->zen_settled) { fss_msleep(1000); A->zen_settled = 1; }   /* let the session rendezvous */
         fss_channel_t *ch = fss_chan_open_retry(t, in->arg1, in->roundtrip, 0 /*attacher*/);
         if (!ch) { in->status = 2; break; }
+        /* Capture any wiring already on this source BEFORE attach overwrites
+         * ep->send: a 2nd+ OP_CLIENT on the same source is a fan-out (1->N on a
+         * one-way channel, e.g. shm's N independent segments) — the attach installs
+         * THIS channel's INITIATOR send, and agent_fanout_add shims the source
+         * across all peers' sends.  The 1-target case is the identity fast path. */
+        fss_carrier_fn prev_send = ep->send; void *prev_ctx = ep->send_ctx;
         if (t->attach(t->self, ch, ep, FSS_ROLE_INITIATOR) != FSS_SEND_OK) { in->status = 3; break; }
+        agent_fanout_add(A, ep, prev_send, prev_ctx, ep->send, ep->send_ctx);
         A->out_lib[A->n_outbound] = lib;
         A->outbound[A->n_outbound++] = t;
         break;
@@ -175,14 +266,27 @@ static int agent_do_instr(struct fss_agent *A, fss_ctrl_instr *in)
         fss_endpoint_t *from = agent_resolve(A, in->arg0);
         fss_endpoint_t *to   = agent_resolve(A, in->arg1);
         if (!from || !to) { in->status = 1; break; }
-        if (in->flags & FSS_CFLAG_COUNT) {   /* tap the data edge with the frame oracle */
-            A->cs.inner = to; A->cs.count = (int *)&A->count;
-            from->send = fss_counting_receive; from->send_ctx = &A->cs;
+        /* The new peer is either the frame-count oracle (counted edge) or the
+         * target's receive (direct identity wire).  agent_fanout_add installs it,
+         * fanning `from` out when the same source feeds >1 target (1->N one-way —
+         * e.g. an in-proc CAN broadcast to two devices in one agent). */
+        fss_carrier_fn new_send; void *new_ctx;
+        if (is_config_loc(in->arg1)) {  /* in-proc config fan-in: bind the puller's
+             * send straight to init's config RESPONDER (self = cfg_json), the same
+             * server the cross-process OP_SERVER installs.  An inproc config edge
+             * unions the puller and init into one group, so this is a direct
+             * same-process round-trip call; N pullers binding the one responder IS
+             * the in-proc N->1 fan-in (no shim: distinct sources, one sink fn). */
+            new_send = fss_config_responder; new_ctx = A->cfg_json;
+        } else if ((in->flags & FSS_CFLAG_COUNT) && A->n_counted < MAX_CH) {   /* tap the data edge with the frame oracle */
+            int ix = A->n_counted++;
+            A->cs[ix].inner = to; A->cs[ix].count = (int *)&A->count;
+            new_send = fss_counting_receive; new_ctx = &A->cs[ix];
             A->counting = 1;
         } else {                        /* direct identity wire: send = peer->receive */
-            from->send     = to->receive;
-            from->send_ctx = to->self;
+            new_send = to->receive; new_ctx = to->self;
         }
+        agent_fanout_add(A, from, from->send, from->send_ctx, new_send, new_ctx);
         break;
     }
     case FSS_OP_STOP:
@@ -254,7 +358,14 @@ static void agent_arm(struct fss_agent *A)
 {
     for (int i = 0; i < A->nreg; i++) {
         fss_endpoint_t *cfg_ep = A->loader->get_endpoint(A->loader->self, A->reg[i].node, "fss/config");
-        if (cfg_ep) { cfg_ep->send = fss_config_responder; cfg_ep->send_ctx = A->cfg_json; }
+        /* Install the LOCAL config responder ONLY if nothing already wired this
+         * node's config send.  A PULLER (config fan-in) already had its fss/config
+         * send set to the cross-process channel INITIATOR by OP_CLIENT — or, in the
+         * all-inproc cell, bound to init's responder by OP_BIND — so do NOT clobber
+         * it, else the node would answer ITSELF locally instead of pulling from init.
+         * A node with no config edge (the single-device path / the 576) has a NULL
+         * config send here and gets the local responder exactly as before. */
+        if (cfg_ep && !cfg_ep->send) { cfg_ep->send = fss_config_responder; cfg_ep->send_ctx = A->cfg_json; }
     }
     for (int i = A->nreg - 1; i >= 0; i--)
         fss_local_sim(A->loader->get_endpoint(A->loader->self, A->reg[i].node, "fss/sim"), FSS_SIM_BOUND);
@@ -266,7 +377,10 @@ static void agent_arm(struct fss_agent *A)
  * Returns 1 on a clean completion. */
 static int agent_wait_delivery(struct fss_agent *A)
 {
-    if (A->counting) return fss_wait_for_count(&A->count, A->frames, 15000);
+    /* Fan-out in ONE agent (e.g. in-proc broadcast to 2 devices): each counted
+     * sink contributes A->frames to the shared count, so the bound scales with
+     * how many counted sinks this agent hosts (1 in the single-device path). */
+    if (A->counting) return fss_wait_for_count(&A->count, A->frames * A->n_counted, 15000);
     for (int w = 0; w < 30000 && !A->stop; w += 5) fss_msleep(5);
     return A->stop ? 1 : 0;
 }

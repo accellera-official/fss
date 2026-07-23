@@ -195,6 +195,116 @@ foreach(init ${_INIT_LANGS})
   endforeach()
 endforeach()
 
+# ── DATA-PLANE FAN-OUT (1 source → 2 devices), label "fanout_matrix" ─────────
+# Fan-out is a hop2/can_tx property: ONE controller send reaches TWO devices.
+# This proves the SINGLE engine+agent mechanism over ALL THREE hop2 transports
+# with a tiny dedicated set (init=ctrl=dev=dev2=sc, hop1=inproc, vary hop2) — the
+# 576 agent_matrix above stays EXACTLY 576, untouched.  The engine requires BOTH
+# devices to ack N, so a PASS is non-vacuous (a dropped device fails the run):
+#   inproc — both devices in one process; the agent shims ctrl/can_tx across both
+#            counted sinks (the shared count reaches frames×2).
+#   shm    — each device its OWN 1:1 SPSC segment; the sender's agent shims across
+#            the N segments; each remote agent's exit code gates its own delivery.
+#   zenoh  — both devices subscribe the ONE key; the publisher z_puts ONCE.
+# Cross-process cells hit the same known transient as the matrix:
+#     ctest -L fanout_matrix --repeat until-pass:3 -j2
+if(("sc" IN_LIST _INIT_LANGS) AND ("sc" IN_LIST _CTRL_LANGS) AND ("sc" IN_LIST _DEV_LANGS))
+  # dev2 is the SAME sc target model, but staged under a SECOND file name.  Under
+  # the v0.1 vanilla-SystemC + static + RTLD_LOCAL packaging each model DLL owns
+  # its OWN SystemC runtime + CCI broker; dlopen refcounts by path, so in the
+  # in-proc cell (both devices in ONE process) two instances of the SAME file
+  # would share one runtime and clash on the global CCI broker.  A distinct file
+  # → an independent dlopen object → an isolated kernel, exactly as two same-model
+  # SystemC kernels in one process require.  (For shm/zenoh dev2 is its own
+  # process, so the extra copy is merely harmless.)
+  set(_DEV2_NAME "${_DEV_NAME_sc}_fanout2")
+  set(_dev2_staged "${_MODEL_DIR}/lib${_DEV2_NAME}.so")
+  add_custom_command(OUTPUT "${_dev2_staged}"
+      COMMAND ${CMAKE_COMMAND} -E make_directory "${_MODEL_DIR}"
+      COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:${_DEV_NAME_sc}>" "${_dev2_staged}"
+      DEPENDS ${_DEV_NAME_sc}
+      VERBATIM)
+  add_custom_target(fss_can_fanout2_stage DEPENDS "${_dev2_staged}")
+  add_dependencies(fss_can_matrix_host fss_can_fanout2_stage)
+
+  foreach(h2 ${_HOP_KINDS})
+    set(_name fanout_can_inproc_${h2}_sc_sc_sc_sc)
+    add_test(NAME ${_name}
+        COMMAND fss_can_matrix_host
+            ${_agent_common}
+            --hop1 inproc:${_HOP_PLUGIN_inproc}
+            --hop2 ${h2}:${_HOP_PLUGIN_${h2}}
+            --model-dir  ${_MODEL_DIR}
+            --initiator  ${_INIT_NAME_sc}
+            --controller ${_CTRL_NAME_sc}
+            --device     ${_DEV_NAME_sc}
+            --device2    ${_DEV2_NAME}
+            --frames 16)
+    set_tests_properties(${_name} PROPERTIES
+        PASS_REGULAR_EXPRESSION "PLATFORM CAN PASS: acked=16/16"
+        TIMEOUT 120
+        LABELS "fanout_matrix")
+  endforeach()
+endif()
+
+# ── CONFIG FAN-IN (N pullers → 1 responder, round-trip), label "fanin_matrix" ─
+# The round-trip MIRROR of fanout_matrix.  Instead of each agent serving the run
+# config to its own nodes LOCALLY, ctrl and dev PULL their config from the ROOT
+# node init (always p0) over a round-trip fss/config edge → 2 initiators, 1 shared
+# target (init/fss/config) = N→1 fan-in.  One tiny set (init=ctrl=dev=sc) proves
+# the SINGLE engine+agent mechanism over ALL THREE config transports; the 576
+# agent_matrix stays EXACTLY 576, untouched (it adds no config edges).
+#
+# NON-VACUOUS via --frames 24 (≠ the models' compile-time default 16): init (the
+# source, LOCAL config) sends 24 and dev's frame oracle awaits 24.  dev learns
+# "expect 24" ONLY by pulling init's config across the process boundary — a puller
+# installs NO local responder (the arm no-clobber guard leaves its config send as
+# the channel INITIATOR), so if the pull does not arrive it falls back to the model
+# DEFAULT 16, sc_stop()s after 16 frames, and the oracle stalls at 16/24 → the run
+# FAILS.  A PASS therefore proves dev genuinely received its pulled config over the
+# config fan-in channel from init.  (Verified: with the responder instrumented it
+# fires 3× — init-local + ctrl + dev — only when dev's pull truly lands.)
+#
+# Per-transport topology.  The config responder lives on init (root/p0); BOTH
+# pullers must reach it.  shm/inproc reach p0 directly (host-local segment / same
+# process).  zenoh is a STAR: with multicast scouting disabled a "connect" leaf only
+# links the "listen" centre, so leaf→leaf never routes — and in a 3-node star
+# exactly one node-pair is leaf↔leaf.  We therefore keep hop2=inproc for the zenoh
+# cell, which MERGES ctrl+dev into the centre group and leaves init as the SOLE
+# leaf, so both queriers reach init as centre→leaf.  (shm has no such constraint,
+# so its cell keeps the stronger THREE-process fan-in: ctrl and dev in separate
+# processes, each its own round-trip segment into init's one reentrant responder.)
+# Cross-process cells hit the same known transient as the matrix:
+#     ctest -L fanin_matrix --repeat until-pass:3 -j2
+if(("sc" IN_LIST _INIT_LANGS) AND ("sc" IN_LIST _CTRL_LANGS) AND ("sc" IN_LIST _DEV_LANGS))
+  # (config-edge kind, hop1 kind, hop2 kind) per cell — see the topology note above.
+  set(_fanin_specs "inproc|inproc|inproc" "shm|shm|shm" "zenoh|zenoh|inproc")
+  foreach(spec ${_fanin_specs})
+    string(REPLACE "|" ";" _s "${spec}")
+    list(GET _s 0 _cfg)
+    list(GET _s 1 _h1)
+    list(GET _s 2 _h2)
+    if(("${_cfg}" IN_LIST _HOP_KINDS) AND ("${_h1}" IN_LIST _HOP_KINDS) AND ("${_h2}" IN_LIST _HOP_KINDS))
+      set(_name fanin_can_${_cfg}_sc_sc_sc)
+      add_test(NAME ${_name}
+          COMMAND fss_can_matrix_host
+              ${_agent_common}
+              --hop1 ${_h1}:${_HOP_PLUGIN_${_h1}}
+              --hop2 ${_h2}:${_HOP_PLUGIN_${_h2}}
+              --config-edge ${_cfg}
+              --model-dir  ${_MODEL_DIR}
+              --initiator  ${_INIT_NAME_sc}
+              --controller ${_CTRL_NAME_sc}
+              --device     ${_DEV_NAME_sc}
+              --frames 24)
+      set_tests_properties(${_name} PROPERTIES
+          PASS_REGULAR_EXPRESSION "PLATFORM CAN PASS: acked=24/24"
+          TIMEOUT 120
+          LABELS "fanin_matrix")
+    endif()
+  endforeach()
+endif()
+
 # ── Combined single-artefact CAN federation (label "combined") ───────────────
 # One artefact builds all three CAN models in ONE SystemC kernel; the two internal
 # edges are ordinary in-process FSS edges that take the binding's same-thread fast

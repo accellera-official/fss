@@ -74,6 +74,8 @@ int main(int argc, char *argv[])
     const char *initiator  = opt_value(argc, argv, "--initiator");   /* model NAME */
     const char *controller = opt_value(argc, argv, "--controller");  /* model NAME */
     const char *device     = opt_value(argc, argv, "--device");      /* model NAME */
+    const char *device2    = opt_value(argc, argv, "--device2");     /* optional 2nd device (fan-out); NULL = single */
+    const char *cfg_edge   = opt_value(argc, argv, "--config-edge"); /* optional config FAN-IN transport; absent = local config */
     const char *model_dir  = opt_value(argc, argv, "--model-dir");   /* resolves the names above */
     const char *framess    = opt_value(argc, argv, "--frames");
     const char *periodss   = opt_value(argc, argv, "--period-us");
@@ -132,9 +134,14 @@ int main(int argc, char *argv[])
         if (!agent_c)    { fprintf(stderr, "[FAIL] matrix_host: cross-process needs --agent-c <binary>\n"); return 2; }
     }
 
+    /* --config-edge <kind> turns on config FAN-IN (ctrl+dev PULL config from init
+     * over that transport); absent = today's LOCAL config (config_kind < 0). */
+    int config_kind = -1;
+    if (cfg_edge) { int k = kind_of(cfg_edge); if (k < 0) { fprintf(stderr, "[FAIL] matrix_host: bad --config-edge %s\n", cfg_edge); return 2; } config_kind = xk_of(k); }
+
     fss_plan_t plan;
     can_build_plan(&plan, xk_of(hop1_kind), xk_of(hop2_kind),
                    inproc_plugin, transport_dir, model_dir, zrv, agent_c,
-                   initiator, controller, device, frames, period_us);
+                   initiator, controller, device, device2, config_kind, frames, period_us);
     return fss_orchestrate(&plan);
 }

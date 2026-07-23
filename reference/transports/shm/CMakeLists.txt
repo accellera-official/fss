@@ -24,3 +24,27 @@ set_target_properties(fss_shm PROPERTIES
     POSITION_INDEPENDENT_CODE ON
     C_STANDARD 11
     C_STANDARD_REQUIRED ON)
+
+# ── cross-process multipoint spike ──────────────────────────────────────────
+# Proves the SHM transport supports cross-PROCESS fan-out (1->N) and fan-in
+# (N->1) with NO change to shm.c: shm stays a 1:1 SPSC primitive and multipoint
+# is realised as N INDEPENDENT 1:1 SPSC segments in the WIRING.  The parent
+# provisions all N segments as owner=1 before forking; fan-out sends on each in
+# turn, fan-in attaches one reentrant sink as TARGET to all N (N reader threads,
+# one sink) with per-initiator replies on separate reply rings.
+# argv[1] = fss_shm module path; argv[2] = fanout|fanin.
+add_executable(test_shm_multipoint test_shm_multipoint.c)
+target_link_libraries(test_shm_multipoint PRIVATE ${CMAKE_DL_LIBS} fss-abi)
+if(NOT APPLE)
+    find_package(Threads REQUIRED)
+    target_link_libraries(test_shm_multipoint PRIVATE Threads::Threads)
+endif()
+set_target_properties(test_shm_multipoint PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON)
+add_dependencies(test_shm_multipoint fss_shm)
+
+add_test(NAME shm_multipoint_fanout
+         COMMAND test_shm_multipoint $<TARGET_FILE:fss_shm> fanout)
+add_test(NAME shm_multipoint_fanin
+         COMMAND test_shm_multipoint $<TARGET_FILE:fss_shm> fanin)

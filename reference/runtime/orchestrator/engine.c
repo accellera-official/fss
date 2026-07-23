@@ -81,6 +81,17 @@ static int node_index(const fss_plan_t *p, const char *name)
     return -1;
 }
 
+/* The IDENTITY of a cross edge's channel: the endpoint whose sharing defines the
+ * rendezvous.  A round-trip edge keys on its TARGET (fan-in: N initiators -> 1
+ * target); a one-way edge keys on its SOURCE (fan-out: 1 initiator -> N targets).
+ * Edges with the same identity share ONE channel.  (This is only for uniqueness
+ * comparison; the endpoint string is NOT embedded in the POSIX channel name.) */
+static void chan_ident(char *out, size_t n, const fss_edge_spec *ed)
+{
+    if (ed->roundtrip) snprintf(out, n, "%s/%s", ed->to_node,   ed->to_ep);
+    else               snprintf(out, n, "%s/%s", ed->from_node, ed->from_ep);
+}
+
 static int uf_find(int *uf, int x) { while (uf[x] != x) { uf[x] = uf[uf[x]]; x = uf[x]; } return x; }
 
 /* Drive one control instruction into a group's agent, uniformly: a direct call
@@ -162,6 +173,37 @@ int fss_orchestrate(const fss_plan_t *plan)
      * an in-proc edge is a BIND. */
     for (int i = N - 1; i >= 0; i--)
         plan_add(&g[gof[i]], FSS_OP_CONSTRUCT, 0, 0, plan->nodes[i].name, plan->nodes[i].model, NULL, NULL);
+
+    /* ── channel identity -> shared channel index (ci) ────────────────────────
+     * Name each cross channel by the ENDPOINT it rendezvous on (chan_ident),
+     * not by the edge, so edges sharing that endpoint share ONE channel: fan-in
+     * keys on the target, fan-out on the source (see chan_ident).  We collapse
+     * each distinct identity to a small first-seen index ci, then keep TODAY's
+     * short POSIX name format "e<runkey>_<ci>" — the identity string itself is
+     * too long for the shm/sem name cap and is used for comparison only.  For
+     * the current plan every identity is distinct, so ci is a 1:1 renumbering of
+     * the edges -> same channel count and wiring (matrix stays byte-identical). */
+    int  ci[FSS_PLAN_MAX_EDGES];
+    char idents[FSS_PLAN_MAX_EDGES][192]; int n_ident = 0;
+    for (int e = 0; e < plan->n_edges; e++) {
+        char id[192];
+        /* FAN-OUT per transport: zenoh/inproc realise "1 source -> N targets" on
+         * ONE channel (a broadcast key / a shim), so their fan-out edges SHARE a
+         * channel (source ident).  shm is 1-consumer SPSC — it CANNOT share a
+         * segment, so each shm fan-out target needs its OWN channel; give every
+         * shm edge a per-edge ident so it never collapses (the sender then shims
+         * across the N segments, agent OP_CLIENT).  For every non-fan-out plan
+         * (all idents already distinct, e.g. the 576 matrix) this is a no-op. */
+        if (plan->edges[e].kind == FSS_XK_SHM) snprintf(id, sizeof(id), "shm#%d", e);
+        else                                   chan_ident(id, sizeof(id), &plan->edges[e]);
+        int found = -1;
+        for (int j = 0; j < n_ident; j++) if (!strcmp(idents[j], id)) { found = j; break; }
+        if (found < 0) { found = n_ident; snprintf(idents[n_ident++], sizeof(idents[0]), "%s", id); }
+        ci[e] = found;
+    }
+
+    int client_ci[FSS_PLAN_MAX_EDGES]; for (int j = 0; j < FSS_PLAN_MAX_EDGES; j++) client_ci[j] = 0;
+    int server_ci[FSS_PLAN_MAX_EDGES]; for (int j = 0; j < FSS_PLAN_MAX_EDGES; j++) server_ci[j] = 0;
     for (int e = 0; e < plan->n_edges; e++) {
         const fss_edge_spec *ed = &plan->edges[e];
         int fgi = gof[node_index(plan, ed->from_node)];
@@ -172,21 +214,47 @@ int fss_orchestrate(const fss_plan_t *plan)
             plan_add(&g[fgi], FSS_OP_BIND, 0, ed->flags, fromloc, toloc, NULL, NULL);
         } else {
             const char *xport = fss_xk_name(ed->kind);
-            char ch[64]; snprintf(ch, sizeof(ch), "e%ld_%d", runkey, e);
-            plan_add(&g[tgi], FSS_OP_SERVER, ed->roundtrip, ed->flags & FSS_CFLAG_COUNT,    toloc,   ch, NULL,      xport);
-            plan_add(&g[fgi], FSS_OP_CLIENT, ed->roundtrip, ed->flags & FSS_CFLAG_OPTIONAL, fromloc, ch, ed->to_ep, xport);
+            char ch[64]; snprintf(ch, sizeof(ch), "e%ld_%d", runkey, ci[e]);
+            /* TARGET side attaches a server.  Round-trip FAN-IN (N initiators -> 1
+             * shared target on zenoh/inproc, e.g. the pullers' config edges into
+             * init/fss/config) collapses the N edges onto ONE target ci, so the
+             * target declares its server ONCE — a 2nd OP_SERVER would re-declare the
+             * same queryable / re-attach the same sink.  Emit it on the FIRST edge of
+             * a shared round-trip ci: this is the exact MIRROR of the one-way
+             * source-side OP_CLIENT dedup below (fan-out).  shm gives each round-trip
+             * edge its OWN ci (per-edge shm# ident above), so this naturally emits a
+             * server per segment — the responder sink attaches to each, one reader
+             * thread per segment into the one reentrant sink (the fan-in spike). */
+            if (ed->roundtrip && server_ci[ci[e]]) { /* target already serves this shared round-trip channel */ }
+            else { plan_add(&g[tgi], FSS_OP_SERVER, ed->roundtrip, ed->flags & FSS_CFLAG_COUNT, toloc, ch, NULL, xport);
+                   server_ci[ci[e]] = 1; }
+            /* One-way FAN-OUT: when N targets share ONE channel (zenoh/inproc, same
+             * ci), the source attaches INITIATOR to that channel ONCE — a 2nd
+             * OP_CLIENT would rebind the same source to the same channel.  Emit the
+             * source-side client only on the FIRST edge of a shared one-way ci; the
+             * broadcast reaches all subscribers.  shm gives each fan-out edge its
+             * OWN ci (above), so this naturally emits a client per shm segment (the
+             * sender's agent shims across them).  Round-trip edges never dedupe here
+             * (a fan-in's N INITIATORS are distinct sources, each its own client). */
+            if (ed->roundtrip == 0 && client_ci[ci[e]]) { /* source already attached to this shared channel */ }
+            else { plan_add(&g[fgi], FSS_OP_CLIENT, ed->roundtrip, ed->flags & FSS_CFLAG_OPTIONAL, fromloc, ch, ed->to_ep, xport);
+                   client_ci[ci[e]] = 1; }
         }
     }
 
     /* ── R11: the orchestrator PROVISIONS every cross SHM channel up front ────
      * so nodes only ATTACH — no node creates a channel, so no create-race and no
      * ordering dependency.  zenoh is a symmetric keyed medium (no create), so
-     * only shm channels are provisioned; a zenoh edge's two ends just declare. */
+     * only shm channels are provisioned; a zenoh edge's two ends just declare.
+     * Channels are shared by identity (ci), so provision each DISTINCT ci once. */
+    int prov_ci[FSS_PLAN_MAX_EDGES]; for (int j = 0; j < FSS_PLAN_MAX_EDGES; j++) prov_ci[j] = 0;
     for (int e = 0; e < plan->n_edges; e++) {
         const fss_edge_spec *ed = &plan->edges[e];
         if (ed->kind != FSS_XK_SHM) continue;
         if (gof[node_index(plan, ed->from_node)] == gof[node_index(plan, ed->to_node)]) continue;
-        char ch[64]; snprintf(ch, sizeof(ch), "e%ld_%d", runkey, e);
+        if (prov_ci[ci[e]]) continue;   /* a shared channel is provisioned once */
+        prov_ci[ci[e]] = 1;
+        char ch[64]; snprintf(ch, sizeof(ch), "e%ld_%d", runkey, ci[e]);
         fss_transport_t *pt = fss_chan_create_retry(&shm, "");
         if (!pt) { fprintf(stderr, "[FAIL] engine: provision create %s\n", ch); goto done; }
         if (!fss_chan_open_retry(pt, ch, ed->roundtrip, 1 /*owner: orchestrator creates the medium*/)) {
@@ -245,16 +313,31 @@ int fss_orchestrate(const fss_plan_t *plan)
 
     if (!fss_wait_for_flag(&fed.ready, 30000)) fprintf(stderr, "[WARN] engine: federation not ready\n");
 
-    /* ── completion: the group hosting the COUNT edge's sink is the verdict ── */
-    { int count_node = -1;
-      for (int e = 0; e < plan->n_edges; e++)
-          if (plan->edges[e].flags & FSS_CFLAG_COUNT) { count_node = node_index(plan, plan->edges[e].to_node); break; }
-      group_t *cg = (count_node >= 0) ? &g[gof[count_node]] : &g[p0];
+    /* ── completion: EVERY group hosting a COUNT edge's sink is the verdict ────
+     * Fan-out (1 source -> N counted targets) yields N count sinks: with N in
+     * separate processes (shm/zenoh) each remote agent's EXIT CODE is its own
+     * delivery verdict, and with N in ONE process (in-proc) that agent counts
+     * frames*n_counted (agent_wait_delivery).  The run PASSES only when every
+     * distinct count-sink group completes — so a target that silently received
+     * nothing FAILS the run (no vacuous pass).  The single-device path has one
+     * count edge -> one group, exactly as before. */
+    { int cgi[FSS_PLAN_MAX_NODES]; int ncg = 0;
+      for (int e = 0; e < plan->n_edges; e++) {
+          if (!(plan->edges[e].flags & FSS_CFLAG_COUNT)) continue;
+          int gi = gof[node_index(plan, plan->edges[e].to_node)];
+          int seen = 0; for (int j = 0; j < ncg; j++) if (cgi[j] == gi) { seen = 1; break; }
+          if (!seen) cgi[ncg++] = gi;
+      }
+      if (ncg == 0) cgi[ncg++] = p0;
 
       struct timespec ta, tb; clock_gettime(CLOCK_MONOTONIC, &ta);
-      int ok;
-      if (cg->is_p0) ok = fss_agent_wait_delivery(cg->local);
-      else { int ws = 0; waitpid(cg->pid, &ws, 0); cg->pid = -1; ok = (WIFEXITED(ws) && WEXITSTATUS(ws) == 0); }
+      int ok = 1;
+      for (int j = 0; j < ncg; j++) {
+          group_t *cg = &g[cgi[j]];
+          if (cg->is_p0) { if (!fss_agent_wait_delivery(cg->local)) ok = 0; }
+          else { int ws = 0; waitpid(cg->pid, &ws, 0); cg->pid = -1;
+                 if (!(WIFEXITED(ws) && WEXITSTATUS(ws) == 0)) ok = 0; }
+      }
       clock_gettime(CLOCK_MONOTONIC, &tb);
 
       const char *lbl = plan->label ? plan->label : "FSS";
