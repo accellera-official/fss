@@ -16,9 +16,11 @@ what is not yet settled. For the normative standard itself, see
 
 ## How the pieces fit
 
-- [binding-and-phases.md](binding-and-phases.md) — **approved.** How
-  `bind` works, why it is a transport verb (not a carrier), and how the
-  bind window relates to simulation phasing. The keystone design note.
+- [channel-abi-rework.md](channel-abi-rework.md) — **implemented ABI record.**
+  The channel/attach transport model now used by the reference ABI.
+- [binding-and-phases.md](binding-and-phases.md) — **historical design note.**
+  It records the pre-channel `open`/`bind` model; use `abi/include/fss/transport_abi.h`
+  for the current ABI.
 - [performance.md](performance.md) — what the numbers mean: per-operation
   mechanism cost vs. end-to-end orchestration time.
 

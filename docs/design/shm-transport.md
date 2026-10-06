@@ -1,5 +1,18 @@
 # FSS shared-memory transport — design
 
+**Implementation status (2026-10-05): implemented reference transport.** The
+current ABI is `channel`/`attach`/`send_to`; descriptions below that refer to
+`open`, `bind`, or `set_sink` are historical design text. Current source
+capacities are 256 slots per ring, 4096 data bytes per slot, and eight
+2048-byte metadata entries (`reference/transports/shm/shm.c`). These are
+reference implementation capacities, not FSS ABI limits.
+
+The current plugin uses the binary-loader admission handshake: a host checks
+the exported ABI version and required channel/attach/send-to capability bits
+before factory use, then verifies the exported transport name.  This is a
+reference ABI detail; the active paper and normative specification remain the
+authority for protocol semantics.
+
 *Supersedes the earlier Zenoh/iceoryx2 investigation (kept below as
 § Prior investigation).*
 
@@ -29,10 +42,9 @@ virtual, never fires on a crossed payload either.)
 
 **Carrying the meta (conformance).**  A carrier is `id + meta + data`, and the
 receiver's resolve-by-meta path needs the meta — so SHM must carry it, not just
-the data, to be conformant.  But the meta is per-carrier-*type* (keyed by id),
-not per-frame, so it is published **once** by the first sender of each id into a
-small shared **meta table** in the segment (`meta_entry_t[]` keyed by id) and
-reused for every subsequent frame.  The per-frame cost stays `{id, data}`; the
+the data, to be conformant. Metadata is published **once** for each distinct
+flattened metadata byte sequence in a small shared table. The id is checked but
+is not the cache key. Each frame carries `{id, meta-table index, data}`; the
 reader resolves the id to the published meta and delivers a conformant
 `fss_carrier_t` (meta_ptr into the mapped table).  This is what lets a
 meta-driven receiver — the SystemC binding mapping `can::frame` onto
@@ -52,7 +64,7 @@ in the meta).
 | carrier kind | data region | v0.1? |
 |---|---|---|
 | INLINE (e.g. `can::frame`, 16 bytes, no local-ptr) | self-contained atom bytes | YES — shallow-copy the bytes into the slot |
-| POINTER (e.g. TLM GP: data_ptr / byte_enable separate heap allocs) | atom bytes + out-of-region pointers | YES — `shm_write_slot` flattens + `fss_carrier_serialize`s into the slot, `shm_reader` deserialises, the reply ring applies the write-back (mirrors zenoh; verified by `fss_tlm_over_shm`) |
+| POINTER (e.g. TLM GP: data_ptr / byte_enable separate heap allocs) | atom bytes + out-of-region pointers | YES — `shm_write_slot` flattens + `fss_carrier_serialize`s into the slot, `shm_reader` deserialises, and the reply ring applies the write-back |
 
 `can::frame` is the motivating first payload: its entire data region is 16
 self-contained bytes (fields at fixed offsets, no indirection).  Crossing it
@@ -62,8 +74,8 @@ the carrier (drops the non_serializable `core::TypeId`, re-hashes to the flat
 id) and `fss_carrier_serialize`s the pointed-to bytes into the slot; `shm_reader`
 deserialises into a local region+scratch before delivery, and the round-trip
 reply re-serialises the mutated carrier so `fss_carrier_apply_reply` lands the
-read-data back in the caller's buffers — the same mechanism proven over zenoh
-(see §6), verified end-to-end by `reference/examples/federations/fss_tlm_over_shm`.  (A
+read-data back in the caller's buffers. The focused SystemC serializer test is
+`tlm_live_gp_serialize`; it verifies the live-GP flatten/deserialize path. (A
 zero-copy `MAP_FIXED` same-address arena was prototyped and **rejected** — the
 copy is negligible against the doorbell; see the Decision note below.)
 
@@ -111,22 +123,32 @@ in the SHM header without changing the rest of the transport.
 
 ## 3. Segment layout
 
+The current on-segment ABI is **v4**. A v4 attacher checks the magic,
+version, ring size, mode, and complete layout size before it uses a segment.
+The `mode` selects either one request ring or request and reply rings; it is
+therefore part of layout compatibility. All v4 slots include `meta_index`.
+This index identifies the exact published metadata entry for the frame; it is
+not derived from the carrier id. `UINT32_MAX` means that the carrier supplied
+no metadata.
+
 ```
  ┌─────────────────────────────────────────────────────────┐
  │  shm_header_t  (64 bytes, cache-line aligned)            │
  │    magic      u32   0x46535348  ("FSSH")                 │
- │    version    u32   3                                     │
+│    version    u32   4                                     │
  │    ring_size  u32   power-of-two slot count              │
- │    meta_count u32   published meta entries (sender-side)  │
+│    meta_count u32   published metadata entries             │
  │    head/tail            u64 ×2  (request ring cursors)    │
  │    reply_head/reply_tail u64 ×2 (reply ring, round-trip)  │
- │    _pad2      u8[16]                                       │
+│    mode/layout_size + padding (fixed 64-byte header)       │
  ├─────────────────────────────────────────────────────────┤
  │  slot_t [ring_size]            (request ring)            │
  │    carrier_id  u64                                        │
  │    data_size   u32                                        │
- │    status      i32   (reply ring: receiver's return code) │
- │    data        u8[SLOT_DATA_CAP]   (e.g. 64 bytes)       │
+│    meta_index  u32   exact published metadata entry, or   │
+│                      UINT32_MAX when metadata is absent   │
+│    status      i32   (reply ring: receiver's return code) │
+│    data        u8[4096]                                   │
  ├─────────────────────────────────────────────────────────┤
  │  slot_t [ring_size]            (reply ring; round-trip)  │
  ├─────────────────────────────────────────────────────────┤
@@ -137,11 +159,22 @@ in the SHM header without changing the rest of the transport.
  └─────────────────────────────────────────────────────────┘
 ```
 
-(v2 added the optional reply ring for synchronous round-trips; v3 added the
-published-meta table so the carrier's meta crosses — see §1.)
+### Layout version history
 
-`SLOT_DATA_CAP` = 64 bytes for v0.1 (covers `can::frame`'s 16-byte region with
-room; future: configurable at segment-creation time).
+- **v2** added the optional reply ring for synchronous round-trips.
+- **v3** added the published-metadata table, so carrier metadata crosses with
+  the data (see §1). A receiver resolved metadata by carrier id.
+- **v4 (current)** adds `slot_t.meta_index`. The sender publishes each distinct
+  flattened metadata byte sequence once and each frame identifies its exact
+  table entry. The receiver verifies that entry's carrier id before it delivers
+  the carrier. This permits distinct metadata entries with the same carrier id;
+  carrier id is checked, not used as the metadata cache key.
+
+`SLOT_DATA_CAP` is 4096 bytes in the current reference implementation. It must
+also fit the 3072-byte `control::PlanJson` field plus status. The ring size is
+256 slots, and the fixed metadata table has eight 2048-byte entries. Oversize
+serialized payloads or additional metadata types are rejected; dynamic sizing
+and chunking remain deferred.
 
 One named semaphore per direction signals "at least one slot is available to
 read" (counting semaphore).  The single-producer/single-consumer (SPSC)
@@ -153,7 +186,18 @@ an MPMC ring with a CAS on `head`.
 
 ---
 
-## 4. Cross-process model mapped onto the FSS vtable
+## 4. Historical v0.1 vtable mapping
+
+The following `open`/`bind` discussion documents the superseded v0.1 ABI. The
+current mapping is: `channel(name, round_trip, owner, hints, n)` provisions or
+finds the segment; `attach(..., INITIATOR)` installs the sender; and
+`attach(..., TARGET)` installs the sink and starts the reader. `send_to` uses
+the same frame path for one-shot delivery.  In the current ABI,
+`fss_transport_create(config)` accepts the transport-private session config
+(the reference SHM plugin currently ignores it); channel name, owner, and
+round-trip compatibility hint belong only to `channel()`.  The
+`create:`, `attach:`, `create-rr:`, and `attach-rr:` strings below are a
+superseded v0.1 configuration dialect, not accepted current configuration.
 
 ### Names
 
@@ -168,17 +212,15 @@ Semaphores:     /fss_sem_<channel>_A2B   (A → B direction)
 `<channel>/<node>/<endpoint>` — the transport strips the leading
 `<channel>/` and the remainder is the endpoint name within that peer.
 
-### `fss_transport_create(config)`
+### Historical `fss_transport_create(config)`
 
 `config` is the channel name string (e.g. `"can_bus0"`).  The transport
 allocates its private state and stores the channel name.  No SHM is touched
 yet — deferred to `open`.
 
-> **Note (as implemented):** role + mode + channel are selected in `config`
-> (`"create[-rr]:<channel>"` / `"attach[-rr]:<channel>"`), and the SHM segment
-> + semaphores are set up *there*, in `create`, not in `open` — so the segment
-> exists before any `open`/`bind`.  The `open` semantics below describe the
-> current universal-open behaviour.
+> **Historical note:** this dialect selected role, mode, and channel in
+> `config` (`"create[-rr]:<channel>"` / `"attach[-rr]:<channel>"`).  It was
+> removed with the v0.1 ABI.  It does not describe the current plugin.
 
 ### `open(name)`
 
@@ -267,7 +309,7 @@ join it.  Call `munmap`.  If this process was the creator: `shm_unlink`,
 
 ## 5. Lifecycle and cleanup
 
-**Stale segment handling:** at `open` (creator path), `shm_unlink` + re-create
+**Stale segment handling:** on the owner `channel()` path, `shm_unlink` + re-create
 if `O_CREAT|O_EXCL` fails with `EEXIST` and a magic-check on the existing
 segment shows a bad header (version mismatch or wrong size).  A clean shutdown
 always unlinks.  A crash leaves the names in the kernel namespace; the next
@@ -279,18 +321,19 @@ unlinks on destroy.  For multi-peer (future): a refcount field in
 
 ---
 
-## 6. First-cut scope
+## 6. Historical first-cut scope
 
-### In scope (v0.1)
+### In scope (v0.1; historical)
 
 - INLINE carriers only (`can::frame` and any other carrier with
   `data_size <= SLOT_DATA_CAP` and `data_ptr` pointing into its own struct).
 - SPSC: one writer process, one reader process, one channel.
 - Named POSIX semaphore as doorbell (portable macOS + Linux).
-- Fixed-size slots (`SLOT_DATA_CAP = 64`); ring size configurable at
-  segment-creation time (power of two, default 256 slots).
+- Fixed-size slots (4096-byte data capacity), 256 slots per ring, and eight
+  2048-byte metadata entries.
 - macOS + Linux.
-- **Synchronous request/reply** (the `create-rr:`/`attach-rr:` config modes).
+- **Synchronous request/reply** (then selected by the
+  `create-rr:`/`attach-rr:` configuration dialect).
   A second (reply) ring + reply doorbell turns a bound `send()` into the
   cross-process realisation of the return-path contract (`transport_abi.h`):
   the sender writes the request, blocks, and on wake copies the receiver's
@@ -299,17 +342,17 @@ unlinks on destroy.  For multi-peer (future): a refcount field in
   read-data field is written back now federates over SHM.  The one-way mode
   (`create:`/`attach:`) remains for immutable / fan-out carriers (`can::frame`).
 
-- **TLM `b_transport` over SHM** — **DONE** (was the deferred item).
+- **TLM `b_transport` over SHM** — implemented after the original scope.
   `shm_write_slot` links `fss-lang-c-meta`, flattens the carrier, and
   `fss_carrier_serialize`s the pointed-to bytes into the slot when
   `fss_carrier_has_pointers(meta)`; `shm_reader` deserialises; the reply ring
   re-serialises so `fss_carrier_apply_reply` writes read-data back to the
-  caller — verified by `fss_tlm_over_shm` (mirrors `fss_tlm_over_wire`).
+  caller. The current focused serializer test is `tlm_live_gp_serialize`.
 
-### Out of scope (future)
+### Out of scope (as recorded at v0.1)
 
-- Large pointer-carriers whose serialised form exceeds `SLOT_DATA_CAP` (now
-  256 B — fits a small TLM txn): grow the per-slot region or chunk it.  Still a
+- Large pointer-carriers whose serialized form exceeds the current 4096-byte
+  slot capacity: grow the per-slot region or chunk it. Still a
   copy — NOT the zero-copy arena / `MAP_FIXED` approach, which was prototyped and
   rejected (see the Decision note in §1: the copy is negligible against the
   doorbell).
@@ -318,9 +361,10 @@ unlinks on destroy.  For multi-peer (future): a refcount field in
 - Windows: `CreateFileMapping` / `CreateSemaphore` shim.
 - Slot routing / endpoint demux: in v0.1 the channel is point-to-point; a
   future slot header field carries a destination endpoint hash.
-- Per-carrier auto mode-select: today the round-trip vs one-way choice is the
-  config mode; a future receiver could pick per-carrier from the meta's
-  `mutable_by` (a carrier with no written-back field needs no reply).
+- Per-carrier auto mode-select: v0.1 selected round-trip versus one-way in its
+  config dialect.  The current ABI instead receives the binder's channel
+  compatibility hint; it cannot recover `mutable_by` semantics from metadata,
+  ids, or traffic.
 - A busy-poll transport variant for latency-critical channels (~40 ns one-way
   vs ~2.4 µs for the blocking doorbell, at the cost of a pinned core).  This is
   a *separate* transport, not a mode of this one — see the Decision note (§1).

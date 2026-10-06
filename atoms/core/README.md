@@ -25,7 +25,7 @@ pointing at what came from upstream).
 Dispatch is on the outer carrier's protocol id, which is computed
 from the core atoms only.  `core::Extensions` content does not affect
 the id.  See
-[docs/spec/04-protocols.md](../../../docs/spec/04-protocols.md)
+[docs/spec/04-protocols.md](../../docs/spec/04-protocols.md)
 §Extensions for the full recursive-wrapping semantics and sealed
 protocol rules.
 
@@ -38,7 +38,7 @@ need `core::TypeId`; without it a carrier is purely flat bytes.  Because it
 is `in_hash: true`, the live carrier id differs from the flat carrier id; a
 wire transport **drops** the `non_serializable` `core::TypeId` atom and
 re-hashes, so a serialised carrier never carries the live id.  See
-[docs/spec/02-encodings.md](../../../docs/spec/02-encodings.md)
+[docs/spec/02-encodings.md](../../docs/spec/02-encodings.md)
 §core::TypeId.
 
 ## Future atoms

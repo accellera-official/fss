@@ -17,24 +17,24 @@ and an equality key.  See [01-carrier.md](01-carrier.md).
 A carrier has two forms:
 
 - **Live form** — `data_ptr` references a live in-memory C++ object;
-  the carrier meta carries `core::TypeId` (a non-serialisable marker
-  at offset 0 of the object) that makes the live id differ from the
-  flat id.  Valid in-process only.
+  the carrier meta may carry `core::TypeId` (a process-local,
+  non-serialisable marker at offset 0 of the object).  Valid in-process
+  only.
 - **Flat form** — `data_ptr` references a plain byte buffer;
-  `core::TypeId` is absent (or has been dropped and the meta
-  re-hashed).  The product of any wire transport.  See
+  `core::TypeId` is absent because a wire transport excludes it before
+  transmission.  The product of any wire transport.  See
   [02-encodings.md](02-encodings.md) §`core::TypeId`.
 
 ### Endpoint
 
 An **endpoint** is a carrier sink (inbound `receive` callback) and,
-once bound, a carrier source (outbound `send` callback).  The artefact
-that owns the endpoint installs `receive`; the transport installs
-`send` / `send_ctx` at bind time.  An endpoint belongs to exactly one
+once attached as an initiator, a carrier source (outbound `send` callback).
+The artefact that owns the endpoint installs `receive`; the transport installs
+`send` / `send_ctx` at attach time.  An endpoint belongs to exactly one
 artefact and is resolved by name via the transport.
 
-Endpoints carry no protocol-type information.  The binder knows what
-protocols speak between two endpoints; mismatched binds surface as
+Endpoints carry no protocol-type information.  The topology binder knows what
+protocols speak between two endpoints; mismatched attachments surface as
 runtime failures when the receiver's id filter rejects an unexpected
 carrier.  See [05-abi-conventions.md](05-abi-conventions.md) §Endpoint.
 
@@ -50,7 +50,7 @@ irreducible primitives are:
   `local->send_ctx`) on the local endpoint (the `connect()` analog);
   thereafter `local->send(local->send_ctx, carrier)` delivers into the
   channel with no further addressing.  As a `TARGET` it installs the
-  endpoint as the channel's receive sink (the `bind()`/`accept()` analog).
+   endpoint as the channel's receive sink (the `accept()` analog).
 
 There is no `transport->send` — delivery on an attached channel is the
 installed callback, not a transport call.  `send_to(ch, carrier)` is the
@@ -77,23 +77,22 @@ boundary; the receiver never casts a serialised carrier as a live
 object.  See `docs/design/shm-transport.md` and
 `docs/design/zenoh-transport.md`.
 
-Bind semantics and the relationship between transport primitives and
+Topology-binding semantics and the relationship between transport primitives and
 simulation phasing are detailed in `docs/design/binding-and-phases.md`.
 
 ### Artefact
 
 An **artefact** is a loadable, deployable simulation component — a
 `.so` / `.dylib` / `.dll` — that exposes one or more named endpoints.
-It is created by the transport via `open(name)` and exports three
+ It constructs its model and owns its endpoints; it exports three
 well-known C symbols: `fss_create`, `fss_get_endpoint`,
 `fss_destroy`.  The artefact owns its endpoints; they are resolved by
-name (via `fss_get_endpoint`) in the bind window — after construction
+name (via `fss_get_endpoint`) in the topology-binding window — after construction
 but before the `sim::event{Started}` carrier that closes the window.
 
 An artefact wraps a **model** (see below) and optionally provides
 standard control ports (`fss/sim`, `fss/config`, `fss/time`) on the
-model's behalf.  The artefact does not choose its transport; the
-transport loaded it.  See [05-abi-conventions.md](05-abi-conventions.md)
+ model's behalf.  The artefact does not choose its transport.  See [05-abi-conventions.md](05-abi-conventions.md)
 §Artefact and §Standard ports.
 
 ### Model
@@ -130,21 +129,14 @@ The six kinds above are *things*; a running federation also has two
   below).  An artefact is the deployable unit on disk; a node is its
   instantiation.  The reference ABI's opaque per-instance handle is
   `fss_node_t`.
-- An **orchestrator** is the host role that creates the transport(s),
-  loads artefacts as nodes, resolves and `bind`s their endpoints into a
-  topology, and drives lifecycle (`fss/sim`) and configuration
-  (`fss/config`).  It is the **sole configurator**: there is one
-  orchestrator `fss/config` endpoint that every node pulls from (see
-  Fan-in below).  "Orchestrator" is a role, not an object kind — any
-  process that drives binds and lifecycle is acting as one (the
-  reference orchestrator is the data-driven engine `reference/runtime/orchestrator/engine.c`
-  (`fss_orchestrate`), invoked via `reference/examples/platforms/can_bus/matrix_host.c`;
-  `platform_host.c` remains only as the untouched reference oracle the agent
-  matrix is checked against).
+- An **orchestrator** coordinates construction, transport selection,
+  endpoint attachment, and lifecycle/configuration policy.  It may load
+  artefacts as nodes, but it does not transfer ownership of their models or
+  endpoints to a transport.  "Orchestrator" is a role, not an object kind.
 
 ## Fan-in and fan-out
 
-A `bind` wires one local endpoint to one named peer.  Two
+A topology **binding** wires endpoint attachments to a named channel.  Two
 multiplicities build on that primitive:
 
 - **Fan-in** (many → one): several source endpoints, each over its own
@@ -154,20 +146,20 @@ multiplicities build on that primitive:
   works today across heterogeneous transports.  The config pull (every
   node queries the one orchestrator `fss/config` responder) and the
   readiness latch are fan-in.
-- **Fan-out** (one → many): one source endpoint delivers to several
-  targets.  This is a **declared capability, not yet implemented**: an
-  endpoint has a single `send` slot and a second `bind` overwrites the
-  first.  The intended design is an append-only leg-list on the endpoint
-  with an all-legs send.
+- **Fan-out** (one → many): a transport multipoint channel MAY deliver one
+  source to several targets when the protocol is one-way. This is a permitted
+  topology, not merely an implementation optimisation.
 
-**RULE (normative): fan-out MUST NOT carry a write-back protocol** — one
+**RULE (normative): fan-out MUST carry only a one-way protocol, never a
+write-back protocol** — one
 whose carrier has a `mutable_by:'target'` atom (e.g. `bus::Status`,
 `config::Status`, `sim::Status`).  Each receiver would stamp its result
 into a distinct copy and there would be no single carrier to return.
 Write-back protocols are therefore round-trip (and MAY fan *in*), never
-broadcast; only one-way protocols (a CAN frame, a pure sim broadcast)
-may fan out.  A bind-time safety rail that rejects a fan-out bind of a
-write-back protocol is future work, tied to atom-driven directionality.
+broadcast; only one-way protocols (a CAN frame, a pure sim broadcast) may
+fan out. A binder MUST NOT create, and a transport that can determine the
+protocol directionality MUST reject, a fan-out attachment for a write-back
+protocol.
 
 ## Composition
 
@@ -180,17 +172,18 @@ write-back protocol is future work, tied to atom-driven directionality.
      │  endpoint A       endpoint B             │
      └─────────┬─────────────────┬─────────────┘
                │                 │
-           bind │             bind │
+          attach │           attach │
                │                 │
          transport                transport
                │                 │
                carrier ─────────▶
 ```
 
-The transport calls `open` to load the artefact, resolves endpoints
-via `get_endpoint`, and calls `bind` to wire them together.  Carriers
-flow between bound endpoints along installed callbacks; the transport
-is off the hot path for in-process binds.
+The artefact constructs its model and resolves its endpoints.  The
+transport owns channels and attach/send state.  The orchestrator
+coordinates these actions.  Carriers flow between attached endpoints along
+installed callbacks; the transport is off the hot path for in-process
+attachments.
 
 ## Locators
 
@@ -198,15 +191,16 @@ An endpoint is named by a **locator** — a slash-separated hierarchical
 path (`<node-path>/<endpoint-name>`), compatible with zenoh key
 expressions.  The locator never names the transport: endpoints do not
 choose transports; cross-transport routing is configured topology.  The
-`fss/` path segment is reserved; model authors MUST NOT use it.
+`fss/` is a reference convention; its namespace policy is not a Tier-1
+requirement.
 
 ## Cross-references
 
 - Carrier data model — [01-carrier.md](01-carrier.md).
 - Field types and `core::TypeId` — [02-encodings.md](02-encodings.md).
-- Atom registry — [03-atoms.md](03-atoms.md).
+- Atom definitions and reference vocabulary — [03-atoms.md](03-atoms.md).
 - Protocol compositions and `core::Extensions` — [04-protocols.md](04-protocols.md).
 - Transport, endpoint, artefact ABIs (informative) — [05-abi-conventions.md](05-abi-conventions.md).
-- Bind semantics and simulation phasing — `docs/design/binding-and-phases.md`.
+- Topology-binding semantics and simulation phasing — `docs/design/binding-and-phases.md`.
 - SHM transport design — `docs/design/shm-transport.md`.
 - Zenoh transport design — `docs/design/zenoh-transport.md`.

@@ -17,14 +17,16 @@
  * only to document the module.
  *
  * Implements the normative fss_transport_t vtable (fss/transport_abi.h):
- *   open("<node>=<dll-path>")  — dlopen + instantiate an artefact as <node>
- *   close(node)                — destroy it, dlclose its dll
- *   get_endpoint(node, name)   — resolve a named endpoint on a node
- *   bind(local, "<node>/<ep>") — install local's outbound channel to the peer
- *   send_to("<node>/<ep>", c)  — one-shot resolve + deliver
+ *   channel(name, round_trip, owner, hints, n) — create/find one channel
+ *   attach(channel, endpoint, role)            — join as INITIATOR or TARGET
+ *   send_to(channel, carrier)                  — one-shot delivery
  *
- * Holds a registry of opened nodes, so one transport federates many
- * artefacts; bind/send_to route by the "<node>/<endpoint>" locator.
+ * The reference implementation has one channel per transport instance.  A 1:1
+ * channel direct-wires initiator send to target receive.  A one-way channel
+ * with two or more targets uses an in-process fan-out shim.  A round-trip
+ * channel refuses a second target because write-back would be ambiguous.
+ * Artefacts are constructed by the placement facility; this plugin has no node
+ * registry and no inproc-specific public API.
  */
 #ifndef FSS_INPROC_H
 #define FSS_INPROC_H

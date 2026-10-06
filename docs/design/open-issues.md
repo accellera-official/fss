@@ -61,7 +61,7 @@ The bind/lifecycle design is settled at the single-carrier level
 is the remaining open block.  Ties into needing a psystemc
 mid-elaboration pause.
 
-The **startup readiness barrier** is now settled, as an explicit sim-status
+The **simulation startup readiness barrier** is now settled, as an explicit sim-status
 protocol (not by probing the data plane).  Readiness flows as an UPWARD wave
 along the federation chain: the sink starts first, each node announces
 `sim::event{Elaborated}` ("running") to its upstream once it is running and every
@@ -71,24 +71,30 @@ first-window `FSS_SEND_OK` confirm is removed).  This composes node-to-node and
 node-to-orchestrator; see `protocols/sim-events/README.md`.  A
 *federation-wide* coordinator barrier for arbitrary DAGs (vs a chain) is still open.
 
+This protocol-level barrier is separate from a transport's optional launch
+readiness. The Zenoh reference plugin advertises
+`FSS_TRANSPORT_CAP_REMOTE_READY`; after listener-first target setup, its
+liveliness token is followed by a bounded real data-path challenge. It does
+not use a fixed discovery-settle sleep. The optional plugin symbols and their
+flow-specific probes are documented in `zenoh-transport.md`.
+
 KNOWN LIMITATION (pre-existing, surfaced under load): a synchronous cross-kernel
 `b_transport` into a node that is *time-suspended* at its bound cannot be
 serviced — the suspended kernel wakes on the doorbell but re-suspends before its
 dispatch thread runs.  If the caller must itself advance to release that suspend,
 the two deadlock.  Rare; provoked only by CPU oversubscription (`-j` parallel
-test runs), so the platform matrix uses `ctest --repeat until-pass`.  The real
+test runs), so the 576-cell `agent_matrix` sweep uses
+`ctest -L agent_matrix --repeat until-pass:3`. The real
 fix is the passive/zero-handoff `b_transport` path (a foreign thread entering the
 kernel safely under lock) — i.e. psystemc.
 
 ## 8. Endpoint naming and discovery
 
-The `name` passed to `transport->open` is transport-defined and
-undocumented (`docs/spec/05-abi-conventions.md`).  Bind today is one-way
-(initiator holds the target's endpoint, not vice versa), which suffices
-for request/response but not for peer-initiated async (callbacks,
-interrupts).  Broader discovery — peer-to-peer federations, late joiners,
-no central orchestrator — is unaddressed.  All v0.2; bind direction and
-discovery should be designed together.
+The current ABI has named opaque channels and endpoint `attach` roles; it no
+longer uses `transport->open` or locator-based `bind`. A channel is directional
+(initiator to target, with optional write-back), so peer-initiated asynchronous
+traffic needs a separate reverse channel. Broader discovery — peer-to-peer
+federations, late joiners, and no central orchestrator — remains unaddressed.
 
 ## 9. Typed `config::ParamValue`
 
@@ -115,8 +121,8 @@ the `c_meta_resolver` test (Path B resolved from the generated meta must equal
 the hand-written Path-A offsets).
 
 The generic, protocol-independent **meta resolver** (`qname → offset`, cached
-by `(id, qname)`) EXISTS at `reference/languages/systemc-tlm/include/fss/c/meta.h` +
-`reference/languages/systemc-tlm/meta.c`; its first consumer is the SystemC receiver's Path B.
+by `(id, qname)`) EXISTS at `reference/languages/core-c/include/fss/c/meta.h` +
+`reference/languages/core-c/meta.c`; its first consumer is the SystemC receiver's Path B.
 Rust/Python get their own when a consumer in those languages needs Path B.
 
 Revisit accessor codegen only if many-protocols × many-languages makes hand-

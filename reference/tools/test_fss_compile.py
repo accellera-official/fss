@@ -23,6 +23,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from typing import Optional
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -32,6 +33,8 @@ import tempfile
 _HERE      = os.path.dirname(os.path.abspath(__file__))
 _REPO      = os.path.dirname(os.path.dirname(_HERE))
 _COMPILE   = os.path.join(_HERE, 'fss_compile.py')
+sys.path.insert(0, _HERE)
+import fss_compile as _compiler
 
 TLM_SHAPE    = os.path.join(_REPO, 'known_carriers', 'tlm', 'transaction.jsonnet')
 CONFIG_SHAPE = os.path.join(_REPO, 'protocols', 'config', 'param_request.jsonnet')
@@ -50,7 +53,7 @@ def run(path: str):
     )
     return result.returncode, result.stdout, result.stderr
 
-def extract_id(stdout: str) -> str | None:
+def extract_id(stdout: str) -> Optional[str]:
     """Pull the carrier id out of fss_compile.py's output."""
     for line in stdout.splitlines():
         if line.startswith('carrier id:'):
@@ -222,6 +225,25 @@ local config = import '{_ATOMS_DIR}/config.libsonnet';
 }}
 """
 
+def _shape_with_type_id(include_type_id: bool) -> str:
+    type_id = "{ atom: core.TypeId, byte_offset: 0, byte_size: 8 }," if include_type_id else ""
+    return f"""
+local bus  = import '{_ATOMS_DIR}/bus.libsonnet';
+local core = import '{_ATOMS_DIR}/core.libsonnet';
+{{ name: 'test::type_id', atoms: [
+    {type_id}
+    {{ atom: bus.Locator, byte_offset: 8, byte_size: 8 }},
+] }}
+"""
+
+def _shape_with_direction(mutable_by: str) -> str:
+    return f"""
+{{ name: 'test::direction', atoms: [
+    {{ atom: {{ qname: 'test::Field', version: 1, wire: 'uint',
+               mutable_by: '{mutable_by}' }}, byte_offset: 0, byte_size: 4 }},
+] }}
+"""
+
 def _write_tmp_jsonnet(content: str) -> str:
     fd, path = tempfile.mkstemp(suffix='.jsonnet')
     os.close(fd)
@@ -233,8 +255,8 @@ def _write_tmp_jsonnet(content: str) -> str:
 # Test 3 — sub-meta (extension) exclusion rule
 #
 # A TLM shape whose core::Extensions carries a submeta MUST produce the same id
-# as the real TLM shape: the extension chain is excluded from the parent's id,
-# so attaching extensions never changes the carrier id.
+# as the real TLM shape: the hook itself defines the base identity, but its
+# extension chain is excluded from that identity.
 # ---------------------------------------------------------------------------
 
 def test_submeta_exclusion(tlm_id: str):
@@ -259,8 +281,8 @@ def test_submeta_exclusion(tlm_id: str):
 
     if synthetic_id != tlm_id:
         record('test_submeta_exclusion', False,
-               f"expected id={tlm_id!r} (same as TLM), got {synthetic_id!r}; "
-               f"sub-meta exclusion rule not applied")
+               f"expected id={tlm_id!r} (same extension hook as TLM), got "
+               f"{synthetic_id!r}; nested sub-meta exclusion rule not applied")
         return
 
     record('test_submeta_exclusion', True)
@@ -345,6 +367,29 @@ def test_implicit_byte_size_local_ptr():
         return
 
     record('test_implicit_byte_size_local_ptr', True)
+
+def test_derived_byte_size_is_transmitted():
+    """Fixed-width source types may derive a width, but wire metadata always
+    carries byte_size."""
+    tmp = _write_tmp_jsonnet(f"""
+local bus = import '{_ATOMS_DIR}/bus.libsonnet';
+{{ name: 'test::derived_size', atoms: [
+    {{ atom: bus.DmiAllowed, byte_offset: 0 }},
+] }}
+""")
+    try:
+        rc, out, err = run(tmp)
+    finally:
+        os.unlink(tmp)
+    if rc != 0:
+        record('test_derived_byte_size_is_transmitted', False, f"exit {rc}: {err.strip()}")
+        return
+    line = next((line for line in out.splitlines() if 'bus::DmiAllowed' in line), '')
+    if 'size=' not in line or not re.search(r'size=\s*1\b', line):
+        record('test_derived_byte_size_is_transmitted', False,
+               "fixed-width field has no transmitted byte_size=1")
+        return
+    record('test_derived_byte_size_is_transmitted', True)
 
 # ---------------------------------------------------------------------------
 # Test 7 — deferred encoding: bus::Operation at byte_size 1 with an encoding
@@ -462,11 +507,10 @@ def test_emits_id_meta():
 # ---------------------------------------------------------------------------
 # Test 9 — per-atom attributes (serializable / in_hash)
 #
-#  - serializable=False IS identity-defining: it changes the carrier id vs the
-#    same shape without it (it's emitted into the meta, which the id hashes).
+#  - serializable=False remains in live meta and can define the live id.  It is
+#    removed only when a portable flat form is produced.
 #  - in_hash=False is NOT identity-defining: adding such an atom leaves the
-#    carrier id unchanged (transmitted but excluded from the hash) — the
-#    attribute-based generalisation of the sub-meta exclusion rule.
+#    carrier id unchanged (transmitted but excluded from the hash).
 # ---------------------------------------------------------------------------
 
 def _shape_plain() -> str:
@@ -494,7 +538,7 @@ local bus = import '{_ATOMS_DIR}/bus.libsonnet';
 ] }}
 """
 
-def test_attr_serializable_changes_id():
+def test_attr_serializable_is_retained_in_live_meta_and_id():
     a = _write_tmp_jsonnet(_shape_plain())
     b = _write_tmp_jsonnet(_shape_serializable_false())
     try:
@@ -502,11 +546,15 @@ def test_attr_serializable_changes_id():
     finally:
         os.unlink(a); os.unlink(b)
     if rca != 0 or rcb != 0:
-        record('test_attr_serializable_changes_id', False, "compile failed"); return
+        record('test_attr_serializable_is_retained_in_live_meta_and_id', False,
+               "compile failed"); return
     if extract_id(outa) == extract_id(outb):
-        record('test_attr_serializable_changes_id', False,
-               "serializable=False did not change the id (must be identity-defining)"); return
-    record('test_attr_serializable_changes_id', True)
+        record('test_attr_serializable_is_retained_in_live_meta_and_id', False,
+               "serializable=False did not define a distinct live identity"); return
+    if 'bus::Locator' not in outb or 'size=' not in outb:
+        record('test_attr_serializable_is_retained_in_live_meta_and_id', False,
+               "serializable=False atom is absent from live metadata"); return
+    record('test_attr_serializable_is_retained_in_live_meta_and_id', True)
 
 def test_attr_in_hash_excluded():
     base  = _write_tmp_jsonnet(_shape_plain())
@@ -523,6 +571,132 @@ def test_attr_in_hash_excluded():
     record('test_attr_in_hash_excluded', True)
 
 # ---------------------------------------------------------------------------
+# Test 10 — live metadata and identity retain process-local TypeId; flattening
+# drops it and re-hashes to a distinct flat id.  An extension slot defines the
+# base identity, but its nested content does not; direction derives from the
+# atom's mutable_by annotation.
+# ---------------------------------------------------------------------------
+
+def test_type_id_live_and_flat_ids_differ():
+    with_type_id = _write_tmp_jsonnet(_shape_with_type_id(True))
+    without_type_id = _write_tmp_jsonnet(_shape_with_type_id(False))
+    try:
+        rc_a, out_a, err_a = run(with_type_id)
+        rc_b, out_b, err_b = run(without_type_id)
+        flat_result = subprocess.run(
+            [sys.executable, _COMPILE, '--emit-py-flat', 'TEST_TYPE_ID', with_type_id],
+            capture_output=True, text=True,
+        )
+    finally:
+        os.unlink(with_type_id); os.unlink(without_type_id)
+    if rc_a != 0 or rc_b != 0:
+        record('test_type_id_live_and_flat_ids_differ', False,
+               f"compile failed: {err_a.strip() or err_b.strip()}"); return
+    live_id = extract_id(out_a)
+    without_type_id_id = extract_id(out_b)
+    if live_id == without_type_id_id:
+        record('test_type_id_live_and_flat_ids_differ', False,
+               "core::TypeId did not define the live carrier id"); return
+    type_id_lines = [line for line in out_a.splitlines() if 'core::TypeId' in line]
+    if not type_id_lines or not re.search(r'size=\s*8\b', type_id_lines[0]):
+        record('test_type_id_live_and_flat_ids_differ', False,
+               "live TypeId metadata is missing required byte_size=8"); return
+
+    if flat_result.returncode != 0:
+        record('test_type_id_live_and_flat_ids_differ', False,
+               f"flat emit failed: {flat_result.stderr.strip()}"); return
+    live_match = re.search(r'^TEST_TYPE_ID_LIVE_ID = 0x([0-9a-f]{16})$', flat_result.stdout, re.M)
+    flat_match = re.search(r'^TEST_TYPE_ID_FLAT_ID = 0x([0-9a-f]{16})$', flat_result.stdout, re.M)
+    if not live_match or not flat_match:
+        record('test_type_id_live_and_flat_ids_differ', False,
+               "flat emit did not contain live and flat ids"); return
+    if (live_match.group(1) != live_id or live_match.group(1) == flat_match.group(1)
+            or flat_match.group(1) != without_type_id_id):
+        record('test_type_id_live_and_flat_ids_differ', False,
+               "flattening did not drop TypeId and re-hash the identity"); return
+    if 'TEST_TYPE_ID_OFF_core_TypeId' in flat_result.stdout:
+        record('test_type_id_live_and_flat_ids_differ', False,
+               "flat metadata retained core::TypeId"); return
+    record('test_type_id_live_and_flat_ids_differ', True)
+
+def test_extension_slot_identity_and_nested_content_exclusion():
+    absent = _write_tmp_jsonnet(_shape_plain())
+    bare = _write_tmp_jsonnet(f"""
+local bus = import '{_ATOMS_DIR}/bus.libsonnet';
+local core = import '{_ATOMS_DIR}/core.libsonnet';
+{{ name: 'test::extension_base', atoms: [
+    {{ atom: bus.Locator, byte_offset: 0, byte_size: 8 }},
+    {{ atom: core.Extensions }},
+] }}
+""")
+    nested_status = _write_tmp_jsonnet(f"""
+local bus = import '{_ATOMS_DIR}/bus.libsonnet';
+local core = import '{_ATOMS_DIR}/core.libsonnet';
+{{ name: 'test::extension_base', atoms: [
+    {{ atom: bus.Locator, byte_offset: 0, byte_size: 8 }},
+    {{ atom: core.Extensions, submeta: [
+        {{ atom: bus.Status, byte_offset: 8, byte_size: 4 }},
+    ] }},
+] }}
+""")
+    nested_operation = _write_tmp_jsonnet(f"""
+local bus = import '{_ATOMS_DIR}/bus.libsonnet';
+local core = import '{_ATOMS_DIR}/core.libsonnet';
+{{ name: 'test::extension_base', atoms: [
+    {{ atom: bus.Locator, byte_offset: 0, byte_size: 8 }},
+    {{ atom: core.Extensions, submeta: [
+        {{ atom: bus.Operation, byte_offset: 24, byte_size: 1 }},
+    ] }},
+] }}
+""")
+    try:
+        rc_a, out_a, err_a = run(absent)
+        rc_b, out_b, err_b = run(bare)
+        rc_c, out_c, err_c = run(nested_status)
+        rc_d, out_d, err_d = run(nested_operation)
+        if rc_b == 0 and rc_c == 0 and rc_d == 0:
+            bare_cbor = _compiler.compile_shape(bare)[2]
+            status_cbor = _compiler.compile_shape(nested_status)[2]
+            operation_cbor = _compiler.compile_shape(nested_operation)[2]
+    finally:
+        os.unlink(absent); os.unlink(bare)
+        os.unlink(nested_status); os.unlink(nested_operation)
+    if rc_a != 0 or rc_b != 0 or rc_c != 0 or rc_d != 0:
+        record('test_extension_slot_identity_and_nested_content_exclusion', False,
+               f"compile failed: {err_a.strip() or err_b.strip() or err_c.strip() or err_d.strip()}"); return
+    absent_id = extract_id(out_a)
+    bare_id = extract_id(out_b)
+    status_id = extract_id(out_c)
+    operation_id = extract_id(out_d)
+    if absent_id == bare_id:
+        record('test_extension_slot_identity_and_nested_content_exclusion', False,
+               "core::Extensions marker did not define a distinct base identity"); return
+    if bare_id != status_id or bare_id != operation_id:
+        record('test_extension_slot_identity_and_nested_content_exclusion', False,
+               "nested extension content changed the base id"); return
+    if (bare_cbor == status_cbor or bare_cbor == operation_cbor
+            or status_cbor == operation_cbor):
+        record('test_extension_slot_identity_and_nested_content_exclusion', False,
+               "serialized live metadata did not retain distinct nested content"); return
+    record('test_extension_slot_identity_and_nested_content_exclusion', True)
+
+def test_direction_from_target_mutability():
+    target = _write_tmp_jsonnet(_shape_with_direction('target'))
+    initiator = _write_tmp_jsonnet(_shape_with_direction('initiator'))
+    try:
+        rc_t, out_t, err_t = run(target)
+        rc_i, out_i, err_i = run(initiator)
+    finally:
+        os.unlink(target); os.unlink(initiator)
+    if rc_t != 0 or rc_i != 0:
+        record('test_direction_from_target_mutability', False,
+               f"compile failed: {err_t.strip() or err_i.strip()}"); return
+    if 'round-trip:  yes' not in out_t or 'round-trip:  no' not in out_i:
+        record('test_direction_from_target_mutability', False,
+               "round-trip result does not follow mutable_by:'target'"); return
+    record('test_direction_from_target_mutability', True)
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -535,10 +709,14 @@ def main():
     test_core_offset_changes_id(tlm_id)
     test_submeta_is_meta_slot()
     test_implicit_byte_size_local_ptr()
+    test_derived_byte_size_is_transmitted()
     test_encoding_deferral()
     test_emits_id_meta()
-    test_attr_serializable_changes_id()
+    test_attr_serializable_is_retained_in_live_meta_and_id()
     test_attr_in_hash_excluded()
+    test_type_id_live_and_flat_ids_differ()
+    test_extension_slot_identity_and_nested_content_exclusion()
+    test_direction_from_target_mutability()
 
     passed = sum(_results)
     total  = len(_results)

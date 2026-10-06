@@ -32,7 +32,8 @@
  * back over the caller's carrier — exercising the real wire path honestly.
  *
  *   argv[1] = fss_zenoh transport module path.
- *   argv[2] = "fanout" | "fanin".
+ *   argv[2] = "fanout" | "fanin" | "ready-roundtrip" | "ready-pubsub" |
+ *             "overlong-channel".
  */
 #include "fss/transport_abi.h"
 #include "fss/endpoint.h"
@@ -55,9 +56,13 @@
 #define KEY_FANIN    "fss/mp/fanin"
 #define EP_FANOUT    "tcp/127.0.0.1:17795"
 #define EP_FANIN     "tcp/127.0.0.1:17796"
+#define EP_READY_Q   "tcp/127.0.0.1:17797"
+#define EP_READY_P   "tcp/127.0.0.1:17798"
 
 typedef fss_transport_t *(*create_fn_t)(const char *);
 typedef void             (*destroy_fn_t)(fss_transport_t *);
+typedef int (*set_edge_fn_t)(fss_transport_t *, const char *, const char *, int);
+typedef int (*wait_ready_fn_t)(fss_transport_t *, uint32_t);
 
 static void msleep(long ms)
 {
@@ -236,6 +241,13 @@ static int fanin_querier(create_fn_t create, destroy_fn_t destroy, int idx)
     if (t->attach(t->self, ch, &ep, FSS_ROLE_INITIATOR) != FSS_SEND_OK || !ep.send) {
         fprintf(stderr, "[FAIL] q %d attach\n", idx); destroy(t); return 1;
     }
+    /* Re-attaching the same endpoint is a no-op.  In particular, it must keep
+     * the original send context instead of allocating and overwriting it. */
+    void *send_ctx = ep.send_ctx;
+    if (t->attach(t->self, ch, &ep, FSS_ROLE_INITIATOR) != FSS_SEND_OK ||
+        ep.send_ctx != send_ctx) {
+        fprintf(stderr, "[FAIL] q %d duplicate attach\n", idx); destroy(t); return 1;
+    }
 
     /* Discovery is async and the responder may not be up yet — retry the query
      * until we get a well-formed reply (or give up). */
@@ -301,12 +313,63 @@ static int run_fanin(create_fn_t create, destroy_fn_t destroy)
     return 1;
 }
 
+/* Local regression for the remote-ready contract.  The target sink must not
+ * see readiness envelopes: a successful wait with count zero proves both that
+ * the real Zenoh primitive was used and that probes stay out of application
+ * delivery.  Each carrier shape runs in a separate test process.  This keeps
+ * fork before any Zenoh/Tokio runtime is created in that process. */
+static int run_ready_one(create_fn_t create, destroy_fn_t destroy,
+                         set_edge_fn_t set_edge, wait_ready_fn_t wait_ready,
+                         const char *key, const char *endpoint, int pubsub)
+{
+    pid_t kid = fork();
+    if (kid < 0) return 1;
+    if (kid == 0) {
+        char cfg[320]; snprintf(cfg, sizeof(cfg), "connect=%s", endpoint);
+        fss_transport_t *t = create(cfg);
+        if (!t) _exit(1);
+        fss_channel_t *ch = t->channel(t->self, key, pubsub ? 0 : 1, 0, NULL, 0);
+        rx_record rec = {0}; fss_endpoint_t sink = {0};
+        sink.self = &rec; sink.receive = fanout_sink_receive;
+        int ok = ch && set_edge(t, "ready-target", "ready-initiator", FSS_ROLE_TARGET) == FSS_SEND_OK &&
+                 t->attach(t->self, ch, &sink, FSS_ROLE_TARGET) == FSS_SEND_OK;
+        if (ok) msleep(4500);
+        ok = ok && rec.count == 0;
+        destroy(t); _exit(ok ? 0 : 1);
+    }
+    char cfg[320]; snprintf(cfg, sizeof(cfg), "listen=%s", endpoint);
+    fss_transport_t *t = create(cfg);
+    int ok = t != NULL;
+    fss_channel_t *ch = ok ? t->channel(t->self, key, pubsub ? 0 : 1, 1, NULL, 0) : NULL;
+    fss_endpoint_t ep = {0};
+    ok = ok && ch && set_edge(t, "ready-initiator", "ready-target", FSS_ROLE_INITIATOR) == FSS_SEND_OK &&
+         t->attach(t->self, ch, &ep, FSS_ROLE_INITIATOR) == FSS_SEND_OK &&
+         wait_ready(t, 3500) == FSS_SEND_OK;
+    if (t) destroy(t);
+    int status = 0; waitpid(kid, &status, 0);
+    return ok && WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : 1;
+}
+
+/* Channel keys are copied into a fixed transport field.  Reject an oversized
+ * key rather than silently truncating it into a different channel. */
+static int run_overlong_channel(create_fn_t create, destroy_fn_t destroy)
+{
+    char key[257];
+    memset(key, 'x', sizeof(key) - 1);
+    key[sizeof(key) - 1] = '\0';
+    fss_transport_t *t = create(NULL);
+    if (!t) return 1;
+    fss_channel_t *ch = t->channel(t->self, key, 1, 0, NULL, 0);
+    destroy(t);
+    return ch == NULL ? 0 : 1;
+}
+
 /* ══ main ═════════════════════════════════════════════════════════════════ */
 
 int main(int argc, char *argv[])
 {
     if (argc != 3) {
-        fprintf(stderr, "usage: %s <fss_zenoh-module> <fanout|fanin>\n", argv[0]);
+        fprintf(stderr, "usage: %s <fss_zenoh-module> <fanout|fanin|ready-roundtrip|ready-pubsub|overlong-channel>\n", argv[0]);
         return 2;
     }
     const char *module = argv[1];
@@ -314,13 +377,33 @@ int main(int argc, char *argv[])
 
     void *dl = dlopen(module, RTLD_NOW | RTLD_LOCAL);
     if (!dl) { fprintf(stderr, "[FAIL] dlopen: %s\n", dlerror()); return 1; }
+    fss_transport_abi_version_fn_t version =
+        (fss_transport_abi_version_fn_t)dlsym(dl, "fss_transport_abi_version");
+    fss_transport_capabilities_fn_t capabilities =
+        (fss_transport_capabilities_fn_t)dlsym(dl, "fss_transport_capabilities");
+    if (!version || !capabilities || !fss_transport_abi_compatible(version(), capabilities()) ||
+        !(capabilities() & FSS_TRANSPORT_CAP_REMOTE_READY)) {
+        fprintf(stderr, "[FAIL] transport ABI query/capability check\n");
+        dlclose(dl);
+        return 1;
+    }
     create_fn_t  create  = (create_fn_t) dlsym(dl, "fss_transport_create");
     destroy_fn_t destroy = (destroy_fn_t)dlsym(dl, "fss_transport_destroy");
-    if (!create || !destroy) { fprintf(stderr, "[FAIL] dlsym: %s\n", dlerror()); return 1; }
+    set_edge_fn_t set_edge = (set_edge_fn_t)dlsym(dl, "fss_zenoh_set_edge");
+    wait_ready_fn_t wait_ready = (wait_ready_fn_t)dlsym(dl, "fss_zenoh_wait_ready");
+    if (!create || !destroy || !set_edge || !wait_ready) { fprintf(stderr, "[FAIL] dlsym: %s\n", dlerror()); return 1; }
 
     int rc;
     if      (strcmp(mode, "fanout") == 0) rc = run_fanout(create, destroy);
     else if (strcmp(mode, "fanin")  == 0) rc = run_fanin(create, destroy);
+    else if (strcmp(mode, "ready-roundtrip") == 0)
+        rc = run_ready_one(create, destroy, set_edge, wait_ready,
+                           "fss/mp/ready-query", EP_READY_Q, 0);
+    else if (strcmp(mode, "ready-pubsub") == 0)
+        rc = run_ready_one(create, destroy, set_edge, wait_ready,
+                           "fss/mp/ready-pub", EP_READY_P, 1);
+    else if (strcmp(mode, "overlong-channel") == 0)
+        rc = run_overlong_channel(create, destroy);
     else { fprintf(stderr, "unknown mode '%s'\n", mode); rc = 2; }
 
     dlclose(dl);

@@ -6,12 +6,13 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 """
-fss_compile.py — compile an FSS carrier shape to its canonical
-wire-format meta and compute the carrier id.
+fss_compile.py — compile an FSS carrier shape to its canonical live meta and
+compute the carrier id.
 
 Reads a carrier-shape .jsonnet file (e.g. known_carriers/tlm/transaction.jsonnet),
-resolves it via the `jsonnet` tool, builds the wire-format meta as a CBOR
-array per docs/spec/01-carrier.md, applies the sub-meta exclusion rule,
+    resolves it via the `jsonnet` tool, builds the wire-format meta as a CBOR
+    array per docs/spec/01-carrier.md, excludes nested sub-meta content from
+    the base identity,
 and computes the FNV-1a-64 hash to produce the carrier id.
 
 Usage:
@@ -66,7 +67,8 @@ def fnv1a_64(data: bytes) -> int:
 #
 # Three flat-layout encodings are FSS constructs CDDL cannot express; they are
 # carried in the entry's `layout` field rather than `wire`:
-#   sub-meta                    -> no data bytes (a nested meta; excluded from id)
+#   sub-meta                    -> no data bytes (a nested meta; its nested
+#                                  content is excluded from the base id)
 #   fss:local-ptr / -nul        -> 8 bytes (sizeof void* on 64-bit)
 # ---------------------------------------------------------------------------
 _WIRE_SIZED_INT = re.compile(r'^(?:u?int)\s+\.size\s+(\d+)$')
@@ -186,13 +188,13 @@ def resolve_jsonnet(path: str) -> dict:
         sys.exit(2)
 
 # ---------------------------------------------------------------------------
-# Build wire-format meta entries
+# Build live meta entries
 # ---------------------------------------------------------------------------
 
 def build_meta_entry(entry: dict, source_path: str) -> dict:
     """
     Given a carrier-shape atom entry (from the resolved Jsonnet), build the
-    wire-format meta dict.
+    live-meta dict.
 
     A normal entry describes one field in the carrier's single data region:
       qname / version / wire (CDDL type) / byte_offset / byte_size / [layout] / [attrs]
@@ -200,8 +202,9 @@ def build_meta_entry(entry: dict, source_path: str) -> dict:
     A sub-meta entry (layout 'sub-meta', e.g. core::Extensions) is a
     meta-structural slot, NOT a data field: it carries a nested meta (the
     extension chain), not data-region bytes, and so has no wire / byte_offset
-    / byte_size.  Its nested entries (if any) point into the SAME data region
-    and are excluded from the parent meta's id (see build_cbor_meta_for_id).
+    / byte_size.  Its nested entries (if any) point into the SAME data region.
+    The slot itself defines the base identity, but its nested content does not
+    (see build_cbor_meta_for_id).
     """
     atom    = entry['atom']
     qname   = atom['qname']
@@ -215,7 +218,8 @@ def build_meta_entry(entry: dict, source_path: str) -> dict:
     if layout == 'sub-meta':
         meta = {'qname': qname, 'version': version, 'layout': 'sub-meta'}
         if 'submeta' in entry:
-            meta['submeta'] = [build_meta_entry(e, source_path) for e in entry['submeta']]
+            meta['submeta'] = [m for e in entry['submeta']
+                               if (m := build_meta_entry(e, source_path)) is not None]
         return meta
 
     # Normal data-region field.
@@ -269,17 +273,13 @@ def build_meta_entry(entry: dict, source_path: str) -> dict:
     if 'attrs' in entry:
         meta['attrs'] = entry['attrs']
 
-    # Per-atom attributes.  Defaults: serializable=True, in_hash=True — emitted
-    # ONLY when opted OUT, so every existing (default) atom keeps its meta and
-    # id byte-for-byte.  A composition entry overrides the atom's own default.
-    #   serializable=False → a wire transport DROPS this atom when it serialises
-    #                        (then re-hashes the reduced meta → the flat id);
-    #                        e.g. core::TypeId, a vtable / native-handle slot.
-    #                        It still counts toward the id (it is the live form's
-    #                        identity) unless also in_hash=False.
+    # Per-atom attributes.  Defaults: serializable=True, in_hash=True.  The
+    # live meta retains serializable:false atoms: they can define the identity
+    # and layout of a live carrier (for example core::TypeId).  Flattening drops
+    # them when it produces portable wire meta.  A composition entry overrides
+    # the atom's own default.
     #   in_hash=False      → excluded from the carrier-id hash: transmitted but
-    #                        not identity-defining; e.g. a TLM extension whose
-    #                        presence must not change the carrier id.
+    #                        not identity-defining.
     serializable = entry.get('serializable', atom.get('serializable', True))
     in_hash      = entry.get('in_hash',      atom.get('in_hash',      True))
     if not serializable:
@@ -302,55 +302,47 @@ def build_meta_entry(entry: dict, source_path: str) -> dict:
 # ---------------------------------------------------------------------------
 
 def build_cbor_meta(meta_entries: list) -> bytes:
-    """Encode the wire-format meta as a canonical CBOR array."""
+    """Encode the live meta as a canonical CBOR array."""
     return cbor_encode(meta_entries)
 
 def build_cbor_meta_for_id(meta_entries: list) -> bytes:
     """
-    Encode the meta for id computation: for any sub-meta entry (layout
-    'sub-meta', e.g. core::Extensions), drop its nested `submeta` content.
-    The extension chain does not contribute to the parent's id, so adding or
-    removing extensions at runtime leaves the carrier id unchanged.  The bare
-    sub-meta marker still contributes (an extensible protocol differs from a
-    sealed one).  See docs/spec/01-carrier.md §Identity.
+    Encode the meta for id computation.  A sub-meta slot contributes to the
+    base carrier id, but its nested extension content does not.  Therefore a
+    carrier with an extension hook differs from one without it, while changing
+    the hook's nested extension chain leaves the base id unchanged.
     """
     return cbor_encode(meta_id_entries(meta_entries))
 
 def meta_id_entries(meta_entries: list) -> list:
-    """The entry list that defines the carrier id: drop in_hash=False entries
-    (transmitted but not identity-defining), and drop sub-meta `submeta` content
-    (the extension chain doesn't define identity).  The surviving entries are
-    what gets hashed — and what a runtime that re-derives a related id (e.g. the
-    live form = these entries + a core::TypeId atom) starts from."""
+    """The entry list that defines the carrier id.
+
+    Drop in_hash=False entries.  Retain each sub-meta slot as its base metadata
+    and remove only its nested content: the extension hook is identity-defining,
+    but its extension chain is not.
+    """
     out = []
     for entry in meta_entries:
         if entry.get('in_hash') is False:
             continue
-        if entry.get('layout') == 'sub-meta' and 'submeta' in entry:
-            entry = {k: v for k, v in entry.items() if k != 'submeta'}
-        out.append(entry)
+        if entry.get('layout') == 'sub-meta':
+            out.append({key: value for key, value in entry.items()
+                        if key != 'submeta'})
+        else:
+            out.append(entry)
     return out
 
 # ---------------------------------------------------------------------------
-# The flat (wire) form of a carrier (docs/spec/02-encodings.md §core::TypeId).
-#
-# A live carrier's meta bears a core::TypeId atom (non_serializable, in_hash).
-# A wire transport DROPS it and re-hashes; the result is a DISTINCT flat
-# carrier with its own id.  This is performed at RUNTIME by the transport
-# (fss_meta_flatten in fss/c/meta.h); the helper here is the reference
-# definition the c_meta_hash equality test checks the runtime against.
+# The compiler produces live meta.  Flattening produces portable wire meta by
+# removing process-local entries and recalculating its identity.
 # ---------------------------------------------------------------------------
 
 def flat_meta_entries(meta_entries: list) -> list:
-    """The entries a wire transport KEEPS when it flattens: every entry whose
-    serializable is not False (i.e. drop core::TypeId and friends), VERBATIM —
-    offsets unchanged.  This is exactly what fss_meta_flatten() emits, so the
-    bytes (and their hash) match the runtime flat carrier."""
+    """Portable wire entries: every serializable live entry, verbatim."""
     return [e for e in meta_entries if e.get('serializable') is not False]
 
 def flat_id(meta_entries: list) -> int:
-    """The flat carrier id: the id-meta with every serializable:false atom
-    (e.g. core::TypeId) dropped, hashed.  Equals fss_meta_flatten()'s id."""
+    """Portable wire id after serializable:false entries are dropped."""
     flat = [e for e in meta_id_entries(meta_entries) if e.get('serializable') is not False]
     return fnv1a_64(cbor_encode(flat))
 
@@ -366,16 +358,22 @@ def is_round_trip(atoms_list: list) -> bool:
     dropped from the wire-format meta (build_meta_entry), so it is not on
     meta_entries.  Invariant under flatten (no target-mutable atom is
     serializable:false), so the live and flat forms agree."""
-    return any(e.get('atom', {}).get('mutable_by') == 'target' for e in atoms_list)
+    def target_writes(entry):
+        if entry.get('atom', {}).get('mutable_by') == 'target':
+            return True
+        return any(target_writes(child) for child in entry.get('submeta', []))
+
+    return any(target_writes(entry) for entry in atoms_list)
 
 def compile_shape(shape_path: str):
-    """Resolve a shape file and return its name, wire-format meta entries,
-    canonical CBOR meta bytes, carrier id, and round-trip flag."""
+    """Resolve a shape file and return its name, live meta entries, canonical
+    CBOR meta bytes, carrier id, and round-trip flag."""
     shape = resolve_jsonnet(shape_path)
     carrier_name = shape.get('name', '<unnamed>')
     atoms_list   = shape.get('atoms', [])
 
-    meta_entries = [build_meta_entry(entry, shape_path) for entry in atoms_list]
+    meta_entries = [m for entry in atoms_list
+                    if (m := build_meta_entry(entry, shape_path)) is not None]
     cbor_bytes   = build_cbor_meta(meta_entries)
     carrier_id   = fnv1a_64(build_cbor_meta_for_id(meta_entries))
     round_trip   = is_round_trip(atoms_list)
@@ -393,11 +391,9 @@ def emit_c_header(carrier_name: str, cbor_bytes: bytes, id_cbor_bytes: bytes,
     """Return C source defining:
        <PREFIX>_ID            the carrier id,
        <PREFIX>_ROUND_TRIP    1 iff the protocol is round-trip (derived),
-       <PREFIX>_META[]/_LEN   the full canonical meta (for transmission),
-       <PREFIX>_ID_META[]/_LEN  the exact canonical bytes hashed to get _ID.
-    _ID_META is what a runtime starts from to derive a related id without re-
-    encoding the whole meta — e.g. the live id = hash(_ID_META entries ++ a
-    core::TypeId atom).  It equals _META when no entry is excluded from the id."""
+        <PREFIX>_META[]/_LEN   the full canonical live meta,
+        <PREFIX>_ID_META[]/_LEN  the exact canonical bytes hashed to get _ID.
+     _ID_META excludes non-identity metadata such as nested extension content."""
     guard = f"FSS_GEN_{prefix}_H"
     def dump(bs):
         rows = []
@@ -424,9 +420,8 @@ def emit_c_header(carrier_name: str, cbor_bytes: bytes, id_cbor_bytes: bytes,
         f"{dump(cbor_bytes)}\n"
         f"}};\n"
         f"static const size_t {prefix}_META_LEN = sizeof({prefix}_META);\n\n"
-        f"/* The exact canonical CBOR hashed to produce {prefix}_ID.  Runtimes that\n"
-        f" * derive a related id (e.g. the live form: these entries + a core::TypeId\n"
-        f" * atom) start from these bytes.  See fss/c/meta_hash.h. */\n"
+        f"/* The exact canonical CBOR hashed to produce {prefix}_ID.  It excludes\n"
+        f" * transmitted metadata that does not define base identity. */\n"
         f"static const uint8_t {prefix}_ID_META[] = {{\n"
         f"{dump(id_cbor_bytes)}\n"
         f"}};\n"
@@ -440,7 +435,8 @@ def emit_c_header(carrier_name: str, cbor_bytes: bytes, id_cbor_bytes: bytes,
 # parser.  A Rust initiator attaches <PREFIX>_FLAT_ID + <PREFIX>_FLAT_META to its
 # carriers; a Rust consumer gates on <PREFIX>_FLAT_ID and reads fields at the
 # generated <PREFIX>_OFF_* offsets (the flat layout == the live layout minus the
-# dropped serializable:false atoms — see fss_meta_flatten).
+# dropped serializable:false atoms — see fss_meta_flatten).  Consequently, the
+# live and flat ids can differ.
 # ---------------------------------------------------------------------------
 
 def emit_rust_flat(carrier_name: str, meta_entries: list, prefix: str) -> str:
@@ -448,8 +444,8 @@ def emit_rust_flat(carrier_name: str, meta_entries: list, prefix: str) -> str:
     and a byte-offset constant per field (qname `a::b` → `<PREFIX>_OFF_a_b`)."""
     flat_entries = flat_meta_entries(meta_entries)
     flat_bytes   = cbor_encode(flat_entries)
-    fid          = fnv1a_64(flat_bytes)   # exactly what fss_meta_flatten() hashes
-    live_id      = fnv1a_64(build_cbor_meta_for_id(meta_entries))  # live form (with TypeId)
+    fid          = flat_id(meta_entries)
+    live_id      = fnv1a_64(build_cbor_meta_for_id(meta_entries))
 
     def dump(bs):
         rows = []
@@ -469,17 +465,13 @@ def emit_rust_flat(carrier_name: str, meta_entries: list, prefix: str) -> str:
     return (
         f"// Generated by tools/fss_compile.py — flat (wire) form of {carrier_name!r}.\n"
         f"// DO NOT EDIT — regenerate via the build.  The flat carrier drops the\n"
-        f"// serializable:false atoms (e.g. core::TypeId) and keeps the rest VERBATIM\n"
-        f"// (offsets unchanged); a wire transport derives this at runtime via\n"
-        f"// fss_meta_flatten.  These constants let a non-C++ artefact author and\n"
+        f"// process-local atoms (e.g. core::TypeId) and keeps the rest VERBATIM\n"
+        f"// (offsets unchanged).  These constants let a non-C++ artefact author and\n"
         f"// consume it directly.  Include within a module, e.g.\n"
         f"//   #[allow(dead_code)] mod {prefix.lower()}_flat {{ include!(concat!(env!(\"...\"))); }}\n"
         f"//\n"
-        f"// The LIVE id identifies the in-proc carrier (data_ptr is a live object,\n"
-        f"// e.g. a C++ tlm_generic_payload).  A non-C++ consumer ACCEPTS it too —\n"
-        f"// it just can't take the producer's native fast path (the core::TypeId\n"
-        f"// value won't match its runtime), so it reads fields at the SAME offsets\n"
-        f"// below (the flat form only drops core::TypeId; data offsets are identical).\n\n"
+        f"// Process-local atoms such as TypeId are absent from FLAT_META.  If one\n"
+        f"// contributes to live identity, LIVE_ID and FLAT_ID differ.\n\n"
         f"pub const {prefix}_LIVE_ID: u64 = 0x{live_id:016x};\n"
         f"pub const {prefix}_FLAT_ID: u64 = 0x{fid:016x};\n\n"
         f"pub const {prefix}_FLAT_META: &[u8] = &[\n"
@@ -499,8 +491,8 @@ def emit_py_flat(carrier_name: str, meta_entries: list, prefix: str) -> str:
     and a byte-offset constant per field (qname `a::b` → `<PREFIX>_OFF_a_b`)."""
     flat_entries = flat_meta_entries(meta_entries)
     flat_bytes   = cbor_encode(flat_entries)
-    fid          = fnv1a_64(flat_bytes)   # exactly what fss_meta_flatten() hashes
-    live_id      = fnv1a_64(build_cbor_meta_for_id(meta_entries))  # live form (with TypeId)
+    fid          = flat_id(meta_entries)
+    live_id      = fnv1a_64(build_cbor_meta_for_id(meta_entries))
 
     offs = []
     for e in flat_entries:
@@ -513,15 +505,12 @@ def emit_py_flat(carrier_name: str, meta_entries: list, prefix: str) -> str:
     return (
         f"# Generated by tools/fss_compile.py — flat (wire) form of {carrier_name!r}.\n"
         f"# DO NOT EDIT — regenerate via the build.  The flat carrier drops the\n"
-        f"# serializable:false atoms (e.g. core::TypeId) and keeps the rest VERBATIM\n"
-        f"# (offsets unchanged); a wire transport derives this at runtime via\n"
-        f"# fss_meta_flatten.  These constants let a Python-loader artefact author\n"
+        f"# process-local atoms (e.g. core::TypeId) and keeps the rest VERBATIM\n"
+        f"# (offsets unchanged).  These constants let a Python-loader artefact author\n"
         f"# and consume it directly.\n"
         f"#\n"
-        f"# The LIVE id identifies the in-proc carrier (data_ptr is a live object).\n"
-        f"# A non-C++ consumer ACCEPTS it too — it just can't take the producer's\n"
-        f"# native fast path, so it reads fields at the SAME offsets below (the flat\n"
-        f"# form only drops core::TypeId; data offsets are identical).\n\n"
+        f"# Process-local atoms such as TypeId are absent from FLAT_META.  If one\n"
+        f"# contributes to live identity, LIVE_ID and FLAT_ID differ.\n\n"
         f"{prefix}_LIVE_ID = 0x{live_id:016x}\n"
         f"{prefix}_FLAT_ID = 0x{fid:016x}\n\n"
         f"{prefix}_FLAT_META = bytes.fromhex(\n"

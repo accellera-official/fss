@@ -1,25 +1,30 @@
 # control/ — topology-control protocol
 
-The instruction an orchestrator sends an agent to realise a topology:
-construct a node, serve or attach a channel, bind an in-process edge,
-arm, stop, done.  This is the control language of the reference runtime
-(`reference/runtime/`), carried as a standard FSS carrier.
+The control carriers let the reference orchestrator realise a topology:
+construct a node, create or attach data channels, direct-wire local in-process
+edges, arm, stop, and finish.  They are carried as ordinary FSS carriers by the
+reference runtime (`reference/runtime/`).
 
-`control::instr` is an ordinary described carrier, chosen and consumed
-like the others.  What sets the protocol apart is its **role**: every
-other carrier is *carried by* the fabric, whereas this one is *used by*
-it, to wire itself into being.  A topology transport must understand
-`control::instr` to function, which makes it foundational.  The
-instruction *vocabulary* (`control::OpCode`) is standard; which
-instructions a runtime issues, and in what order (the *plan*), is that
-runtime's own non-normative affair.
+`control::plan` is the active bootstrap carrier.  An agent sends an empty
+round-trip request; the orchestrator returns its complete JSON plan in the
+`PlanJson` field.  The JSON step vocabulary and step order are reference-runtime
+details, not a topology standard.  `control::instr` remains the individual-step
+carrier used by the reference control implementation, including lifecycle
+traffic and direct in-process control calls.
+
+These carriers are foundational by role: most carriers are carried *by* the
+fabric, while control helps create and configure that fabric.  They remain
+ordinary described carriers.
 
 ## Canonical definition
 
-The canonical protocol definition is [`instr.jsonnet`](instr.jsonnet).
-The runtime C spelling of the instruction (the flat `fss_ctrl_instr`
-struct, byte-compatible with the v0.1 inline composition) lives in
-[`reference/runtime/control-protocol/`](../../runtime/control-protocol/).
+The canonical definitions are [`plan.jsonnet`](plan.jsonnet) and
+[`instr.jsonnet`](instr.jsonnet).  The runtime C spelling of an individual
+instruction (`fss_ctrl_instr`) lives in
+[`reference/runtime/control-protocol/`](../../reference/runtime/control-protocol/).
+
+`control::plan` has `PlanJson` (3072 bytes), `Status`, and
+`core::Extensions`.  `control::instr` has the composition below.
 
 ## Atom composition
 
@@ -50,34 +55,28 @@ composition, with the sub-meta exclusion rule applied
 
 ```mermaid
 sequenceDiagram
-    participant Orchestrator as Initiator (orchestrator)
-    participant Agent as Target (agent)
+    participant Agent as Initiator (agent)
+    participant Orchestrator as Target (orchestrator)
 
-    Note over Orchestrator: build carrier:<br/>OpCode, Flags, Roundtrip,<br/>Node / Locator / PeerEp;<br/>Status undefined
-    Orchestrator->>Agent: send carrier
-    Note over Agent: interpret op against agent state<br/>(construct / server / client /<br/>bind / arm / stop / done);<br/>write Status
-    Agent->>Orchestrator: same carrier (mutated)
-    Note over Orchestrator: read Status
+    Agent->>Orchestrator: empty control::plan request
+    Note over Orchestrator: write JSON steps into PlanJson;<br/>write Status
+    Orchestrator->>Agent: same carrier (mutated)
+    Note over Agent: parse and run the complete plan
 ```
 
-Single round-trip; `control::Status` is written on the return path.
+Bootstrap is one round-trip; `control::Status` is written on the return path.
+The `control::instr` request/response shape uses the same status rule.
 
 ## Status
 
-- Atom composition: defined.
-- Jsonnet composition: present (this directory).
-- Runtime C spelling: [`reference/runtime/control-protocol/`](../../runtime/control-protocol/)
-  (`fss_ctrl_instr`, byte-compatible with this composition).
+- `control::plan` and `control::instr` compositions: present in this directory.
+- Runtime C spelling: [`reference/runtime/control-protocol/`](../../reference/runtime/control-protocol/)
+  (`fss_ctrl_instr`, byte-compatible with `control::instr`).
 
 ## Design-pending
 
-- **Per-endpoint selection & registration refusal** — the transport is now
-  named per data edge (`control::Transport`, resolved to a plugin and loaded
-  lazily by the agent), so selection is per-edge rather than a coarse
-  shm-vs-zenoh bit.  What remains is richer per-*interface* binding (one node's
-  endpoints split across transports) and a transport's right to *refuse* to
-  carry an endpoint; see the paper's *Open problem: transport selection*.
-- **Locator grammar** — `control::Locator` carries a transport-defined
-  string (e.g. `"create-rr:<name>"`).  Promoting the structural
-  selectors to standard atoms, with a free-form transport-defined tail,
-  is future work.
+- **Topology schema** — `PlanJson` is a bounded, reference-specific JSON
+  encoding.  A portable, ratified topology schema is deferred.
+- **Transport selection** — the reference selects a named plugin per cross
+  edge.  Richer per-interface policy and transport admission/refusal are
+  deferred.

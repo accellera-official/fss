@@ -32,9 +32,91 @@
 #include "fss/c/meta.h"                       /* fss_meta_find (PlanJson/Status offsets) */
 
 #include <stdint.h>
+#include <stdatomic.h>
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <time.h>
+#include <dlfcn.h>
+#include <limits.h>
+
+/* Private launcher barrier records.  They never cross an FSS transport ABI. */
+#define FSS_BARRIER_MAGIC 0x46534252u
+enum { FSS_BARRIER_ATTACHED = 1, FSS_BARRIER_READY = 2, FSS_BARRIER_NACK = 3,
+       FSS_BARRIER_RELEASE = 4, FSS_BARRIER_STOP = 5, FSS_BARRIER_PROBE = 6,
+       FSS_BARRIER_TRANSPORT_READY = 7 };
+typedef struct { uint64_t nonce; uint32_t magic; uint32_t state; } fss_barrier_record;
+
+static int barrier_write(int fd, uint64_t nonce, uint32_t state)
+{
+    fss_barrier_record r = { nonce, FSS_BARRIER_MAGIC, state };
+    size_t put = 0;
+    if (fd < 0) return 0;
+    while (put < sizeof(r)) {
+        ssize_t n = write(fd, (const char *)&r + put, sizeof(r) - put);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return 1;
+        put += (size_t)n;
+    }
+    return 0;
+}
+
+static int barrier_read_state(int fd, uint64_t nonce, uint32_t state)
+{
+    fss_barrier_record r; size_t got = 0;
+    if (fd < 0) return 0;
+    while (got < sizeof(r)) {
+        ssize_t n = read(fd, (char *)&r + got, sizeof(r) - got);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return 1;
+        got += (size_t)n;
+    }
+    return r.magic != FSS_BARRIER_MAGIC || r.nonce != nonce || r.state != state;
+}
+
+/* After READY the same private parent->child pipe carries STOP.  It is not a
+ * lifecycle transport: polling it lets a counting agent leave its wait without
+ * waiting for a transport reader or a control send. */
+static int barrier_poll_stop(int fd, uint64_t nonce, int timeout_ms)
+{
+    fss_barrier_record r;
+    struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+    int pr;
+    ssize_t n;
+
+    if (fd < 0) return 0;
+    do { pr = poll(&pfd, 1, timeout_ms); } while (pr < 0 && errno == EINTR);
+    if (pr <= 0) return pr < 0 ? -1 : 0;
+    if (pfd.revents & (POLLERR | POLLNVAL)) return -1;
+    if (!(pfd.revents & (POLLIN | POLLHUP))) return 0;
+    do { n = read(fd, &r, sizeof(r)); } while (n < 0 && errno == EINTR);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
+    if (n != (ssize_t)sizeof(r) || r.magic != FSS_BARRIER_MAGIC ||
+        r.nonce != nonce || r.state != FSS_BARRIER_STOP) return -1;
+    return 1;
+}
+
+static int64_t agent_monotonic_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return -1;
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* Startup has no control transport that is safe to rely on yet.  Report every
+ * failure through the private barrier, then close both ends so the launcher
+ * cannot wait for a state that this agent will never reach. */
+static void barrier_nack_and_close(int status_fd, int release_fd, uint64_t nonce)
+{
+    (void)barrier_write(status_fd, nonce, FSS_BARRIER_NACK);
+    if (status_fd >= 0) close(status_fd);
+    if (release_fd >= 0) close(release_fd);
+}
 
 fss_node_t *fss_reg_find(fss_reg_entry *reg, int n, const char *name)
 {
@@ -50,7 +132,20 @@ fss_node_t *fss_reg_find(fss_reg_entry *reg, int n, const char *name)
 #define MAX_CH 8
 #define MAX_XPORTS 8
 #define MAX_FANOUT 8   /* peers a single one-way source endpoint can fan out to */
-typedef struct { char name[32]; fss_chan_lib lib; int loaded; } fss_xport;
+/* These are optional Zenoh plugin extensions.  They are deliberately kept out
+ * of the transport vtable: old and non-Zenoh transports retain the ABI. */
+typedef int (*fss_zenoh_set_edge_fn)(fss_transport_t *, const char *, const char *, int);
+typedef int (*fss_zenoh_wait_ready_fn)(fss_transport_t *, uint32_t);
+#ifndef FSS_TRANSPORT_CAP_REMOTE_READY
+#define FSS_TRANSPORT_CAP_REMOTE_READY UINT64_C(8)
+#endif
+typedef struct {
+    char name[32]; fss_chan_lib lib; int loaded;
+    fss_zenoh_set_edge_fn set_edge;
+    fss_zenoh_wait_ready_fn wait_ready;
+    int remote_ready;
+} fss_xport;
+typedef struct { fss_transport_t *transport; fss_zenoh_wait_ready_fn wait_ready; } fss_ready_check;
 
 /* A data-plane FAN-OUT record: one local SOURCE endpoint feeding N peer sends
  * (the agent-core analogue of inproc.cpp's inproc_fanout).  The 1st peer on a
@@ -71,7 +166,6 @@ struct fss_agent {
     const char      *xport_dir;           /* dir to resolve libfss_<name>.<ext> data plugins in */
     const char      *model_dir;           /* dir to resolve lib<name>.<ext> MODEL plugins in (by name) */
     fss_xport        xports[MAX_XPORTS]; int nxport;  /* lazily-loaded data-edge transport plugins */
-    int              zen_settled;         /* one-shot 1s settle before the first zenoh client bind */
     const char      *zrole, *zrv;         /* this process's zenoh rendezvous role + endpoint */
     fss_transport_t *ctl;                 /* TOPOLOGY control channel (remote only; NULL when in-proc) */
     fss_chan_lib    *ctl_lib;             /* the control transport's lib (a registry entry; NULL when in-proc) */
@@ -82,6 +176,7 @@ struct fss_agent {
     fss_reg_entry    reg[FSS_MAX_NODES]; int nreg;
     fss_transport_t *inbound[MAX_CH];  fss_chan_lib *in_lib[MAX_CH];  int n_inbound;   /* servers: destroy BEFORE close(node) */
     fss_transport_t *outbound[MAX_CH]; fss_chan_lib *out_lib[MAX_CH]; int n_outbound;  /* clients: destroy AFTER close(node) */
+    fss_ready_check  ready_checks[MAX_CH * 2]; int n_ready_checks;
     fss_counting_ctx cs[MAX_CH];          /* frame-count oracles (one per counted data sink) */
     fss_endpoint_t   count_sink[MAX_CH];  /* persistent sink endpoints wrapping each counted data ep */
     int              n_counted;           /* number of FLAG_COUNT sinks in THIS agent (fan-out: >1) */
@@ -89,9 +184,13 @@ struct fss_agent {
     volatile int     count;               /* total frames across ALL counted sinks in this agent */
     volatile int     counting;            /* set once a FLAG_COUNT sink is installed: this agent hosts dev */
     volatile int     done;
-    volatile int     stop;                /* OP_STOP arrived (non-counting agent teardown trigger) */
+    _Atomic int      stop;                /* OP_STOP arrived (non-counting agent teardown trigger) */
+    int              barrier_fd;          /* private post-READY STOP pipe; -1 when standalone */
+    uint64_t         barrier_nonce;
     char             cfg_json[64];        /* run config; each process configures its own nodes LOCALLY */
 };
+
+static void agent_teardown(struct fss_agent *A);
 
 /* Resolve a data-edge transport by NAME (control::Transport), loading its plugin
  * lazily on first use.  The plugin file is libfss_<name>.<ext> in the agent's
@@ -107,8 +206,36 @@ static fss_chan_lib *agent_transport(struct fss_agent *A, const char *name)
     fss_xport *x = &A->xports[A->nxport];
     snprintf(x->name, sizeof(x->name), "%s", name);
     if (fss_load_channel_named(A->xport_dir, name, &x->lib)) return NULL;
+    if (!strcmp(name, "zenoh")) {
+        fss_transport_capabilities_fn_t caps =
+            (fss_transport_capabilities_fn_t)dlsym(x->lib.dl, "fss_transport_capabilities");
+        x->set_edge = (fss_zenoh_set_edge_fn)dlsym(x->lib.dl, "fss_zenoh_set_edge");
+        x->wait_ready = (fss_zenoh_wait_ready_fn)dlsym(x->lib.dl, "fss_zenoh_wait_ready");
+        x->remote_ready = caps && ((caps() & FSS_TRANSPORT_CAP_REMOTE_READY) != 0);
+    }
     x->loaded = 1; A->nxport++;
     return &x->lib;
+}
+
+static fss_xport *agent_xport_for(struct fss_agent *A, fss_chan_lib *lib)
+{
+    for (int i = 0; i < A->nxport; i++) if (&A->xports[i].lib == lib) return &A->xports[i];
+    return NULL;
+}
+
+static int agent_set_zenoh_edge(struct fss_agent *A, fss_chan_lib *lib, fss_transport_t *t,
+                                const char *local, const char *peer, fss_role role)
+{
+    fss_xport *x = agent_xport_for(A, lib);
+    if (!x || !x->remote_ready) return 0;
+    if (!x->set_edge || !x->wait_ready || !local || !local[0] || !peer || !peer[0]) return 1;
+    if (x->set_edge(t, local, peer, (int)role) != FSS_SEND_OK) return 1;
+    /* Targets publish their token during attach.  Only initiators wait for the
+     * peer's token, so do not turn a valid target into a failing check. */
+    if (role != FSS_ROLE_INITIATOR) return 0;
+    if (A->n_ready_checks >= (int)(sizeof(A->ready_checks) / sizeof(A->ready_checks[0]))) return 1;
+    A->ready_checks[A->n_ready_checks++] = (fss_ready_check){ t, x->wait_ready };
+    return 0;
 }
 
 /* Does a "node/ep" locator name the standard fss/config control port?  A config
@@ -156,27 +283,30 @@ static int agent_fanout_send(void *ctx, fss_carrier_t *c)
  * 3rd+: append to the record.  `prev_*` is the wiring present on src BEFORE this
  * edge (NULL if none) — an OP_CLIENT attach overwrites src->send, so the caller
  * captures it before attach and passes it here. */
-static void agent_fanout_add(struct fss_agent *A, fss_endpoint_t *src,
-                             fss_carrier_fn prev_send, void *prev_ctx,
-                             fss_carrier_fn new_send, void *new_ctx)
+static int agent_fanout_add(struct fss_agent *A, fss_endpoint_t *src,
+                            fss_carrier_fn prev_send, void *prev_ctx,
+                            fss_carrier_fn new_send, void *new_ctx)
 {
     for (int i = 0; i < A->n_fanout; i++) {   /* already fanning out on this source? append */
-        if (A->fanout[i].src == src && A->fanout[i].n < MAX_FANOUT) {
+        if (A->fanout[i].src == src) {
             fss_fanout *f = &A->fanout[i];
+            if (f->n >= MAX_FANOUT) return 1;
             f->peer_send[f->n] = new_send; f->peer_ctx[f->n] = new_ctx; f->n++;
             src->send = agent_fanout_send; src->send_ctx = f;
-            return;
+            return 0;
         }
     }
-    if (prev_send && A->n_fanout < MAX_CH) {   /* 2nd peer on this source: start fanning out */
+    if (prev_send) {   /* 2nd peer on this source: start fanning out */
+        if (A->n_fanout >= MAX_CH) return 1;
         fss_fanout *f = &A->fanout[A->n_fanout++];
         f->src = src; f->n = 0;
         f->peer_send[f->n] = prev_send; f->peer_ctx[f->n] = prev_ctx; f->n++;
         f->peer_send[f->n] = new_send;  f->peer_ctx[f->n]  = new_ctx;  f->n++;
         src->send = agent_fanout_send; src->send_ctx = f;
-        return;
+        return 0;
     }
     src->send = new_send; src->send_ctx = new_ctx;   /* 1st peer: identity fast path */
+    return 0;
 }
 
 /* Interpret ONE control instruction against the agent's state.  Each op mutates
@@ -205,7 +335,12 @@ static int agent_do_instr(struct fss_agent *A, fss_ctrl_instr *in)
         int zenoh = !strcmp(in->transport, "zenoh");
         if (!lib) { in->status = 4; break; }
         fss_endpoint_t *ep = agent_resolve(A, in->arg0);
-        if (!ep || A->n_inbound >= MAX_CH) { in->status = 1; break; }
+        if (!ep || A->n_inbound >= MAX_CH ||
+            ((in->flags & FSS_CFLAG_COUNT) && A->n_counted >= MAX_CH)) {
+            in->status = 1; break;
+        }
+        fss_carrier_fn old_receive = ep->receive;
+        void *old_self = ep->self;
         /* Config fan-in TARGET: init serves the run config to the pullers over this
          * round-trip channel.  Install the RESPONDER on init's fss/config sink
          * (self = cfg_json) so the channel's reader thread answers each puller's GET
@@ -219,17 +354,27 @@ static int agent_do_instr(struct fss_agent *A, fss_ctrl_instr *in)
         char cfg[256];
         fss_chan_session_cfg(zenoh, A->zrole, A->zrv, cfg, sizeof(cfg));
         fss_transport_t *t = fss_chan_create_retry(lib, cfg);
-        if (!t) { in->status = 2; break; }
+        if (!t) { ep->receive = old_receive; ep->self = old_self; in->status = 2; break; }
+        if (zenoh && agent_set_zenoh_edge(A, lib, t, in->arg0, in->arg2, FSS_ROLE_TARGET)) {
+            ep->receive = old_receive; ep->self = old_self; lib->destroy(t); in->status = 2; break;
+        }
         fss_channel_t *ch = fss_chan_open_retry(t, in->arg1, in->roundtrip, 0 /*attach: orchestrator provisioned it (R11)*/);
-        if (!ch) { in->status = 2; break; }
-        if ((in->flags & FSS_CFLAG_COUNT) && A->n_counted < MAX_CH) {   /* wrap the data sink with the frame oracle */
-            int ix = A->n_counted++;
+        if (!ch) { ep->receive = old_receive; ep->self = old_self; lib->destroy(t); in->status = 2; break; }
+        if (in->flags & FSS_CFLAG_COUNT) {   /* wrap the data sink with the frame oracle */
+            int ix = A->n_counted;
             A->cs[ix].inner = ep; A->cs[ix].count = (int *)&A->count;
             A->count_sink[ix].self = &A->cs[ix]; A->count_sink[ix].receive = fss_counting_receive;
-            t->attach(t->self, ch, &A->count_sink[ix], FSS_ROLE_TARGET);
+            if (t->attach(t->self, ch, &A->count_sink[ix], FSS_ROLE_TARGET) != FSS_SEND_OK) {
+                ep->receive = old_receive; ep->self = old_self;
+                lib->destroy(t); in->status = 3; break;
+            }
+            A->n_counted++;
             A->counting = 1;
         } else {
-            t->attach(t->self, ch, ep, FSS_ROLE_TARGET);
+            if (t->attach(t->self, ch, ep, FSS_ROLE_TARGET) != FSS_SEND_OK) {
+                ep->receive = old_receive; ep->self = old_self;
+                lib->destroy(t); in->status = 3; break;
+            }
         }
         A->in_lib[A->n_inbound] = lib;
         A->inbound[A->n_inbound++] = t;
@@ -247,17 +392,26 @@ static int agent_do_instr(struct fss_agent *A, fss_ctrl_instr *in)
         fss_chan_session_cfg(zenoh, A->zrole, A->zrv, cfg, sizeof(cfg));
         fss_transport_t *t = fss_chan_create_retry(lib, cfg);
         if (!t) { in->status = 2; break; }
-        if (zenoh && !A->zen_settled) { fss_msleep(1000); A->zen_settled = 1; }   /* let the session rendezvous */
+        if (zenoh && agent_set_zenoh_edge(A, lib, t, in->arg0, in->arg2, FSS_ROLE_INITIATOR)) {
+            lib->destroy(t); in->status = 2; break;
+        }
         fss_channel_t *ch = fss_chan_open_retry(t, in->arg1, in->roundtrip, 0 /*attacher*/);
-        if (!ch) { in->status = 2; break; }
+        if (!ch) { lib->destroy(t); in->status = 2; break; }
         /* Capture any wiring already on this source BEFORE attach overwrites
          * ep->send: a 2nd+ OP_CLIENT on the same source is a fan-out (1->N on a
          * one-way channel, e.g. shm's N independent segments) — the attach installs
          * THIS channel's INITIATOR send, and agent_fanout_add shims the source
          * across all peers' sends.  The 1-target case is the identity fast path. */
         fss_carrier_fn prev_send = ep->send; void *prev_ctx = ep->send_ctx;
-        if (t->attach(t->self, ch, ep, FSS_ROLE_INITIATOR) != FSS_SEND_OK) { in->status = 3; break; }
-        agent_fanout_add(A, ep, prev_send, prev_ctx, ep->send, ep->send_ctx);
+        if (t->attach(t->self, ch, ep, FSS_ROLE_INITIATOR) != FSS_SEND_OK) {
+            ep->send = prev_send; ep->send_ctx = prev_ctx;
+            lib->destroy(t); in->status = 3; break;
+        }
+        fss_carrier_fn new_send = ep->send; void *new_ctx = ep->send_ctx;
+        if (agent_fanout_add(A, ep, prev_send, prev_ctx, new_send, new_ctx)) {
+            ep->send = prev_send; ep->send_ctx = prev_ctx;
+            lib->destroy(t); in->status = 1; break;
+        }
         A->out_lib[A->n_outbound] = lib;
         A->outbound[A->n_outbound++] = t;
         break;
@@ -265,12 +419,15 @@ static int agent_do_instr(struct fss_agent *A, fss_ctrl_instr *in)
     case FSS_OP_BIND: {   /* in-process edge inside the agent: arg0/.send -> arg1/.receive */
         fss_endpoint_t *from = agent_resolve(A, in->arg0);
         fss_endpoint_t *to   = agent_resolve(A, in->arg1);
-        if (!from || !to) { in->status = 1; break; }
+        if (!from || !to || ((in->flags & FSS_CFLAG_COUNT) && A->n_counted >= MAX_CH)) {
+            in->status = 1; break;
+        }
         /* The new peer is either the frame-count oracle (counted edge) or the
          * target's receive (direct identity wire).  agent_fanout_add installs it,
          * fanning `from` out when the same source feeds >1 target (1->N one-way —
          * e.g. an in-proc CAN broadcast to two devices in one agent). */
         fss_carrier_fn new_send; void *new_ctx;
+        int counted = 0;
         if (is_config_loc(in->arg1)) {  /* in-proc config fan-in: bind the puller's
              * send straight to init's config RESPONDER (self = cfg_json), the same
              * server the cross-process OP_SERVER installs.  An inproc config edge
@@ -278,19 +435,26 @@ static int agent_do_instr(struct fss_agent *A, fss_ctrl_instr *in)
              * same-process round-trip call; N pullers binding the one responder IS
              * the in-proc N->1 fan-in (no shim: distinct sources, one sink fn). */
             new_send = fss_config_responder; new_ctx = A->cfg_json;
-        } else if ((in->flags & FSS_CFLAG_COUNT) && A->n_counted < MAX_CH) {   /* tap the data edge with the frame oracle */
+        } else if (in->flags & FSS_CFLAG_COUNT) {   /* tap the data edge with the frame oracle */
             int ix = A->n_counted++;
             A->cs[ix].inner = to; A->cs[ix].count = (int *)&A->count;
             new_send = fss_counting_receive; new_ctx = &A->cs[ix];
             A->counting = 1;
+            counted = 1;
         } else {                        /* direct identity wire: send = peer->receive */
             new_send = to->receive; new_ctx = to->self;
         }
-        agent_fanout_add(A, from, from->send, from->send_ctx, new_send, new_ctx);
+        if (agent_fanout_add(A, from, from->send, from->send_ctx, new_send, new_ctx)) {
+            if (counted) {
+                A->n_counted--;
+                if (A->n_counted == 0) A->counting = 0;
+            }
+            in->status = 1;
+        }
         break;
     }
     case FSS_OP_STOP:
-        A->stop = 1;
+        atomic_store_explicit(&A->stop, 1, memory_order_release);
         break;
     case FSS_OP_DONE:
         A->done = 1;
@@ -341,20 +505,24 @@ static int agent_open_transports(struct fss_agent *A, const fss_model_loader_t *
                                  int frames, int period_us)
 {
     (void)inproc_plugin;   /* no longer used: construction is via the placement facility */
+    if (!loader || frames <= 0) return 1;
     memset(A, 0, sizeof(*A));
+    atomic_init(&A->stop, 0);
     A->loader = loader; A->xport_dir = xport_dir; A->model_dir = model_dir;
     A->zrole = zrole; A->zrv = zrv; A->frames = frames;
+    A->barrier_fd = -1;
     fss_build_config_json(frames, period_us, A->cfg_json, sizeof(A->cfg_json));
     return 0;
 }
 
-/* Configure each hosted node locally, then arm sink-first (last-constructed
- * first — the orchestrator constructs the sink dev before ctrl).  Each process
+/* PREPARE configures each hosted node locally.  BOUND is separate; the registry
+ * is constructed in reverse plan order, so forward registry order delivers it
+ * from sink to source.  Each process
  * configures ITS OWN nodes: the run JSON is identical everywhere (born-with
  * frames/period), so a node's config pull is served by a local responder and no
  * config channel crosses the process boundary.  Optional: absent on rust/fmi
  * controllers. */
-static void agent_arm(struct fss_agent *A)
+static void agent_prepare(struct fss_agent *A)
 {
     for (int i = 0; i < A->nreg; i++) {
         fss_endpoint_t *cfg_ep = A->loader->get_endpoint(A->loader->self, A->reg[i].node, "fss/config");
@@ -367,22 +535,70 @@ static void agent_arm(struct fss_agent *A)
          * config send here and gets the local responder exactly as before. */
         if (cfg_ep && !cfg_ep->send) { cfg_ep->send = fss_config_responder; cfg_ep->send_ctx = A->cfg_json; }
     }
-    for (int i = A->nreg - 1; i >= 0; i--)
+}
+
+static void agent_bound(struct fss_agent *A)
+{
+    for (int i = 0; i < A->nreg; i++)
         fss_local_sim(A->loader->get_endpoint(A->loader->self, A->reg[i].node, "fss/sim"), FSS_SIM_BOUND);
 }
 
+static int agent_ready_timeout_ms(void)
+{
+    const char *s = getenv("FSS_TRANSPORT_READY_TIMEOUT_MS");
+    char *end = NULL;
+    long v;
+    if (!s || !s[0]) return 30000;
+    errno = 0; v = strtol(s, &end, 10);
+    return errno || !end || *end || v <= 0 || v > INT_MAX ? 30000 : (int)v;
+}
+
+static int agent_transport_ready(struct fss_agent *A)
+{
+    int timeout = agent_ready_timeout_ms();
+    for (int i = 0; i < A->n_ready_checks; i++)
+        if (!A->ready_checks[i].wait_ready ||
+            A->ready_checks[i].wait_ready(A->ready_checks[i].transport, (uint32_t)timeout) != FSS_SEND_OK)
+            return 1;
+    return 0;
+}
+
+static void agent_arm(struct fss_agent *A) { agent_prepare(A); agent_bound(A); }
+
 /* A counting agent (hosts dev) waits for the frames to land; a non-counting
  * agent (e.g. a lone ctrl in the shm/shm split) has no local frame count and
- * waits for the stop push on its SIM-CONTROL lifecycle channel (sets A->stop).
+ * waits for STOP.  A remote agent observes its private post-READY pipe; the
+ * lifecycle receiver remains available for the existing standalone behaviour.
  * Returns 1 on a clean completion. */
 static int agent_wait_delivery(struct fss_agent *A)
 {
     /* Fan-out in ONE agent (e.g. in-proc broadcast to 2 devices): each counted
      * sink contributes A->frames to the shared count, so the bound scales with
      * how many counted sinks this agent hosts (1 in the single-device path). */
-    if (A->counting) return fss_wait_for_count(&A->count, A->frames * A->n_counted, 15000);
-    for (int w = 0; w < 30000 && !A->stop; w += 5) fss_msleep(5);
-    return A->stop ? 1 : 0;
+    int target = A->frames * A->n_counted;
+    int timeout = A->counting ? 15000 : 30000;
+    int64_t deadline = agent_monotonic_ms();
+    if (deadline < 0) return 0;
+    deadline += timeout;
+
+    /* Do not use fss_wait_for_count here.  It cannot observe the private STOP
+     * pipe while blocked.  poll wakes immediately for STOP; in-proc agents have
+     * no barrier fd and retain the former short sleep wait. */
+    for (;;) {
+        if (atomic_load_explicit(&A->stop, memory_order_acquire)) return 1;
+        if (A->counting && A->count >= target) return 1;
+        int64_t now = agent_monotonic_ms();
+        if (now < 0 || now >= deadline) return 0;
+        int64_t remain = deadline - now;
+        int delay = remain < 5 ? (int)remain : 5;
+        if (A->barrier_fd >= 0) {
+            int stopped = barrier_poll_stop(A->barrier_fd, A->barrier_nonce, delay);
+            if (stopped != 0) {
+                atomic_store_explicit(&A->stop, 1, memory_order_release);
+                return stopped > 0;
+            }
+        } else fss_msleep(delay);
+    }
 }
 
 /* Fire SIM_STOPPED into every hosted node, then a short settle before teardown. */
@@ -400,7 +616,10 @@ static void agent_stop(struct fss_agent *A)
 static void agent_teardown(struct fss_agent *A)
 {
     for (int i = 0; i < A->n_inbound; i++)  A->in_lib[i]->destroy(A->inbound[i]);
-    for (int i = 0; i < A->nreg; i++)       A->loader->destroy(A->loader->self, A->reg[i].node);
+    for (int i = 0; i < A->nreg; i++) {
+        A->loader->destroy(A->loader->self, A->reg[i].node);
+        free((void *)A->reg[i].name);
+    }
     for (int i = 0; i < A->n_outbound; i++) A->out_lib[i]->destroy(A->outbound[i]);
     if (A->lc  && A->ctl_lib) A->ctl_lib->destroy(A->lc);    /* lifecycle channel */
     if (A->ctl && A->ctl_lib) A->ctl_lib->destroy(A->ctl);   /* topology channel */
@@ -413,35 +632,65 @@ static void agent_teardown(struct fss_agent *A)
  * its whole plan once and runs every step through the existing agent_do_instr —
  * the JSON is only the transport format; the executor is unchanged.  These are
  * fixed-schema scanners (not a general JSON parser): our step values are ints and
- * quoted strings with no nested objects, so the first '}' ends a step object. */
+ * quoted strings with no nested objects. */
 
-/* Object-scoped int field in [obj,end): "key": <int>.  Returns def if absent. */
-static long fss_json_int(const char *obj, const char *end, const char *key, long def)
+/* Required object-scoped uint field in [obj,end): "key": <int>. */
+static int fss_json_int(const char *obj, const char *end, const char *key, uint32_t *out)
 {
     char pat[24]; snprintf(pat, sizeof(pat), "\"%s\"", key);
     const char *p = strstr(obj, pat);
-    if (!p || p >= end) return def;
-    p = strchr(p + strlen(pat), ':'); if (!p || p >= end) return def;
+    if (!p || p >= end) return 0;
+    p = strchr(p + strlen(pat), ':'); if (!p || p >= end) return 0;
     p++; while (*p == ' ' || *p == '\t') p++;
-    return strtol(p, NULL, 10);
+    if (p >= end || !isdigit((unsigned char)*p)) return 0;
+    char *tail;
+    unsigned long v = strtoul(p, &tail, 10);
+    if (tail == p || tail > end || v > UINT32_MAX) return 0;
+    while (tail < end && (*tail == ' ' || *tail == '\t')) tail++;
+    /* `end` is the closing brace.  A final member ends at that brace; every
+     * other member must have a comma delimiter. */
+    if (tail != end && *tail != ',') return 0;
+    *out = (uint32_t)v;
+    return 1;
 }
 /* Object-scoped string field in [obj,end): "key": "value".  Empty if absent. */
-static void fss_json_str(const char *obj, const char *end, const char *key, char *out, size_t n)
+static int fss_json_str(const char *obj, const char *end, const char *key, char *out, size_t n)
 {
     if (n) out[0] = '\0';
     char pat[24]; snprintf(pat, sizeof(pat), "\"%s\"", key);
     const char *p = strstr(obj, pat);
-    if (!p || p >= end) return;
-    p = strchr(p + strlen(pat), ':'); if (!p || p >= end) return;
+    if (!p || p >= end) return 0;
+    p = strchr(p + strlen(pat), ':'); if (!p || p >= end) return 0;
     p++; while (*p == ' ' || *p == '\t') p++;
-    if (*p != '"') return;
+    if (p >= end || *p != '"') return 0;
     p++;
     size_t i = 0;
-    while (*p && *p != '"' && p < end && i + 1 < n) {
-        if (*p == '\\' && p[1]) p++;
+    while (p < end && *p != '"') {
+        if (*p == '\\') {
+            if (p + 1 >= end) return 0;
+            p++;
+        }
+        if (i + 1 >= n) return 0;
         out[i++] = *p++;
     }
+    if (p >= end || *p != '"') return 0;
     out[i] = '\0';
+    p++;
+    while (p < end && (*p == ' ' || *p == '\t')) p++;
+    /* As for integers, allow the final member to terminate at `}`. */
+    if (p != end && *p != ',') return 0;
+    return 1;
+}
+
+static const char *fss_json_object_end(const char *p)
+{
+    int quoted = 0;
+    for (; *p; p++) {
+        if (quoted && *p == '\\' && p[1]) { p++; continue; }
+        if (*p == '"') quoted = !quoted;
+        else if (!quoted && *p == '}') return p;
+    }
+    return NULL;
 }
 
 /* Run every step of a JSON plan through agent_do_instr, in order.  Returns 0 on
@@ -450,24 +699,46 @@ static void fss_json_str(const char *obj, const char *end, const char *key, char
  * p0 agent, whose arm the orchestrator drives after installing the root latch.) */
 int fss_agent_run_plan(struct fss_agent *A, const char *plan_json)
 {
-    if (!plan_json) return 1;
+    if (!A || !plan_json) return 1;
     const char *p = plan_json;
-    while ((p = strchr(p, '{')) != NULL) {
-        const char *end = strchr(p, '}');
-        if (!end) break;
+    while (isspace((unsigned char)*p)) p++;
+    if (*p++ != '[') return 1;
+    int nsteps = 0;
+    for (;;) {
+        while (isspace((unsigned char)*p)) p++;
+        if (*p == ']') { p++; break; }
+        if (*p != '{') return 1;
+        const char *end = fss_json_object_end(p + 1);
+        if (!end) return 1;
         fss_ctrl_instr in; memset(&in, 0, sizeof(in));
-        in.op        = (uint32_t)fss_json_int(p, end, "op", FSS_OP_PING);
-        in.roundtrip = (uint32_t)fss_json_int(p, end, "rt", 0);
-        in.flags     = (uint32_t)fss_json_int(p, end, "fl", 0);
-        fss_json_str(p, end, "a0",    in.arg0,      sizeof(in.arg0));
-        fss_json_str(p, end, "a1",    in.arg1,      sizeof(in.arg1));
-        fss_json_str(p, end, "a2",    in.arg2,      sizeof(in.arg2));
-        fss_json_str(p, end, "xport", in.transport, sizeof(in.transport));
+        if (!fss_json_int(p, end, "op", &in.op) ||
+            !fss_json_int(p, end, "rt", &in.roundtrip) ||
+            !fss_json_int(p, end, "fl", &in.flags) ||
+            !fss_json_str(p, end, "a0", in.arg0, sizeof(in.arg0)) ||
+            !fss_json_str(p, end, "a1", in.arg1, sizeof(in.arg1)) ||
+             !fss_json_str(p, end, "a2", in.arg2, sizeof(in.arg2)) ||
+             !fss_json_str(p, end, "xport", in.transport, sizeof(in.transport))) return 1;
+        /* A comma needs another member.  The field scanners accept a comma as
+         * a member delimiter, so reject a dangling comma here. */
+        const char *last = end;
+        while (last > p && isspace((unsigned char)last[-1])) last--;
+        if (last == p || last[-1] == ',') return 1;
         agent_do_instr(A, &in);
         if (in.status != 0) return (int)in.status;
         p = end + 1;
+        nsteps++;
+        while (isspace((unsigned char)*p)) p++;
+        if (*p == ',') {
+            p++;
+            while (isspace((unsigned char)*p)) p++;
+            if (*p == ']') return 1;  /* no trailing array comma */
+            continue;
+        }
+        if (*p == ']') { p++; break; }
+        return 1;
     }
-    return 0;
+    while (isspace((unsigned char)*p)) p++;
+    return nsteps > 0 && *p == '\0' ? 0 : 1;
 }
 
 /* Minimal breadcrumb reader: find "key" then copy the following "..."-quoted
@@ -507,7 +778,9 @@ static int fss_bc_get(const char *json, const char *key, char *out, size_t n)
  * stop, so any arrival means "tear down".  Kept OFF the topology channel. */
 static int lifecycle_stop_receive(void *self, fss_carrier_t *c)
 {
-    (void)c; ((struct fss_agent *)self)->stop = 1; return FSS_SEND_OK;
+    (void)c;
+    atomic_store_explicit(&((struct fss_agent *)self)->stop, 1, memory_order_release);
+    return FSS_SEND_OK;
 }
 
 /* PULL this agent's whole build+wire plan from the orchestrator (R11): send an
@@ -549,24 +822,30 @@ int fss_topology_transport_init(struct fss_agent *A, const char *breadcrumb_json
     /* TOPOLOGY channel: the orchestrator OWNS it; the agent attaches as INITIATOR
      * and PULLS its plan through control_ep.send (round-trip). */
     A->ctl = fss_chan_create_retry(A->ctl_lib, "");
-    if (!A->ctl) { fprintf(stderr, "[FAIL] agent: control create\n"); return 1; }
+    if (!A->ctl) { fprintf(stderr, "[FAIL] agent: control create\n"); goto fail; }
     fss_channel_t *cch = fss_chan_open_retry(A->ctl, ctl_name, 1 /*round-trip*/, 0 /*attacher*/);
-    if (!cch) { fprintf(stderr, "[FAIL] agent: control channel %s\n", ctl_name); return 1; }
+    if (!cch) { fprintf(stderr, "[FAIL] agent: control channel %s\n", ctl_name); goto fail; }
     memset(&A->control_ep, 0, sizeof(A->control_ep));
     if (A->ctl->attach(A->ctl->self, cch, &A->control_ep, FSS_ROLE_INITIATOR) != FSS_SEND_OK
         || !A->control_ep.send) {
-        fprintf(stderr, "[FAIL] agent: control attach %s\n", ctl_name); return 1; }
+        fprintf(stderr, "[FAIL] agent: control attach %s\n", ctl_name); goto fail; }
 
     /* SIM-CONTROL lifecycle channel (separate plane): attach TARGET; a stop push
      * from the orchestrator sets A->stop. */
     A->lc = fss_chan_create_retry(A->ctl_lib, "");
-    if (!A->lc) { fprintf(stderr, "[FAIL] agent: lifecycle create\n"); return 1; }
+    if (!A->lc) { fprintf(stderr, "[FAIL] agent: lifecycle create\n"); goto fail; }
     fss_channel_t *lch = fss_chan_open_retry(A->lc, lc_name, 0 /*one-way*/, 0 /*attacher*/);
-    if (!lch) { fprintf(stderr, "[FAIL] agent: lifecycle channel %s\n", lc_name); return 1; }
+    if (!lch) { fprintf(stderr, "[FAIL] agent: lifecycle channel %s\n", lc_name); goto fail; }
     memset(&A->lc_ep, 0, sizeof(A->lc_ep));
     A->lc_ep.self = A; A->lc_ep.receive = lifecycle_stop_receive;
-    A->lc->attach(A->lc->self, lch, &A->lc_ep, FSS_ROLE_TARGET);
+    if (A->lc->attach(A->lc->self, lch, &A->lc_ep, FSS_ROLE_TARGET) != FSS_SEND_OK) {
+        fprintf(stderr, "[FAIL] agent: lifecycle attach %s\n", lc_name); goto fail;
+    }
     return 0;
+
+fail:
+    agent_teardown(A);
+    return 1;
 }
 
 /* ── the REMOTE agent (born with a home control channel) ─────────────────────
@@ -577,21 +856,72 @@ int fss_agent_run(const fss_model_loader_t *loader,
                   const char *inproc_plugin, const char *xport_dir,
                   const char *model_dir,
                   const char *zrole, const char *zrv,
-                  const char *breadcrumb, int frames, int period_us)
+                   const char *breadcrumb, int frames, int period_us,
+                    int status_fd, int release_fd, uint64_t barrier_nonce)
 {
     struct fss_agent A;
+    /* This includes the completion bound: the launcher must not mistake an
+     * invalid invocation for an agent that is still attaching. */
+    if (frames <= 0) {
+        barrier_nack_and_close(status_fd, release_fd, barrier_nonce);
+        return 1;
+    }
     if (agent_open_transports(&A, loader, inproc_plugin, xport_dir, model_dir,
-                              zrole, zrv, frames, period_us)) return 1;
+                               zrole, zrv, frames, period_us)) {
+        barrier_nack_and_close(status_fd, release_fd, barrier_nonce);
+        return 1;
+    }
 
-    if (fss_topology_transport_init(&A, breadcrumb)) return 1;
+    if (fss_topology_transport_init(&A, breadcrumb)) {
+        barrier_nack_and_close(status_fd, release_fd, barrier_nonce);
+        return 1;
+    }
 
-    /* R11: PULL the whole build+wire plan (call-back), run it, then arm. */
-    if (agent_pull_plan(&A)) { fprintf(stderr, "[FAIL] agent: pull/run plan\n"); return 1; }
+    /* Pull and attach first.  The private barrier probes peer readiness before
+     * it permits SIM_BOUND. */
+    if (agent_pull_plan(&A)) {
+        fprintf(stderr, "[FAIL] agent: pull/run plan\n");
+        agent_teardown(&A);
+        barrier_nack_and_close(status_fd, release_fd, barrier_nonce);
+        return 1;
+    }
 
-    agent_arm(&A);
+    agent_prepare(&A);
+    if (barrier_write(status_fd, barrier_nonce, FSS_BARRIER_ATTACHED) ||
+        barrier_read_state(release_fd, barrier_nonce, FSS_BARRIER_PROBE)) {
+        barrier_nack_and_close(status_fd, release_fd, barrier_nonce);
+        agent_teardown(&A);
+        return 1;
+    }
+    if (agent_transport_ready(&A) ||
+        barrier_write(status_fd, barrier_nonce, FSS_BARRIER_TRANSPORT_READY) ||
+        barrier_read_state(release_fd, barrier_nonce, FSS_BARRIER_RELEASE)) {
+        barrier_nack_and_close(status_fd, release_fd, barrier_nonce);
+        agent_teardown(&A);
+        return 1;
+    }
+    if (release_fd >= 0) {
+        int flags = fcntl(release_fd, F_GETFL);
+        if (flags < 0 || fcntl(release_fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+            barrier_nack_and_close(status_fd, release_fd, barrier_nonce);
+            agent_teardown(&A);
+            return 1;
+        }
+        A.barrier_fd = release_fd;
+        A.barrier_nonce = barrier_nonce;
+    } else A.barrier_fd = -1;
+    agent_bound(&A);
+    if (barrier_write(status_fd, barrier_nonce, FSS_BARRIER_READY)) {
+        barrier_nack_and_close(status_fd, A.barrier_fd, barrier_nonce);
+        A.barrier_fd = -1;
+        agent_teardown(&A);
+        return 1;
+    }
+    if (status_fd >= 0) close(status_fd);
     int ok = agent_wait_delivery(&A);
     agent_stop(&A);
     agent_teardown(&A);
+    if (A.barrier_fd >= 0) close(A.barrier_fd);
     if (!ok) fprintf(stderr, "[FAIL] agent: count=%d/%d\n", A.count, frames);
     return ok ? 0 : 1;
 }
@@ -622,6 +952,9 @@ fss_endpoint_t *fss_agent_endpoint(fss_agent_t *A, const char *node, const char 
     return agent_resolve(A, buf);
 }
 
+void fss_agent_prepare(fss_agent_t *A)        { agent_prepare(A); }
+int  fss_agent_transport_ready(fss_agent_t *A) { return A ? agent_transport_ready(A) : 1; }
+void fss_agent_bound(fss_agent_t *A)          { agent_bound(A); }
 void fss_agent_arm(fss_agent_t *A)            { agent_arm(A); }
 int  fss_agent_is_counting(fss_agent_t *A)    { return A->counting; }
 int  fss_agent_wait_delivery(fss_agent_t *A)  { return agent_wait_delivery(A); }

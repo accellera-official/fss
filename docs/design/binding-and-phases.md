@@ -1,17 +1,23 @@
 # Binding and phases
 
-Design note for the bind mechanism and its relationship to simulation
-phasing.  Grounded in `docs/papers/2024.tex` ("Simulation Phases").
-Status: **approved** (2026-06-02) — decisions settled (§Decisions).  Bind
-is a transport **verb** that resolves a peer locator once and establishes a
-channel; lifecycle is a carrier over a channel bound to the `fss/sim` port;
-`send` is channel-based.  Uniform **bind-then-send** for both data and
-control.  (Supersedes the earlier "bind/lifecycle as carriers, send
-locator-addressed" iteration — see §Decisions for why.)
+> **Historical design note (2026-06).** This records the pre-channel transport
+> vocabulary (`open`, `get_endpoint`, `bind`, and `set_sink`).  That ABI was
+> superseded by the implemented `channel`/`attach`/`send_to` ABI.  Except where
+> an item is explicitly labelled current, the text below — including its
+> `open`/`bind`/`get_endpoint` flows and implementation increments — is
+> historical, not a current ABI definition.  Preserve this note for its phase
+> reasoning; use `abi/include/fss/transport_abi.h` and `channel-abi-rework.md`
+> for current transport behavior.
+
+Historical design note for the former bind mechanism and its relationship to
+simulation phasing.  It records the phase model used by the former design. The
+decisions and terminology below describe the superseded ABI, not the current
+transport interface.  The retained phase reasoning must be translated to
+`channel`/`attach` when used with the current ABI.
 
 ## Problem
 
-Three things the current design does not handle:
+Three things the former design did not handle:
 
 1. **Chicken-and-egg.** If bind is a protocol (a carrier exchange), A must
    send a bind-carrier to B — but the channel to B is what bind creates.
@@ -19,7 +25,7 @@ Three things the current design does not handle:
    number of FSS peers, unknown until binds are declared.  Sockets cannot
    be added after `end_of_elaboration`, so adapter lanes must be built
    *as each bind arrives*, inside the artefact, on its kernel thread.
-3. **Atomic create+start.** Today the SystemC artefact constructs `top`
+3. **Atomic create+start.** At the time, the SystemC artefact constructed `top`
    and runs `sc_start(SC_ZERO_TIME)` inside `fss_create`
    (`reference/languages/systemc-tlm/include/fss/systemc_tlm/artefact.h`).  Elaboration is
    over before `get_endpoint` returns, so there is no window to bind in.
@@ -49,13 +55,14 @@ negotiated.  That connection is the endpoint's link to its own transport.
   protocol, carried over the primordial + configured channels.  It MAY
   resolve to a direct channel (transport drops out of the data path).
 
-The 2024.tex loader/router/memory example *is* this model: the loader does
-not find the memory — the **router orchestrates the local bind**.  "Who
+The loader/router/memory example used by the former design follows this model:
+the loader does not find the memory — the **router orchestrates the local
+bind**.  "Who
 can cause A to be bound?" → A's local transport.
 
 ## Phase vs State
 
-2024.tex distinguishes **Phase** (state of a single homogeneous simulator)
+This note distinguishes **Phase** (state of a single homogeneous simulator)
 from **State** (the heterogeneous federated whole).  Binding lives in both,
 and the boundary is load-bearing:
 
@@ -67,8 +74,8 @@ and the boundary is load-bearing:
   but its *trigger* is still a carrier (a `sim::event{Started}` to the
   `fss/sim` port), not an ABI verb.  Crossing the barrier is expressed in
   the protocol; only the act of crossing it lives in the binding.
-- **Inter-simulator (State).** Fully local and negotiated, per 2024.tex:
-  each simulator only needs *its own* connections bound; the federation
+- **Inter-simulator (State).** Fully local and negotiated: each simulator
+  only needs *its own* connections bound; the federation
   advances collaboratively (Demand / Request / Accept / Refuse).  No
   global "system is bound" barrier.  Modelled with `sim::` carriers, not
   ABI.
@@ -126,7 +133,8 @@ carrier travels over* — they cannot themselves ride a carrier:
 Everything else — lifecycle, config, time, capability discovery — is a
 carrier sent **over an established channel** to a port.
 
-**Transport ABI** — `open` / `close` / `get_endpoint` / `bind` / `set_sink` / `send_to`:
+**Historical transport ABI** — `open` / `close` / `get_endpoint` / `bind` /
+`set_sink` / `send_to`:
 - `bind(local_endpoint, peer_locator)` — resolve `peer_locator` once and
   **install the outbound channel on the endpoint** (`local->send` /
   `local->send_ctx`).  This is where the peer is named; the point of binding.
@@ -139,7 +147,7 @@ carrier sent **over an established channel** to a port.
   one-liner; the ABI ships no helper).  (A locator-addressed `send` would be
   connectionless — it would mean we never bound; that was the wrong turn.)
 
-**Artefact ABI** — `fss_create` / `fss_get_endpoint` / `fss_destroy`:
+**Historical artefact ABI** — `fss_create` / `fss_get_endpoint` / `fss_destroy`:
 - `fss_create` constructs and **parks in the bind window** (no `sc_start`).
   No mid-elaboration pause, so **no psystemc dependency**.
 - `fss_get_endpoint(node, name)` is the resolution floor.
@@ -184,7 +192,7 @@ and time-sync are distinct concerns.
 
 ## Collaborative state protocol (federation level)
 
-The `fss/sim` port is where 2024.tex's collaborative phasing lives — it can
+The `fss/sim` port is where this note's collaborative phasing lives — it can
 Accept / Refuse / Demand a transition, not just obey:
 - `sim::EventCode`: `Bound, Elaborated, Started, Paused, Resumed, Stopped`;
   `sim::Status { Ok, Failed }`.  (Time advance is a separate protocol.)
@@ -199,7 +207,7 @@ deferred — this note settles the bind-time + lifecycle-trigger model.
 
 ## Decisions
 
-- **[DECIDED — revised 2026-06-02] Bind is a transport verb, not a carrier.**
+- **[HISTORICAL DECISION — revised 2026-06-02] Bind is a transport verb, not a carrier.**
   An earlier iteration made bind a carrier and `send` locator-addressed;
   that was a "bootstrap yourself by your own laces" error — a bind that has
   to be carried over the channel it is meant to create cannot be the thing

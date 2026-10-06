@@ -70,6 +70,16 @@ typedef fss_transport_t *(*create_fn_t)(const char *);
 typedef void             (*destroy_fn_t)(fss_transport_t *);
 typedef void             (*set_sink_fn_t)(fss_transport_t *, fss_endpoint_t *);
 
+static int check_transport_abi(void *dl)
+{
+    fss_transport_abi_version_fn_t version =
+        (fss_transport_abi_version_fn_t)dlsym(dl, "fss_transport_abi_version");
+    fss_transport_capabilities_fn_t capabilities =
+        (fss_transport_capabilities_fn_t)dlsym(dl, "fss_transport_capabilities");
+    return version && capabilities &&
+           fss_transport_abi_compatible(version(), capabilities());
+}
+
 /* ── build a flat 16-byte carrier ────────────────────────────────────────── */
 
 static void make_carrier(fss_carrier_t *c, uint8_t *buf)
@@ -95,6 +105,10 @@ static int bench_inproc(const char *inproc_mod, const char *echo_mod, long N)
 {
     void *dl = dlopen(inproc_mod, RTLD_NOW | RTLD_LOCAL);
     if (!dl) { fprintf(stderr, "[FAIL] dlopen inproc: %s\n", dlerror()); return 1; }
+    if (!check_transport_abi(dl)) {
+        fprintf(stderr, "[FAIL] inproc ABI query/capability check\n");
+        dlclose(dl); return 1;
+    }
 
     create_fn_t  create_fn  = (create_fn_t) dlsym(dl, "fss_transport_create");
     destroy_fn_t destroy_fn = (destroy_fn_t)dlsym(dl, "fss_transport_destroy");
@@ -183,6 +197,10 @@ static int bench_shm(const char *shm_mod, long N)
 
         void *dl = dlopen(shm_mod, RTLD_NOW | RTLD_LOCAL);
         if (!dl) { fprintf(stderr, "[FAIL] child dlopen shm: %s\n", dlerror()); _exit(1); }
+        if (!check_transport_abi(dl)) {
+            fprintf(stderr, "[FAIL] child shm ABI query/capability check\n");
+            dlclose(dl); _exit(1);
+        }
 
         create_fn_t   create_fn  = (create_fn_t)  dlsym(dl, "fss_transport_create");
         destroy_fn_t  destroy_fn = (destroy_fn_t) dlsym(dl, "fss_transport_destroy");
@@ -221,6 +239,10 @@ static int bench_shm(const char *shm_mod, long N)
 
     void *dl = dlopen(shm_mod, RTLD_NOW | RTLD_LOCAL);
     if (!dl) { fprintf(stderr, "[FAIL] parent dlopen shm: %s\n", dlerror()); return 1; }
+    if (!check_transport_abi(dl)) {
+        fprintf(stderr, "[FAIL] parent shm ABI query/capability check\n");
+        dlclose(dl); return 1;
+    }
 
     create_fn_t  create_fn  = (create_fn_t) dlsym(dl, "fss_transport_create");
     destroy_fn_t destroy_fn = (destroy_fn_t)dlsym(dl, "fss_transport_destroy");

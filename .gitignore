@@ -18,15 +18,12 @@ build/
 __pycache__/
 *.pyc
 
-# Generated docs/slides (reproducible from source)
-docs/*.pdf
-docs/*.html
-
 # Legacy / archived material
 old/
 
-# Paper working files
-docs/papers/*-tmp.tex
+# Local documentation source material
+/docs/papers/
+/docs/slides/
 
 # Session artefacts (Claude Code transcripts / summaries / caches)
 .cache/

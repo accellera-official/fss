@@ -60,6 +60,19 @@ struct fss_endpoint {
     void           *send_ctx;   /* outbound context; transport-private       */
 };
 
+FSS_ABI_STATIC_ASSERT(sizeof(fss_carrier_fn) == 8,
+                      "FSS ABI unsupported layout: requires 64-bit function pointers");
+FSS_ABI_STATIC_ASSERT(sizeof(fss_endpoint_t) == 32,
+                      "FSS ABI unsupported layout: fss_endpoint_t must be 32 bytes");
+FSS_ABI_STATIC_ASSERT(offsetof(fss_endpoint_t, self) == 0,
+                      "FSS ABI unsupported layout: fss_endpoint_t.self offset must be 0");
+FSS_ABI_STATIC_ASSERT(offsetof(fss_endpoint_t, receive) == 8,
+                      "FSS ABI unsupported layout: fss_endpoint_t.receive offset must be 8");
+FSS_ABI_STATIC_ASSERT(offsetof(fss_endpoint_t, send) == 16,
+                      "FSS ABI unsupported layout: fss_endpoint_t.send offset must be 16");
+FSS_ABI_STATIC_ASSERT(offsetof(fss_endpoint_t, send_ctx) == 24,
+                      "FSS ABI unsupported layout: fss_endpoint_t.send_ctx offset must be 24");
+
 #ifdef __cplusplus
 }
 #endif

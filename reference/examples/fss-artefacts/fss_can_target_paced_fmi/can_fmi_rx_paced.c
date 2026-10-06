@@ -100,7 +100,7 @@ typedef struct {
     uint64_t        now_ps, granted_upper_ps, max_skew_ps;
     uint64_t        peer_last_from, peer_upper;
     int             peer_seen;
-    int             ts_stop, ts_running;
+    int             ts_stop, ts_running, fmi_failed;
     /* upward readiness wave */
     int             wired, downstream_ready, n_downstream;
     int             chain_classified;
@@ -193,7 +193,16 @@ static int ts_send(node_t *n, uint64_t lower_ps, uint64_t upper)
 }
 
 /* Deliver one queued frame to the FMU and step by dt (event mode). */
-static void fmu_deliver_and_step(node_t *n, const can_frame_t *f, double t, double dt)
+/* The binding accepts OK and Warning only.  A discard has no completed step, and
+ * early return cannot be reconciled with this artefact's fixed clock quantum. */
+static int fmi_step_completed(fss_fmi_step_result_t result)
+{
+    return (result.status == FSS_FMI_STATUS_OK ||
+            result.status == FSS_FMI_STATUS_WARNING) &&
+           !result.terminate_simulation && !result.early_return;
+}
+
+static int fmu_deliver_and_step(node_t *n, const can_frame_t *f, double t, double dt)
 {
     uint32_t id  = f->id;
     uint16_t dlc = f->dlc > 8 ? 8 : f->dlc;
@@ -201,12 +210,15 @@ static void fmu_deliver_and_step(node_t *n, const can_frame_t *f, double t, doub
     fmi3LsBusUtilBufferInfo info;
     FMI3_LS_BUS_BUFFER_INFO_INIT(&info, op_buf, OP_BUF_SIZE);
     FMI3_LS_BUS_CAN_CREATE_OP_CAN_TRANSMIT(&info, id, /*ide=*/0, /*rtr=*/0, dlc, f->payload);
-    if (!info.status) { fss_fmi_step(n->fmi, t, dt); return; }
+    if (!info.status)
+        return fmi_step_completed(fss_fmi_step_status(n->fmi, t, dt));
     size_t op_len = (size_t)FMI3_LS_BUS_BUFFER_LENGTH(&info);
-    fss_fmi_enter_event(n->fmi);
-    fss_fmi_set_clock(n->fmi, VR_RX_CLOCK);
-    fss_fmi_set_binary(n->fmi, VR_RX_DATA, op_buf, op_len);
-    fss_fmi_advance(n->fmi, t, dt);   /* dt is the CAPPED step — the FMU step clamp */
+    if (fss_fmi_enter_event_status(n->fmi) > FSS_FMI_STATUS_WARNING ||
+        fss_fmi_set_clock(n->fmi, VR_RX_CLOCK) != 0 ||
+        fss_fmi_set_binary(n->fmi, VR_RX_DATA, op_buf, op_len) != 0)
+        return 0;
+    /* dt is the CAPPED step — the FMU step clamp. */
+    return fmi_step_completed(fss_fmi_advance_status(n->fmi, t, dt));
 }
 
 /* The clock thread: advance now toward granted_upper in quantum steps, stepping
@@ -245,8 +257,18 @@ static void *clock_thread(void *arg)
 
         double t  = (double)old_now / 1e12;
         double dt = (double)(next - old_now) / 1e12;
-        if (have) fmu_deliver_and_step(n, &f, t, dt);
-        else      fss_fmi_step(n->fmi, t, dt);   /* idle step, also CAPPED */
+        int fmu_ok = have ? fmu_deliver_and_step(n, &f, t, dt) :
+            fmi_step_completed(fss_fmi_step_status(n->fmi, t, dt));
+        if (!fmu_ok) {
+            /* The async clock has no carrier call to return from.  Its FSS
+             * failure propagation is the normal open-window teardown below. */
+            pthread_mutex_lock(&n->mu);
+            n->fmi_failed = 1;
+            n->ts_stop = 1;
+            pthread_cond_broadcast(&n->cv);
+            pthread_mutex_unlock(&n->mu);
+            break;
+        }
 
         ts_send(n, next, next + q);
     }
@@ -391,6 +413,10 @@ static int can_rx_receive(void *self, fss_carrier_t *c)
     else                                           memcpy(&payload, region + o_data, sizeof(payload));
 
     pthread_mutex_lock(&n->mu);
+    if (n->fmi_failed) {
+        pthread_mutex_unlock(&n->mu);
+        return FSS_SEND_NO_RECEIVER;
+    }
     n->last_id = (uint32_t)locator;
     n->last_b0 = (payload && dlc) ? payload[0] : 0;
     n->rx++;

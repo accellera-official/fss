@@ -14,8 +14,8 @@ would be free to define its own equivalents.
 
 ## Endpoint
 
-An **endpoint** is a carrier sink (inbound `receive`) and, once bound, a
-carrier source (outbound `send`).  Inbound and outbound are symmetric — the
+An **endpoint** is a carrier sink (inbound `receive`) and, once attached as an
+initiator, a carrier source (outbound `send`).  Inbound and outbound are symmetric — the
 same callback signature — and installed by opposite owners: the **artefact**
 installs `receive`; the **transport** installs `send`/`send_ctx` at attach
 (as an initiator).  Reference C shape:
@@ -27,12 +27,12 @@ typedef int (*fss_carrier_fn)(void *self, fss_carrier_t *carrier);
 typedef struct fss_endpoint {
     void           *self;       /* inbound context (artefact-defined)        */
     fss_carrier_fn  receive;    /* inbound delivery; installed by artefact   */
-    fss_carrier_fn  send;       /* outbound delivery; installed by bind; NULL = unbound */
+    fss_carrier_fn  send;       /* outbound delivery; installed by attach; NULL = unattached */
     void           *send_ctx;   /* outbound context; transport-private       */
 } fss_endpoint_t;
 ```
 
-A model NEVER reaches into another endpoint; it delivers on a bound endpoint
+A model NEVER reaches into another endpoint; it delivers on an attached endpoint
 by invoking the transport-installed callback — `ep->send(ep->send_ctx,
 carrier)` — which returns exactly what the peer's `receive` returned (the
 transport ferries the status back).  This one-liner is the whole delivery
@@ -44,14 +44,15 @@ in-process transport installs exactly this).
 
 Endpoints carry no protocol-type information.  The binder is
 responsible for knowing what protocols speak between two endpoints;
-mismatched binds surface as runtime failures (the receiver's
+mismatched topology bindings surface as runtime failures (the receiver's
 carrier-id filter rejects the unexpected carrier).
 
 The single `send`/`send_ctx` slot makes **fan-in** free: many sources (each with
 its own slot, over its own transport instance) deliver into one `receive`.
 **Fan-out** is provided by a multipoint channel: the transport, not the endpoint,
-routes one initiator to many targets (the in-process transport wires 1:1 as the
-direct identity call and inserts a fan-out shim on the second one-way target).
+routes one initiator to many targets for a one-way protocol (the in-process
+transport wires 1:1 as the direct identity call and inserts a fan-out shim on
+the second one-way target).
 See [00-object-model.md](00-object-model.md) §Fan-in and fan-out for the
 capability and the normative no-fan-out-of-write-back rule.
 
@@ -81,8 +82,13 @@ typedef struct fss_transport {
 
 `channel(name, round_trip, owner, ...)` creates or finds the channel `name` (an
 arbitrary opaque token — never a carrier name; a channel may carry many
-carriers).  `round_trip` provisions the write-back medium shape (a shm reply
-ring, a zenoh queryable vs subscriber); `owner` = 1 anchors/creates the 1:1
+carriers).  The compiler or binder derives `round_trip` from the planned
+carrier compositions (`mutable_by:'target'` means 1) and passes the result as a
+compatibility hint.  It may provision a write-back medium shape (a shm reply
+ring, a zenoh queryable vs subscriber), but it does not define protocol
+directionality.  A transport has only this integer and optional, indicative
+carrier ids; it does not receive atom semantics and cannot infer them from a
+carrier id or traffic.  `owner` = 1 anchors/creates the 1:1
 medium and `owner` = 0 attaches to an existing one (retry until the owner is up).
 Which side owns is the caller's rendezvous fact; what "own" *means* is
 transport-private (create a segment; a no-op for a symmetric keyed medium).
@@ -97,9 +103,9 @@ the channel's inbound receive sink (a live endpoint pointer, which no locator
 could name).  A point-to-point link is the degenerate 1-initiator/1-target case;
 a bus is the general multipoint case (the in-process transport collapses a 1:1
 one-way channel to the direct identity call and steps off the path, then reinserts
-itself as a fan-out shim when a second one-way target attaches).  A round-trip
-carrier on a channel with more than one target is an error (a write-back must
-return to one originator).
+itself as a fan-out shim when a second one-way target attaches). Fan-out is
+permitted for one-way carriers. A round-trip/write-back carrier MUST NOT fan
+out: its write-back returns to one originator.
 
 `send_to(ch, carrier)` is a **one-shot**: deliver a single carrier to a channel
 with no standing attach — for occasional traffic such as a lifecycle ping.
@@ -120,9 +126,9 @@ atomic messages — byte-count semantics from `send(2)` do not apply
 
 A transport is itself a loadable **plugin**.  The host links no
 transport: it `dlopen`s a transport `.so`/`.dylib` chosen at deploy
-time and resolves two well-known factory symbols, then uses only the
-vtable above — so swapping in-process for a wire transport is a config
-change, not a recompile.
+time, admits it through its version/capability queries, then resolves the
+factory symbols and uses only the vtable above — so swapping in-process for a
+wire transport is a config change, not a recompile.
 
 ```c
 fss_transport_t *fss_transport_create (const char *config); /* config: transport-defined, may be NULL */
@@ -130,7 +136,7 @@ void             fss_transport_destroy(fss_transport_t *transport);
 const char      *fss_transport_name   (void);               /* short, stable, lowercase; no path/extension */
 ```
 
-A plugin MUST also export a third factory symbol, `fss_transport_name()`,
+The plugin also exports `fss_transport_name()`,
 which returns the transport's short, stable, lowercase name (e.g. `"shm"`,
 `"zenoh"`), with no path or file extension.  This is the name a host uses to
 select the plugin: a name→plugin loader maps `<name>` to the plugin file
@@ -138,24 +144,59 @@ select the plugin: a name→plugin loader maps `<name>` to the plugin file
 transport by matching the plugin's exported `fss_transport_name()` against
 the requested name.
 
-**What is standard here, and what is not.**  The factory symbol names and the
-vtable (struct layout + member names + return codes) ARE normative: an agent
-`dlopen`s a transport it was never compiled against and drives it through the
-vtable alone.  The channel *name* that crosses the vtable is likewise a standard
-concept (an opaque token).  What is NOT yet standardised is the
-**config-string grammar**: the `config` passed to `fss_transport_create` (the
+### Plugin ABI admission
+
+The binary-loader transport family requires five exports:
+`fss_transport_abi_version`, `fss_transport_capabilities`,
+`fss_transport_create`, `fss_transport_destroy`, and `fss_transport_name`.
+The first returns the packed major/minor ABI version; the second returns a bit
+set.  For the current channel ABI, that set MUST include
+`FSS_TRANSPORT_CAP_CHANNEL`, `FSS_TRANSPORT_CAP_ATTACH`, and
+`FSS_TRANSPORT_CAP_SEND_TO` (together `FSS_TRANSPORT_CAP_CHANNEL_ABI`).
+`FSS_TRANSPORT_CAP_REMOTE_READY` is an optional capability. It says that the
+plugin also exports a transport-specific remote-readiness facility; it does not
+change the fixed vtable or the required channel-ABI capability set.
+
+A host MUST use this order: `dlopen`; resolve and call the version and
+capability queries; require its ABI major, a plugin minor no older than the
+host requirement, and the complete required capability set; resolve the
+factory/name symbols; verify `fss_transport_name()` against the selected name;
+then call `fss_transport_create` and dereference the returned fixed vtable.
+It MUST reject a plugin on any failed lookup or check and MUST NOT call a
+factory or inspect a vtable before admission succeeds.  Later ABI minors add
+queries or capability bits without changing the fixed vtable.
+
+A host MAY use an optional facility only after it tests its advertised
+capability bit and resolves that facility's documented symbols. It MUST handle
+a missing optional bit without treating the channel-ABI plugin as inadmissible.
+For example, the Zenoh reference plugin advertises
+`FSS_TRANSPORT_CAP_REMOTE_READY` and, when that bit is set, provides
+`fss_zenoh_set_edge()` and `fss_zenoh_wait_ready()`. These are Zenoh-specific
+symbols, not ABI-vtable entries.
+
+**Reference scope.** The factory symbol names, admission sequence, vtable, channel token, and
+`round_trip` mirror are reference ABI conventions, not Tier-1 semantic
+requirements.  The **config-string grammar** is not standardised: the `config`
+passed to `fss_transport_create` (the
 session-level rendezvous, e.g. `"listen=tcp/…"` / `"connect=tcp/…"` for zenoh,
 empty for shm) is a transport-defined opaque string.  A caller must therefore
 know a given transport's private dialect.
-The intended direction (see the paper's *transport selection* open problem) is to
-promote the structural selectors that must cross the ABI (transport identity,
-channel, role) to standard **atoms**, keeping a free-form transport-defined
-tail (JSON in the reference) for medium-specific setup no peer should interpret.
-The breadcrumb (below) already has this shape: a standard `transport` selector
-plus a channel name.
+For Zenoh launch edges, start the listener/target first and attach its receive
+endpoint before starting the connecting initiator. If the optional remote-ready
+capability is used, configure the edge before target attach, then wait with a
+finite timeout on the initiator. Zenoh liveliness discovery alone is not proof
+of delivery: the reference facility follows it with a flow-specific data-path
+challenge (`z_get`/reply for round-trip, or `z_put` plus target acknowledgement
+for pub/sub). It retries only within that deadline; it does not use a settle
+sleep.
+Typed configuration, standard transport selectors, and a configuration grammar
+are out of scope.  A transport-defined opaque configuration remains sufficient
+for this reference ABI.
 
 Artefacts are **not** constructed by the transport.  Construction is the job of
-the **placement facility** (`reference/runtime/placement/`, `fss/runtime/placement.h`),
+the **placement facility** (repository implementation:
+`reference/runtime/placement/`; public include name:
+`<fss/runtime/placement.h>`),
 which is always LOCAL: `fss_place_construct(node, locator)` `dlopen`s +
 `fss_create`s the artefact in the CALLING process, full stop.  A cross-process
 deployment has a launcher call it in the far process; the two processes are then
@@ -165,9 +206,8 @@ are `dlopen` plugins against this header-only ABI; the host links neither.
 
 ## Artefact
 
-For the family of transports that load an artefact via `dlopen` +
-`dlsym` (in-process today; future FMI-binary, WASM, ...), the
-artefact `.dylib`/`.so`/`.dll` exports three C symbols:
+For the reference binary-loader convention, an artefact loaded via `dlopen` +
+`dlsym` exports three C symbols:
 
 ```c
 fss_node_t     *fss_create      (fss_transport_t *transport, const char *name);
@@ -180,10 +220,9 @@ fss_endpoint_t *fss_get_endpoint(fss_node_t *node, const char *endpoint_name);
 are local to the artefact's namespace; the transport prepends any
 hierarchical prefixes); `fss_destroy` tears it down.
 
-This convention only applies to binary-loader transports.  An out-of-
-process transport (e.g. the zenoh transport, `reference/transports/zenoh/`) instead
-runs the artefact as a separate process that talks the transport's wire
-protocol; no entry-point ABI is involved.
+This convention applies only to reference binary loaders.  An out-of-process
+deployment constructs the artefact locally and joins endpoints through a
+transport channel; no entry-point ABI is involved.
 
 ## Multi-artefact libraries (forward compatibility)
 
@@ -206,7 +245,7 @@ Two endpoint kinds:
 - **Standard control ports** — binding-provided, FSS-named.  Advertised
   by presence: `get_endpoint` returns `NULL` for an unsupported port.
 
-**Each standard port is bound to exactly one base protocol** — the port name
+**Each standard port is associated with exactly one base protocol** — the port name
 *is* the protocol selector, and the port accepts only that protocol's carrier.
 This is the normative rule for the reserved namespace: `fss/<name>` ⇒ the
 `<name>` base protocol.  Control of an artefact (lifecycle, configuration, time)
@@ -231,9 +270,10 @@ TAR/TAG) remains design-pending.
 
 Lifecycle is a **protocol, not an ABI verb**.  A peer delivers `sim::event`
 carriers (`sim::EventCode`: Started, Stopped, …) to a node's `fss/sim` port,
-either by BIND-THEN-SEND (bind a local endpoint to the port, then `ep->send(...)`)
-or — for an occasional one-shot, the common case for lifecycle — by
-`send_to("…/fss/sim", carrier)` with no standing channel.  There is
+either by channel-then-attach (attach a local endpoint to the channel, then
+`ep->send(...)`) or — for an occasional one-shot, the common case for
+lifecycle — by `send_to(ch, carrier)` after obtaining the channel, with no
+standing attachment.  There is
 no `fss_start` ABI entry; the binding's `fss/sim` handler drives the kernel
 (`sc_start` / `sc_stop`).
 
@@ -243,7 +283,7 @@ requests pushed *to* it.  In the reference orchestration the flow is inverted to
 a **pull**: pushing config to N nodes from one orchestrator endpoint would need
 fan-out of a write-back protocol (forbidden — `config::Status` is
 `mutable_by:'target'`; see [00-object-model.md](00-object-model.md) §Fan-in and
-fan-out), so instead each node, in its **bind window** (after construction,
+fan-out), so instead each node, in its **topology-binding window** (after construction,
 before the `sim::event{Started}` that elaborates the model), issues a
 `config::param_request{Get}` to the single orchestrator `fss/config` responder
 and applies the reply pre-elaboration.  Many nodes querying one responder is
@@ -257,12 +297,13 @@ establish the channel a carrier travels over and therefore cannot
 themselves be carriers.  Everything else is a carrier over an
 established channel.
 
-## Bootstrap injection — the standard breadcrumb
+## Bootstrap injection — reference breadcrumb
 
 An agent that is brought into being by a launcher (fork / `exec`) or loaded
 into a process needs to know which transport to use to reach the orchestrator,
 the name of its (pull) topology channel, and the name of its (push) lifecycle
-channel.  This is the **breadcrumb**: a flat JSON object carrying those facts:
+channel.  The reference uses a **breadcrumb**: a flat JSON object carrying those
+facts.  Its grammar is not a Tier-1 requirement:
 
 ```json
 {"transport":"<name>","control":"<topology channel>","lifecycle":"<sim-control channel>"}
@@ -305,7 +346,7 @@ loads lazily.  What REMAINS future work is finer-grained per-*interface*
 selection, a transport's right to refuse an edge, and the config-string grammar
 (the opaque per-transport `config` dialect).
 
-## Topology control — the PULLED `control::plan` carrier
+## Topology control — reference `control::plan` carrier
 
 Topology (which endpoints join which channels over which transport) is delivered
 to an agent by **pull**, on its own channel — kept SEPARATE from the

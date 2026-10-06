@@ -19,6 +19,7 @@
  * a now-deleted hand-written header).
  */
 #include "fss/c/meta.h"
+#include "fss/c/meta_hash.h"
 #include "fss/known_carriers/tlm_id.h"   /* generated: FSS_TLM_ID / FSS_TLM_META */
 
 #include <stdio.h>
@@ -54,6 +55,117 @@ static int check(const char *qname, uint32_t want_off, int *fails) {
 
 int main(void) {
     int fails = 0;
+
+    /* CBOR field offsets and sizes are wire u32 values, not truncating casts. */
+    static const uint8_t oversized_offset[] = {
+        0x81, 0xa3, 0x65, 'q','n','a','m','e', 0x61, 'x',
+        0x6b, 'b','y','t','e','_','o','f','f','s','e','t',
+        0x1b, 0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x00,
+        0x69, 'b','y','t','e','_','s','i','z','e', 0x01
+    };
+    static const uint8_t oversized_size[] = {
+        0x81, 0xa3, 0x65, 'q','n','a','m','e', 0x61, 'x',
+        0x6b, 'b','y','t','e','_','o','f','f','s','e','t', 0x00,
+        0x69, 'b','y','t','e','_','s','i','z','e',
+        0x1b, 0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x00
+    };
+    static const uint8_t malformed_serializable[] = {
+        0x81, 0xa1, 0x6c, 's','e','r','i','a','l','i','z','a','b','l','e', 0xf6
+    };
+    static const uint8_t true_serializable[] = {
+        0x81, 0xa1, 0x6c, 's','e','r','i','a','l','i','z','a','b','l','e', 0xf5
+    };
+    static const uint8_t false_serializable[] = {
+        0x81, 0xa1, 0x6c, 's','e','r','i','a','l','i','z','a','b','l','e', 0xf4
+    };
+    static const uint8_t noncanonical_empty_array[] = { 0x98, 0x00 };
+    /* Compiler-parity vectors.  The live form has TypeId, a sub-meta marker
+     * with nested content, an in_hash:false field, and a normal field. */
+    static const uint8_t parity_live[] = {
+        0x84,
+        0xa2, 0x65,'q','n','a','m','e', 0x6c,'c','o','r','e',':',':','T','y','p','e','I','d',
+              0x6c,'s','e','r','i','a','l','i','z','a','b','l','e', 0xf4,
+        0xa3, 0x65,'q','n','a','m','e', 0x70,'c','o','r','e',':',':','E','x','t','e','n','s','i','o','n','s',
+              0x66,'l','a','y','o','u','t', 0x68,'s','u','b','-','m','e','t','a',
+              0x67,'s','u','b','m','e','t','a', 0x80,
+        0xa2, 0x65,'q','n','a','m','e', 0x61,'x', 0x67,'i','n','_','h','a','s','h', 0xf4,
+        0xa1, 0x65,'q','n','a','m','e', 0x61,'y'
+    };
+    static const uint8_t parity_flat[] = {
+        0x83,
+        0xa3, 0x65,'q','n','a','m','e', 0x70,'c','o','r','e',':',':','E','x','t','e','n','s','i','o','n','s',
+              0x66,'l','a','y','o','u','t', 0x68,'s','u','b','-','m','e','t','a',
+              0x67,'s','u','b','m','e','t','a', 0x80,
+        0xa2, 0x65,'q','n','a','m','e', 0x61,'x', 0x67,'i','n','_','h','a','s','h', 0xf4,
+        0xa1, 0x65,'q','n','a','m','e', 0x61,'y'
+    };
+    static const uint8_t parity_id_meta[] = {
+        0x82,
+        0xa2, 0x65,'q','n','a','m','e', 0x70,'c','o','r','e',':',':','E','x','t','e','n','s','i','o','n','s',
+              0x66,'l','a','y','o','u','t', 0x68,'s','u','b','-','m','e','t','a',
+        0xa1, 0x65,'q','n','a','m','e', 0x61,'y'
+    };
+    /* Same serialised shape with TypeId absent. */
+    const uint8_t *parity_no_typeid = parity_flat;
+    size_t parity_no_typeid_len = sizeof(parity_flat);
+    /* Same marker but non-empty nested meta; it changes bytes, not the id. */
+    uint8_t parity_nested[sizeof(parity_flat) + 9];
+    uint8_t flat[16];
+    if (fss_meta_find(oversized_offset, sizeof(oversized_offset), "x", NULL, NULL) ||
+        fss_meta_find(oversized_size, sizeof(oversized_size), "x", NULL, NULL)) {
+        printf("  FAIL oversized CBOR field offset/size was accepted\n"); fails++;
+    } else {
+        printf("  ok   oversized CBOR field offset/size rejected\n");
+    }
+    if (fss_meta_flatten(malformed_serializable, sizeof(malformed_serializable),
+                         flat, sizeof(flat), NULL) >= 0) {
+        printf("  FAIL malformed serializable value was accepted\n"); fails++;
+    } else {
+        printf("  ok   malformed serializable value rejected\n");
+    }
+    if (fss_meta_flatten(true_serializable, sizeof(true_serializable),
+                         flat, sizeof(flat), NULL) != (long)sizeof(true_serializable) ||
+        fss_meta_flatten(false_serializable, sizeof(false_serializable),
+                         flat, sizeof(flat), NULL) != 1 || flat[0] != 0x80) {
+        printf("  FAIL proper serializable booleans were not handled\n"); fails++;
+    } else {
+        printf("  ok   proper serializable booleans accepted\n");
+    }
+    if (fss_meta_flatten(noncanonical_empty_array, sizeof(noncanonical_empty_array),
+                         flat, sizeof(flat), NULL) >= 0) {
+        printf("  FAIL non-canonical CBOR was accepted\n"); fails++;
+    } else {
+        printf("  ok   non-canonical CBOR rejected\n");
+    }
+    {
+        uint64_t id_live = 0, id_absent = 0, id_nested = 0;
+        uint8_t parity_out[512];
+        long n_live = fss_meta_flatten(parity_live, sizeof(parity_live), parity_out, sizeof(parity_out), &id_live);
+        long n_absent = fss_meta_flatten(parity_no_typeid, parity_no_typeid_len, parity_out, sizeof(parity_out), &id_absent);
+        /* Replace submeta: [] with [{qname:"z"}], retaining canonical order. */
+        size_t p = 0;
+        for (size_t i = 0; i < sizeof(parity_flat); ++i) {
+            if (i + 1 < sizeof(parity_flat) && parity_flat[i] == 0x67 && parity_flat[i + 1] == 's' &&
+                i + 8 < sizeof(parity_flat) && parity_flat[i + 8] == 0x80) {
+                memcpy(parity_nested + p, parity_flat + i, 8); p += 8;
+                parity_nested[p++] = 0x81; parity_nested[p++] = 0xa1;
+                parity_nested[p++] = 0x65; memcpy(parity_nested + p, "qname", 5); p += 5;
+                parity_nested[p++] = 0x61; parity_nested[p++] = 'z';
+                i += 8;
+            } else parity_nested[p++] = parity_flat[i];
+        }
+        long n_nested = fss_meta_flatten(parity_nested, p, parity_out, sizeof(parity_out), &id_nested);
+        if (n_live != (long)sizeof(parity_flat) ||
+            fss_meta_flatten(parity_live, sizeof(parity_live), parity_out, sizeof(parity_out), NULL) != n_live ||
+            memcmp(parity_out, parity_flat, sizeof(parity_flat)) != 0 ||
+            n_absent != (long)sizeof(parity_flat) || id_live != id_absent ||
+            id_live != fss_fnv1a64(parity_id_meta, sizeof(parity_id_meta)) ||
+            n_nested <= 0 || id_nested != id_live) {
+            printf("  FAIL compiler parity flatten/id vectors\n"); fails++;
+        } else {
+            printf("  ok   TypeId, nested submeta, and in_hash:false parity vectors\n");
+        }
+    }
 
     printf("resolve bus:: fields from FSS_TLM_META by qname:\n");
     check("bus::Locator",          EXP_LOCATOR,   &fails);
@@ -94,6 +206,38 @@ int main(void) {
         printf("  ok   cache resolve bus::Status off=%u (both lookups)\n", c1);
     }
     fss_meta_cache_destroy(cache);
+
+    /* Long qnames that share the old fixed-cache prefix must stay distinct. */
+    {
+        uint8_t long_meta[256];
+        char long_a[65], long_b[65];
+        size_t p = 0;
+        memset(long_a, 'q', sizeof(long_a) - 1);
+        memcpy(long_b, long_a, sizeof(long_a));
+        long_a[63] = 'a'; long_b[63] = 'b';
+        long_a[64] = long_b[64] = '\0';
+        long_meta[p++] = 0x82;             /* array(2) */
+        for (int entry = 0; entry < 2; ++entry) {
+            const char *name = entry ? long_b : long_a;
+            long_meta[p++] = 0xA3;         /* map(3) */
+            long_meta[p++] = 0x65; memcpy(long_meta + p, "qname", 5); p += 5;
+            long_meta[p++] = 0x78; long_meta[p++] = 64;
+            memcpy(long_meta + p, name, 64); p += 64;
+            long_meta[p++] = 0x6B; memcpy(long_meta + p, "byte_offset", 11); p += 11;
+            long_meta[p++] = (uint8_t)(entry + 1);
+            long_meta[p++] = 0x69; memcpy(long_meta + p, "byte_size", 9); p += 9;
+            long_meta[p++] = 1;
+        }
+        cache = fss_meta_cache_create();
+        uint32_t lo_a = 0, lo_b = 0;
+        int long_ok = cache &&
+            fss_meta_resolve(cache, 0x1234, long_meta, p, long_a, &lo_a, NULL) &&
+            fss_meta_resolve(cache, 0x1234, long_meta, p, long_b, &lo_b, NULL) &&
+            lo_a == 1 && lo_b == 2;
+        fss_meta_cache_destroy(cache);
+        if (!long_ok) { printf("  FAIL long qname cache prefix collision\n"); fails++; }
+        else          printf("  ok   long qname cache entries match exactly\n");
+    }
 
     /* Field iteration surfaces layout + length_at (what a wire serializer needs).
      * bus::Data must report layout fss:local-ptr with length_at bus::Length. */

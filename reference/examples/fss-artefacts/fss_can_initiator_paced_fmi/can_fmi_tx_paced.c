@@ -107,7 +107,7 @@ typedef struct {
     int              produced;
     uint64_t         produce_every; /* quanta between emissions (= period_us)    */
     uint64_t         produce_max;   /* total frames to emit (= "frames")         */
-    int              ts_stop, ts_running;
+    int              ts_stop, ts_running, fmi_failed;
     /* upward readiness wave */
     int              wired, downstream_ready, n_downstream;
     int              chain_classified;
@@ -215,6 +215,15 @@ static void emit_reg_write(node_t *n, uint32_t id, uint16_t dlc, const uint8_t *
     if (n->socket.send) n->socket.send(n->socket.send_ctx, &c);
 }
 
+/* Warning supplies usable FMI results.  A discarded, terminated, or partial
+ * step must not be treated as a produced frame. */
+static int fmi_step_completed(fss_fmi_step_result_t result)
+{
+    return (result.status == FSS_FMI_STATUS_OK ||
+            result.status == FSS_FMI_STATUS_WARNING) &&
+           !result.terminate_simulation && !result.early_return;
+}
+
 /* Clock thread: advance now by quantum, every PRODUCE_EVERY quanta drive the FMU
  * once at fmu_time (NOT now_ps) to harvest the next CanTransmit op.  Emission is
  * paced to the federation clock; the FMU step is decoupled from now_ps. */
@@ -249,12 +258,41 @@ static void *clock_thread(void *arg)
         /* Every produce_every quanta and still below cap: drive FMU once. */
         if (quantum_count % n->produce_every == 0 && (uint64_t)produced < n->produce_max) {
             double ft = n->fmu_time;
-            fss_fmi_enter_event(n->fmi);
-            fss_fmi_advance(n->fmi, ft, FMU_STEP_SIZE);
+            int fmu_ok = fss_fmi_enter_event_status(n->fmi) <= FSS_FMI_STATUS_WARNING &&
+                fmi_step_completed(fss_fmi_advance_status(n->fmi, ft, FMU_STEP_SIZE));
+            if (!fmu_ok) {
+                /* The operation runs on the async clock.  Stop it and propagate
+                 * the FSS failure through the normal open-window teardown. */
+                pthread_mutex_lock(&n->mu);
+                n->fmi_failed = 1;
+                n->ts_stop = 1;
+                pthread_cond_broadcast(&n->cv);
+                pthread_mutex_unlock(&n->mu);
+                break;
+            }
             n->fmu_time += FMU_STEP_SIZE;
-            if (fss_fmi_get_clock(n->fmi, VR_TX_CLOCK)) {
+            int tx_clock = 0;
+            fss_fmi_status_t status = fss_fmi_get_clock_status(n->fmi, VR_TX_CLOCK, &tx_clock);
+            if (status != FSS_FMI_STATUS_OK && status != FSS_FMI_STATUS_WARNING) {
+                pthread_mutex_lock(&n->mu);
+                n->fmi_failed = 1;
+                n->ts_stop = 1;
+                pthread_cond_broadcast(&n->cv);
+                pthread_mutex_unlock(&n->mu);
+                break;
+            }
+            if (tx_clock) {
                 const void *op = NULL; size_t oplen = 0;
-                if (fss_fmi_get_binary(n->fmi, VR_TX_DATA, &op, &oplen) == 0 && op &&
+                status = fss_fmi_get_binary_status(n->fmi, VR_TX_DATA, &op, &oplen);
+                if (status != FSS_FMI_STATUS_OK && status != FSS_FMI_STATUS_WARNING) {
+                    pthread_mutex_lock(&n->mu);
+                    n->fmi_failed = 1;
+                    n->ts_stop = 1;
+                    pthread_cond_broadcast(&n->cv);
+                    pthread_mutex_unlock(&n->mu);
+                    break;
+                }
+                if (op &&
                     oplen >= sizeof(fmi3LsBusCanOperationCanTransmit)) {
                     const fmi3LsBusCanOperationCanTransmit *t = op;
                     emit_reg_write(n, (uint32_t)t->id, (uint16_t)t->dataLength, t->data);

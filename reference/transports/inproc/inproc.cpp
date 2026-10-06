@@ -147,6 +147,18 @@ fss_transport_name(void)
     return "inproc";
 }
 
+extern "C" FSS_EXPORT uint32_t
+fss_transport_abi_version(void)
+{
+    return FSS_TRANSPORT_ABI_VERSION;
+}
+
+extern "C" FSS_EXPORT uint64_t
+fss_transport_capabilities(void)
+{
+    return FSS_TRANSPORT_CAP_CHANNEL_ABI;
+}
+
 extern "C" FSS_EXPORT fss_transport_t *
 fss_transport_create(const char * /*config*/)
 {

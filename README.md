@@ -41,7 +41,7 @@ bindings, transports — is convention layered on that one mechanism.
 
 ## Status
 
-Working draft (v0.1).  The carrier mechanism, field-type profile, and
+Working draft (v0.2.0).  The carrier mechanism, field-type profile, and
 atom registry are stable.  Specific values noted as **WORKING CANDIDATE**
 in the spec (notably the hash function `FNV-1a-64`) are subject to
 change before standardisation.
@@ -62,7 +62,6 @@ The repo is organised in three tiers.  See
 ```
 docs/
 ├── spec/              ★ NORMATIVE — the FSS specification (7 documents)
-├── slides/            overview deck (Marp)
 └── design/            design notes (open issues, exploration)
 
 abi/                   ★ NORMATIVE — reference C ABI (carrier, endpoint, transport, artefact)

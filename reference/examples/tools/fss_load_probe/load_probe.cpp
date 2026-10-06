@@ -238,6 +238,16 @@ int sc_main(int argc, char *argv[])
         std::fprintf(stderr, "dlopen transport %s: %s\n", argv[1], dlerror());
         return 1;
     }
+    auto *abi_version = reinterpret_cast<fss_transport_abi_version_fn_t>
+        (dlsym(dl, "fss_transport_abi_version"));
+    auto *capabilities = reinterpret_cast<fss_transport_capabilities_fn_t>
+        (dlsym(dl, "fss_transport_capabilities"));
+    if (!abi_version || !capabilities ||
+        !fss_transport_abi_compatible(abi_version(), capabilities())) {
+        std::fprintf(stderr, "transport ABI query/capability check failed\n");
+        dlclose(dl);
+        return 1;
+    }
     typedef fss_transport_t *(*create_fn_t)(const char *);
     typedef void             (*destroy_fn_t)(fss_transport_t *);
     auto *create_fn  = reinterpret_cast<create_fn_t> (dlsym(dl, "fss_transport_create"));

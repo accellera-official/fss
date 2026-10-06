@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(fss
-    VERSION       0.1.0
+    VERSION       0.2.0
     LANGUAGES     C CXX
     DESCRIPTION   "Federated Simulation Standard — reference implementations & examples"
     HOMEPAGE_URL  "https://github.com/fss-standard"
@@ -13,7 +13,6 @@ project(fss
 
 option(FSS_BUILD_EXAMPLES   "Build example projects"                      ON)
 option(FSS_BUILD_DOCS       "Render markdown spec/design via pandoc"     OFF)
-option(FSS_BUILD_SLIDES     "Render Marp slide deck to PDF/HTML"         OFF)
 
 # Fetch heavy third-party dependencies on demand.  All default OFF so
 # `cmake -B build` is fast for users who only want the in-proc demo.
@@ -101,11 +100,21 @@ if(FSS_FETCH_FMI)
     endif()
 endif()
 
-# Zenoh-c — network / cross-host transport (transports/zenoh).  zenoh-c builds
-# via cargo through its own CMakeLists, so it drops straight into CPM like the
-# other fetched deps; it exports the target zenohc::lib.  Plain network
-# primitives only — the UNSTABLE_API / SHARED_MEMORY features stay OFF.
+# Zenoh-c — optional network / cross-host transport (transports/zenoh). zenoh-c
+# builds via Cargo through its own CMakeLists and exports zenohc::lib. Building
+# the fss_zenoh module needs compatible C and Rust toolchains, linker, and host
+# architecture. zenohc::lib can be static, so it must be PIC-capable when this
+# platform requires it for a loadable module. Plain network primitives only —
+# the UNSTABLE_API / SHARED_MEMORY features stay OFF.
 if(FSS_FETCH_ZENOH)
+    # On macOS, Rust dylibs can have LINKEDIT compatibility issues when linked
+    # into FSS loadable modules. Build zenoh-c as a static archive instead,
+    # without changing the global BUILD_SHARED_LIBS policy for FSS targets.
+    if(DEFINED BUILD_SHARED_LIBS)
+        set(_fss_build_shared_libs_was_defined TRUE)
+        set(_fss_build_shared_libs_previous_value "${BUILD_SHARED_LIBS}")
+    endif()
+    set(BUILD_SHARED_LIBS OFF)
     CPMAddPackage(
         NAME       zenoh-c
         GITHUB_REPOSITORY eclipse-zenoh/zenoh-c
@@ -113,6 +122,13 @@ if(FSS_FETCH_ZENOH)
         OPTIONS    "ZENOHC_BUILD_WITH_UNSTABLE_API OFF"
                    "ZENOHC_BUILD_WITH_SHARED_MEMORY OFF"
     )
+    if(_fss_build_shared_libs_was_defined)
+        set(BUILD_SHARED_LIBS "${_fss_build_shared_libs_previous_value}")
+    else()
+        unset(BUILD_SHARED_LIBS)
+    endif()
+    unset(_fss_build_shared_libs_was_defined)
+    unset(_fss_build_shared_libs_previous_value)
 endif()
 
 # ----------------------------------------------------------------------------
@@ -158,7 +174,8 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/reference/languages/core-c/CMakeLists.txt)
     add_subdirectory(reference/languages/core-c)
 endif()
 
-# Transports — one per wire (in-proc today; zenoh, shm later).
+# Transports — one implementation per wire: in-process, shared memory, and,
+# when FSS_FETCH_ZENOH=ON, Zenoh.
 # All transport plugins land in ONE directory so an agent can resolve a bare
 # transport NAME (carried in control::instr) to libfss_<name>.<ext> on a single
 # search path (FSS_TRANSPORT_DIR), rather than being handed a full path per edge.
@@ -198,10 +215,6 @@ if(FSS_BUILD_DOCS)
     add_subdirectory(docs)
 endif()
 
-if(FSS_BUILD_SLIDES)
-    add_subdirectory(docs/slides)
-endif()
-
 # ----------------------------------------------------------------------------
 # reference/tools/ — standalone Python tooling
 # ----------------------------------------------------------------------------
@@ -226,7 +239,6 @@ message(STATUS "FSS configuration summary")
 message(STATUS "  CMAKE_BUILD_TYPE       : ${CMAKE_BUILD_TYPE}")
 message(STATUS "  FSS_BUILD_EXAMPLES     : ${FSS_BUILD_EXAMPLES}")
 message(STATUS "  FSS_BUILD_DOCS         : ${FSS_BUILD_DOCS}")
-message(STATUS "  FSS_BUILD_SLIDES       : ${FSS_BUILD_SLIDES}")
 message(STATUS "  FSS_FETCH_SYSTEMC      : ${FSS_FETCH_SYSTEMC}")
 message(STATUS "  FSS_SYSTEMC_PATH       : ${FSS_SYSTEMC_PATH}")
 message(STATUS "  FSS_FETCH_CCI          : ${FSS_FETCH_CCI}")

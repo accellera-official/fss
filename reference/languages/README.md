@@ -8,7 +8,7 @@ the word "binding" can mean in FSS — keep them separate:
 
 | kind | what | lives in |
 |---|---|---|
-| **language binding** (here) | per-language realization of the C ABI types + transport/artefact calls. Carrier-agnostic. | `reference/languages/<lang>/` |
+| **language binding** (here) | per-language realization of the C ABI types and artefact/endpoint calls. Carrier-agnostic. | `reference/languages/<lang>/` |
 | **carrier accessor binding** | typed get/set for *one* carrier in a language (e.g. the TLM carrier's fields). Carrier-specific. | `known_carriers/<c>/bindings/<lang>/`, `protocols/<p>/bindings/<lang>/` |
 
 **The amount of binding needed is inversely proportional to how close the
@@ -18,15 +18,15 @@ language is to C.** The ABI *is* C, so:
 |---|---|---|---|
 | C | — | none — the ABI is C; a model includes `abi/` headers directly | n/a |
 | C (carrier helpers) | `core-c/` | carrier-agnostic meta resolver (`fss/c/meta.h`), wire serialiser (`fss/c/wire.h`), runtime hash (`fss/c/meta_hash.h`) — compiled per consumer, not a shared lib | working (`c_meta_resolver`, `c_wire_serializer`, `c_meta_hash`) |
-| C++ / SystemC | `systemc-tlm/` | artefact wrapper (`fss/systemc_tlm/artefact.h`) + carrier↔`tlm_generic_payload` translation | working (drives `fss_sc_*` federations, `fss_spi_memory_systemc_load`) |
+| C++ / SystemC | `systemc-tlm/` | artefact wrapper (`fss/systemc_tlm/artefact.h`) + carrier↔`tlm_generic_payload` translation | working (`tlm_live_gp_serialize` unit test; `fss_spi_memory_systemc_load` artefact-load smoke test) |
 | Rust | `rust/` | `#[repr(C)]` ABI mirror + `fss_export_artefact!` macro | working (`rust_binding`, `can_rust`, `fss_can_inproc_to_rust`) |
 | Python | `python/` | ctypes ABI mirror (`fss.py`): Python as host/driver or cross-process sink | working (`python_binding`, `can_python`, `fss_can_shm_to_python`) |
-| Python (loader) | `python-loader/` | C cdylib that embeds CPython so a `.py` model is itself a `dlopen`'d artefact (`open()`-able like any other) | working (`platform_can_*_python`) |
+| Python (loader) | `python-loader/` | C cdylib that embeds CPython so a `.py` model is a loadable artefact | working (`agent_can_*_python`) |
 | FMI / FMU | `fmi/` | FMI-3.0 import plumbing (`fmi.h`/`fmi.c`): struct mirrors, dlopen helpers, FMI-LS-BUS slot offset extraction. Carrier wrapping and artefact export live in `reference/examples/` (CAN FMI examples). | working (`can_fmi_roundtrip`) |
 
-`bind` and `send` are **transport** operations (docs/spec/05 §Transport), not
-part of a language binding — a model calls them through a transport's vtable
-(`reference/transports/<name>/`).
+Channel creation and endpoint attachment are **transport** operations, not part
+of a language binding.  After an initiator attach, a model invokes its installed
+endpoint `send` callback; it does not call a transport on the data hot path.
 
 Each binding is **hand-written** (no generator — see `docs/design/open-issues.md`
 §10) and was written when a federation actually crossed into that language,

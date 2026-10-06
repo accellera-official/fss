@@ -128,7 +128,7 @@ typedef struct {
     uint64_t         peer_upper[MAX_TIME_PEERS];
     int              peer_seen[MAX_TIME_PEERS];
     double           sim_time;     /* FMU time accumulator */
-    int              ts_stop, ts_running;
+    int              ts_stop, ts_running, fmi_failed;
     /* upward readiness wave */
     int              wired, downstream_ready, n_downstream;
     int              chain_classified;
@@ -246,6 +246,10 @@ static int tx_receive(void *self, fss_carrier_t *c)
 {
     node_t *n = (node_t *)self;
     if (!n->ready || !c || !c->data_ptr || !c->meta_ptr) return FSS_SEND_NO_RECEIVER;
+    pthread_mutex_lock(&n->mu);
+    int fmi_failed = n->fmi_failed;
+    pthread_mutex_unlock(&n->mu);
+    if (fmi_failed) return FSS_SEND_NO_RECEIVER;
 
     uint32_t o_op, o_loc, o_len, o_data, o_stat, sz_op, sz_loc, sz_len, sz;
     if (!node_field(n, c, "bus::Operation", &o_op,   &sz_op)  ||
@@ -314,30 +318,46 @@ static int tx_receive(void *self, fss_carrier_t *c)
 
 /* Drain one queued request: feed FMU (enter_event + set Rx + advance by FMU_STEP),
  * harvest Tx, emit fmican::frame.  Called from the clock thread (sole FMU driver). */
-static void fmu_drain_one(node_t *n, const queued_tx_t *req)
+/* Warning supplies usable FMI results.  Discard, termination, and early return
+ * do not complete this fixed-time operation. */
+static int fmi_step_completed(fss_fmi_step_result_t result)
+{
+    return (result.status == FSS_FMI_STATUS_OK ||
+            result.status == FSS_FMI_STATUS_WARNING) &&
+           !result.terminate_simulation && !result.early_return;
+}
+
+static int fmu_drain_one(node_t *n, const queued_tx_t *req)
 {
     uint8_t op_buf[OP_BUF_SIZE];
     fmi3LsBusUtilBufferInfo info;
     FMI3_LS_BUS_BUFFER_INFO_INIT(&info, op_buf, OP_BUF_SIZE);
     FMI3_LS_BUS_CAN_CREATE_OP_CAN_TRANSMIT(&info, req->id, /*ide=*/0, /*rtr=*/0,
                                             req->dlc, req->payload);
-    if (!info.status) return;
+    if (!info.status) return 0;
     size_t op_len = (size_t)FMI3_LS_BUS_BUFFER_LENGTH(&info);
 
     /* Use FMU_STEP_SIZE for the drain step (like the plain controller) — the FMU
      * is event-driven on Rx, and a tiny capped dt may not fire Tx. */
     double t = n->sim_time;
-    fss_fmi_enter_event(n->fmi);
-    fss_fmi_set_clock(n->fmi, VR_RX_CLOCK);
-    fss_fmi_set_binary(n->fmi, VR_RX_DATA, op_buf, op_len);
-    fss_fmi_advance(n->fmi, t, FMU_STEP_SIZE);
+    if (fss_fmi_enter_event_status(n->fmi) > FSS_FMI_STATUS_WARNING ||
+        fss_fmi_set_clock(n->fmi, VR_RX_CLOCK) != 0 ||
+        fss_fmi_set_binary(n->fmi, VR_RX_DATA, op_buf, op_len) != 0)
+        return 0;
+    if (!fmi_step_completed(fss_fmi_advance_status(n->fmi, t, FMU_STEP_SIZE)))
+        return 0;
     n->sim_time += FMU_STEP_SIZE;
 
-    if (!fss_fmi_get_clock(n->fmi, VR_TX_CLOCK)) return;
+    int tx_clock = 0;
+    fss_fmi_status_t status = fss_fmi_get_clock_status(n->fmi, VR_TX_CLOCK, &tx_clock);
+    if (status != FSS_FMI_STATUS_OK && status != FSS_FMI_STATUS_WARNING)
+        return 0;
+    if (!tx_clock) return 1;
     const void *txop = NULL; size_t txlen = 0;
-    if (fss_fmi_get_binary(n->fmi, VR_TX_DATA, &txop, &txlen) != 0 || !txop ||
-        txlen < sizeof(fmi3LsBusCanOperationCanTransmit))
-        return;
+    status = fss_fmi_get_binary_status(n->fmi, VR_TX_DATA, &txop, &txlen);
+    if (status != FSS_FMI_STATUS_OK && status != FSS_FMI_STATUS_WARNING)
+        return 0;
+    if (!txop || txlen < sizeof(fmi3LsBusCanOperationCanTransmit)) return 1;
     /* Ship the FMI-LS-BUS operation VERBATIM as fmican::frame: no repack.  The
      * carrier's data region IS the packed fmi3LsBusCanOperationCanTransmit the FMU
      * produced; FSS_FMICAN_META describes where id/ide/rtr/dataLength/data sit
@@ -348,6 +368,7 @@ static void fmu_drain_one(node_t *n, const queued_tx_t *req)
     out.data_ptr = (void *)txop; out.data_size = txlen;
     out.meta_ptr = (void *)FSS_FMICAN_META; out.meta_size = FSS_FMICAN_META_LEN;
     if (n->can_tx.send) n->can_tx.send(n->can_tx.send_ctx, &out);
+    return 1;
 }
 
 /* Clock thread: advance now per quantum, drain queue every DRAIN_EVERY quanta,
@@ -389,13 +410,24 @@ static void *clock_thread(void *arg)
         }
         pthread_mutex_unlock(&n->mu);
 
+        int fmu_ok;
         if (have) {
-            fmu_drain_one(n, &req);
+            fmu_ok = fmu_drain_one(n, &req);
         } else {
             /* Idle step: keep FMU time in sync (capped dt like the device). */
             double dt = (double)(next - old_now) / 1e12;
-            fss_fmi_step(n->fmi, n->sim_time, dt);
-            n->sim_time += dt;
+            fmu_ok = fmi_step_completed(fss_fmi_step_status(n->fmi, n->sim_time, dt));
+            if (fmu_ok) n->sim_time += dt;
+        }
+        if (!fmu_ok) {
+            /* The operation runs on the async clock.  Stop it and propagate the
+             * FSS failure through the standard open-window teardown. */
+            pthread_mutex_lock(&n->mu);
+            n->fmi_failed = 1;
+            n->ts_stop = 1;
+            pthread_cond_broadcast(&n->cv);
+            pthread_mutex_unlock(&n->mu);
+            break;
         }
 
         /* Send window to both peers each quantum. */

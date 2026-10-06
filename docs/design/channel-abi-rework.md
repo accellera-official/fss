@@ -1,10 +1,13 @@
 # Channel/transport ABI rework (v0.2 design)
 
-Status: **DESIGN, not yet implemented.** Agreed on branch `fss-poc-rework`
-during the Phase-5b review. This document is the execution plan; a future
-agent should be able to carry it out from here. The current PoC (v0.1) stays
-green throughout; this is staged as **v0.2**, described in the paper as the
-intended shape and implemented behind the existing matrix baseline.
+> **Historical design record; implementation completed.** This document was
+> the v0.2 execution plan on `fss-poc-rework`.  Its channel/attach ABI is now
+> implemented in `abi/include/fss/transport_abi.h` and the reference transports.
+> Read the ABI header and `docs/design/repo-vs-impl.md` for current behavior.
+> Remaining TODO and staged wording below are retained as history, not a current
+> implementation plan.
+> The normative specification remains the authority for published claims and
+> semantics; implementation-specific details here do not amend it.
 
 ## Why
 
@@ -56,6 +59,12 @@ in place. True B-originates-to-A needs a *separate* channel. Because direction
 is real, each attach must state its role. A `BIDI` role (a target that may also
 originate) is **deferred to a later step**; start with `INITIATOR` / `TARGET`,
 which covers everything we have plus fan-out.
+
+`round_trip` is computed by the composition compiler or binder from the
+planned carriers (`mutable_by:'target'`), then passed to `channel()` as a
+medium-compatibility hint.  The transport does not receive the atom semantics;
+carrier ids and optional id hints do not let it infer them.  It can provision a
+reply path from the hint, but it is not the semantic authority.
 
 ### D3. Carrier type on a channel is INDICATIVE, not prescriptive.
 **Correction to an earlier over-strong idea.** A channel may carry *many*
@@ -148,6 +157,8 @@ Reduced transport-plugin vtable (illustrative, C):
 ```c
 /* factory symbols (unchanged in spirit) */
 const char      *fss_transport_name(void);          /* short stable name */
+uint32_t         fss_transport_abi_version(void);   /* packed major/minor */
+uint64_t         fss_transport_capabilities(void);  /* required vtable bits */
 fss_transport_t *fss_transport_create(const char *config);
 void             fss_transport_destroy(fss_transport_t *t);
 
@@ -179,6 +190,12 @@ struct fss_transport {
     int (*send_to)(void *self, fss_channel_t *ch, fss_carrier_t *carrier);
 };
 ```
+
+For the implemented binary-loader ABI, a host admits a plugin by resolving and
+calling the version and capability exports first, checking compatible major and
+minor plus `FSS_TRANSPORT_CAP_CHANNEL_ABI`, then resolving the factories and
+name, verifying the selected name, and only then creating or using its vtable.
+This is an implementation ABI rule, not a new protocol-level rule.
 
 Gone from the vtable: `open`, `close`, `get_endpoint` (node construction/lookup
 — moves out, per issue 1 / D5). Gone from the orchestrator's vocabulary: the
@@ -388,17 +405,16 @@ Why it matters and why it's painful:
   earns its keep. Faking TLM everywhere sidesteps the bridge entirely.
 - **Performance will move, likely for the worse.** Today the non-C++ side is a
   zero-bridge memcpy into a TLM-shaped buffer; genuine native carriers mean real
-  per-hop translation (atom-resolve or an explicit bridge), so the `tab:perf`
-  numbers in the paper will change. Budget for it; re-measure.
+   per-hop translation (atom-resolve or an explicit bridge), so the current
+   performance measurements will change. Budget for it; re-measure.
 - **Painful:** each binding grows its own native carrier composition + a bridge
   to/from the neighbour's carrier; the CAN example's hop-1 may cease to be a
   single shared `tlm::transaction`. Touches the atom catalogue (CAN atoms as
   first-class, not inline `can::Ide`), the compositions, and every non-C++
   artefact.
 
-Paper note: `docs/papers/main-fss.tex` §Results is currently honest-by-omission
-here; when this lands, revisit the worked-example framing (it presently says all
-four languages emit `tlm::transaction`, which is the cheat).
+When this lands, revise the worked-example framing: all four languages currently
+emit `tlm::transaction`, which is the shortcut described above.
 
 ## Cross-references
 
@@ -409,5 +425,3 @@ four languages emit `tlm::transaction`, which is the cheat).
 - Existing rules this generalises: `docs/spec/00-object-model.md` (fan-in/out),
   `docs/spec/04-protocols.md` (directionality derived from `mutable_by:'target'`),
   `docs/spec/05-abi-conventions.md` (current ABI conventions).
-- Paper: `docs/papers/main-fss.tex` §"The ABIs" — to be rewritten to describe
-  this intended shape at the interface level, without code detail.

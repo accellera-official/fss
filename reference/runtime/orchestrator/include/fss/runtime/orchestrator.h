@@ -15,7 +15,7 @@
  * groups live here:
  *
  *   1. Transport plumbing (shared with the agent): load a transport plugin by
- *      the standard factory symbols, retry create against a not-yet-ready peer,
+ *      the ABI queries and standard factory symbols, retry create against a not-yet-ready peer,
  *      and build the kind-aware channel config / bind-locator strings (shm vs
  *      zenoh).  The agent constructs on inproc and channels on shm/zenoh; the
  *      orchestrator builds its own half of each cross edge.
@@ -55,17 +55,17 @@ extern "C" {
 #define FSS_SIM_STOPPED    5u
 
 /* ── transport plugin loading ───────────────────────────────────────────────
- * A transport is a plugin exporting the standard factory symbols; the runtime
- * resolves only those (never a per-transport symbol — the inbound sink is
- * installed through the vtable's attach(..., FSS_ROLE_TARGET) slot). */
+ * A transport exports ABI query symbols plus the standard factory symbols.  The
+ * runtime validates the queries before it resolves a factory or reads a vtable;
+ * the inbound sink is installed through attach(..., FSS_ROLE_TARGET). */
 typedef fss_transport_t *(*fss_create_fn_t)(const char *);
 typedef void             (*fss_destroy_fn_t)(fss_transport_t *);
 
-/* The agent's construction transport (in-proc): factory symbols only. */
+/* The agent's construction transport (in-proc), after ABI negotiation. */
 typedef struct { void *dl; fss_create_fn_t create; fss_destroy_fn_t destroy; } fss_inproc_lib;
 int  fss_load_inproc(const char *plugin, fss_inproc_lib *lib);
 
-/* A cross-process CHANNEL transport (shm or zenoh): factory symbols only; the
+/* A cross-process CHANNEL transport (shm or zenoh), after ABI negotiation; the
  * receive sink is installed via t->attach(..., FSS_ROLE_TARGET). */
 typedef struct { void *dl; fss_create_fn_t create; fss_destroy_fn_t destroy; } fss_chan_lib;
 int  fss_load_channel(const char *plugin, fss_chan_lib *lib);

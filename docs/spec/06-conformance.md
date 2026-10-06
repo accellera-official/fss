@@ -21,18 +21,19 @@ A conforming implementation MUST:
    constructs.
 
 4. **Identity computation** — compute the carrier id as the
-   canonical-meta hash, applying the sub-meta exclusion rule and the
+    canonical-meta hash, retaining a sub-meta marker while excluding its
+    nested `submeta` contents, and applying the
    `in_hash` exclusion rule (see [02-encodings.md](02-encodings.md)
    §Atom attributes).  Treat ids as opaque except for equality.
 
-5. **Atom registry** — when constructing meta entries, use qnames
-   exactly as registered in `atoms/`; do not redefine
-   registered atoms with different types or widths.
+5. **Shared names** — preserve qnames in a meta when communicating
+     parties use them for field resolution.  The relevant atom records MAY
+     come from the reference vocabulary, an independently agreed vocabulary,
+     or inline composition records; Tier-1 requires no global qname registry.
 
-6. **Hash function** — once the standard fixes a hash function,
-   use it.  Until then, the working candidate is **FNV-1a-64**;
-   implementations targeting interoperability with the FSS reference
-   stack SHOULD use FNV-1a-64.
+6. **Hash profile** — agree on a hash function before comparing carrier
+    ids.  FNV-1a-64 is the reference working candidate, not a final
+    standard value.
 
 7. **Identify before consuming** — a receiver MUST identify a carrier
    before consuming its data-region bytes: it MUST either recognise the
@@ -57,8 +58,8 @@ interoperable at the carrier level:
 - The artefact entry-point ABI ([05-abi-conventions.md](05-abi-conventions.md) §Artefact).
 - The endpoint struct ([05-abi-conventions.md](05-abi-conventions.md) §Endpoint).
 - Atom role/phase annotations (`mutable_by`, `read_by`, `phase`) and
-  prose `description` — these are atom-registry documentation resolved by
-  `qname`; they are never part of the transmitted meta (see
+  prose `description` — these are source atom-record documentation that may
+  be associated by `qname`; they are never part of the transmitted meta (see
   [01-carrier.md](01-carrier.md) §What the meta carries) and a consumer
   need not act on them.
 
@@ -69,6 +70,14 @@ transport family, however, they are normative: artefacts and transports
 built independently and loaded into one process MUST agree on these
 struct layouts and symbol names to interoperate.
 
+Within that binary-loader family, a transport plugin MUST export the packed ABI
+version and capability queries as well as the create, destroy, and name
+symbols.  Before calling a factory or dereferencing a vtable, a host MUST
+check: matching ABI major; plugin minor at least its required minor; and all
+bits in `FSS_TRANSPORT_CAP_CHANNEL_ABI`.  It MUST then verify the exported
+name against the selected transport name.  These loader requirements apply to
+the reference binary-loader ABI, not to Tier-1 carrier conformance.
+
 ## Working-candidate values
 
 The following spec value is subject to change before standardisation:
@@ -76,18 +85,12 @@ The following spec value is subject to change before standardisation:
 - Hash function: FNV-1a-64 (working candidate; the single genuinely
   undecided open question).
 
-Implementations targeting interoperability with the FSS reference
-stack MUST track the working candidate; once standardisation is
-complete, implementations MUST follow the standardised value.
+Implementations targeting interoperability with the FSS reference stack
+should use the working candidate until the value is standardised.
 
 The `core::` namespace contents beyond `core::Extensions`, and the
-temporal-annotation vocabulary (`mutable_by`, `read_by`, `phase`
-roles) are part of the Tier-2 standard vocabulary curated by the FSS
-Working Group — versioned, intended normative, and evolving through
-the WG process.  They are NOT frozen but they are NOT working
-candidates in the same sense: they are the WG's current ratified set,
-and an implementation MUST use registered qnames exactly as the WG has
-specified (conformance req. 5).
+temporal-annotation vocabulary (`mutable_by`, `read_by`, `phase` roles),
+are reference vocabulary that may evolve independently of Tier-1.
 
 ## Out of scope of the Tier-1 spec
 
@@ -102,6 +105,7 @@ The Tier-1 mechanism (this spec document set) does NOT define:
   free to define their own equivalents.
 - Discovery and configuration.  These are protocol concerns, not
   spec concerns.
+- Typed configuration, BIDI channels, and the final hash-function choice.
 - Lifecycle and time advancement beyond the carrier mechanism.
   The `sim::event` carrier (in `protocols/sim-events/`) is the
   defined vehicle; multi-message phase choreography is design-pending.

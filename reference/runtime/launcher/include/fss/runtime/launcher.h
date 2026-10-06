@@ -25,6 +25,7 @@
 #define FSS_RUNTIME_LAUNCHER_H
 
 #include <sys/types.h>   /* pid_t */
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -40,6 +41,13 @@ typedef struct {
     const char *breadcrumb;      /* JSON: which control transport to load + its config (phone-home) */
     int         frames;          /* completion bound */
     int         period_us;
+    /* Private two-phase launcher barrier.  Negative fds disable it, preserving
+     * standalone-agent behaviour.  Valid low descriptors are duplicated above
+     * stderr before exec.  The child writes ATTACHED/TRANSPORT_READY/READY and
+     * reads nonce-validated PROBE, RELEASE, then post-READY STOP commands. */
+    int         status_fd;
+    int         release_fd;
+    uint64_t    barrier_nonce;
 } fss_born_with;
 
 /* fork + execv `agent_path`, marshalling `bw` onto its argv.  Returns the child

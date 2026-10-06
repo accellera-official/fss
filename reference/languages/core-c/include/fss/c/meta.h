@@ -90,16 +90,18 @@ int fss_meta_field_at(const void *meta, uint64_t meta_size, int idx,
  * marker).  A wire transport must DROP them before transmitting, and the
  * resulting carrier is a DISTINCT carrier with its OWN id.  fss_meta_flatten
  * produces that flat meta — every entry whose `serializable` is false is
- * removed — and its id (the FNV-1a-64 of the flat meta), so the transport can
- * stamp the wire frame with the flat id instead of the live id.  Without this a
+ * removed — and its id.  The flat meta retains `in_hash:false` entries and
+ * nested sub-meta exactly as transmitted.  Its id is instead FNV-1a-64 over
+ * the compiler's id projection: `in_hash:false` entries are removed, and only
+ * the nested `submeta` value is removed from each retained sub-meta marker.
+ * This lets the transport stamp the wire frame with the flat id instead of the live id.  Without this a
  * receiver would see the live id, take the zero-copy fast path, and cast
  * deserialised flat bytes as a live object.  Writes the flat meta CBOR to
  * out[out_cap]; returns its length, or -1 (malformed / buffer too small).
  * *flat_id (if non-NULL) receives the flat carrier id.
  *
- * NB v0.1: assumes the compiled base meta — no in_hash:false entries and no
- * sub-meta with nested content (extensions over the wire are a later refinement);
- * for that profile the transmitted flat meta and its id-form coincide. */
+ * Input must be compiler-style canonical CBOR.  Non-canonical or malformed
+ * input fails rather than being copied into a carrier id. */
 long fss_meta_flatten(const void *meta, uint64_t meta_size,
                       uint8_t *out, size_t out_cap, uint64_t *flat_id);
 

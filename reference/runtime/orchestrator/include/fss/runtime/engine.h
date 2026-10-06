@@ -80,7 +80,7 @@ typedef struct {
     const char *zrv;            /* zenoh rendezvous endpoint (NULL if no zenoh edge) */
     const char *agent_binary;   /* the agent to exec per remote group (NULL if all-inproc) */
 
-    int frames, period_us;
+    int frames, period_us; /* frames must be positive */
 
     /* Protocol label used in the PASS/PERF verdict lines; e.g. "CAN".  The
      * caller sets this to identify the protocol under test.  When NULL the

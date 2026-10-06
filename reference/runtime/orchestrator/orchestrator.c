@@ -27,14 +27,49 @@
 void fss_msleep(long ms) { struct timespec ts = { ms/1000, (ms%1000)*1000000L }; nanosleep(&ts, NULL); }
 
 /* ── transport plugin loading ─────────────────────────────────────────────── */
+/* Do this before resolving or calling a factory.  Pre-negotiation plugins may
+ * expose the old open/bind object ABI under the same factory names; creating one
+ * and reading it as fss_transport_t would be unsafe. */
+static int fss_check_transport_abi(void *dl, const char *plugin)
+{
+    fss_transport_abi_version_fn_t version =
+        (fss_transport_abi_version_fn_t)dlsym(dl, "fss_transport_abi_version");
+    fss_transport_capabilities_fn_t capabilities =
+        (fss_transport_capabilities_fn_t)dlsym(dl, "fss_transport_capabilities");
+    if (!version || !capabilities) {
+        fprintf(stderr, "[FAIL] transport %s: missing ABI query symbols\n", plugin);
+        return 1;
+    }
+
+    uint32_t got_version = version();
+    uint64_t got_capabilities = capabilities();
+    if (!fss_transport_abi_compatible(got_version, got_capabilities)) {
+        fprintf(stderr, "[FAIL] transport %s: incompatible ABI %u.%u or missing channel capabilities\n",
+                plugin, (unsigned)FSS_TRANSPORT_ABI_VERSION_MAJOR_OF(got_version),
+                (unsigned)FSS_TRANSPORT_ABI_VERSION_MINOR_OF(got_version));
+        return 1;
+    }
+    return 0;
+}
+
 int fss_load_inproc(const char *plugin, fss_inproc_lib *lib)
 {
     memset(lib, 0, sizeof(*lib));
     lib->dl = dlopen(plugin, RTLD_NOW | RTLD_LOCAL);
     if (!lib->dl) { fprintf(stderr, "[FAIL] dlopen %s: %s\n", plugin, dlerror()); return 1; }
+    if (fss_check_transport_abi(lib->dl, plugin)) {
+        dlclose(lib->dl);
+        memset(lib, 0, sizeof(*lib));
+        return 1;
+    }
     lib->create  = (fss_create_fn_t) dlsym(lib->dl, "fss_transport_create");
     lib->destroy = (fss_destroy_fn_t)dlsym(lib->dl, "fss_transport_destroy");
-    if (!lib->create || !lib->destroy) { fprintf(stderr, "[FAIL] dlsym factory: %s\n", dlerror()); return 1; }
+    if (!lib->create || !lib->destroy) {
+        fprintf(stderr, "[FAIL] dlsym factory: %s\n", dlerror());
+        dlclose(lib->dl);
+        memset(lib, 0, sizeof(*lib));
+        return 1;
+    }
     return 0;
 }
 
@@ -47,10 +82,18 @@ int fss_load_channel(const char *plugin, fss_chan_lib *lib)
     memset(lib, 0, sizeof(*lib));
     lib->dl = dlopen(plugin, RTLD_NOW | RTLD_LOCAL);
     if (!lib->dl) { fprintf(stderr, "[FAIL] dlopen %s: %s\n", plugin, dlerror()); return 1; }
+    if (fss_check_transport_abi(lib->dl, plugin)) {
+        dlclose(lib->dl);
+        memset(lib, 0, sizeof(*lib));
+        return 1;
+    }
     lib->create  = (fss_create_fn_t) dlsym(lib->dl, "fss_transport_create");
     lib->destroy = (fss_destroy_fn_t)dlsym(lib->dl, "fss_transport_destroy");
     if (!lib->create || !lib->destroy) {
-        fprintf(stderr, "[FAIL] dlsym channel factory: %s\n", dlerror()); return 1;
+        fprintf(stderr, "[FAIL] dlsym channel factory: %s\n", dlerror());
+        dlclose(lib->dl);
+        memset(lib, 0, sizeof(*lib));
+        return 1;
     }
     return 0;
 }
@@ -103,9 +146,12 @@ int fss_load_channel_named(const char *dir, const char *name, fss_chan_lib *lib)
     fss_transport_plugin_path(dir, name, path, sizeof(path));
     if (fss_load_channel(path, lib)) return 1;
     const char *(*rep)(void) = (const char *(*)(void))dlsym(lib->dl, "fss_transport_name");
-    if (!rep || strcmp(rep(), name)) {
+    const char *reported = rep ? rep() : NULL;
+    if (!reported || strcmp(reported, name)) {
         fprintf(stderr, "[FAIL] transport %s: name mismatch/absent (%s)\n",
-                name, rep ? rep() : "(none)");
+                name, reported ? reported : "(none)");
+        dlclose(lib->dl);
+        memset(lib, 0, sizeof(*lib));
         return 1;
     }
     return 0;
@@ -214,6 +260,7 @@ int fss_config_responder(void *self, fss_carrier_t *c)
  * agent owns its endpoint, not by the orchestrator directly.) */
 int fss_ctrl_send(fss_endpoint_t *cep, fss_ctrl_instr *in)
 {
+    if (!cep || !cep->send || !in) return -1;
     fss_carrier_t c; memset(&c, 0, sizeof(c));
     c.id = FSS_CONTROL_ID; c.data_ptr = in; c.data_size = sizeof(*in);
     c.meta_ptr = (void *)FSS_CONTROL_META; c.meta_size = FSS_CONTROL_META_LEN;

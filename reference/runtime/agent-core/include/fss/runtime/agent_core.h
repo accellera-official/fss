@@ -28,6 +28,7 @@
 
 #include "fss/transport_abi.h"
 #include "fss/runtime/control_protocol.h"   /* fss_ctrl_instr (in-proc drive) */
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -64,14 +65,15 @@ fss_node_t *fss_reg_find(fss_reg_entry *reg, int n, const char *name);
  * plus this process's zenoh rendezvous role/endpoint for any zenoh edge.
  * Data-edge transports load LAZILY: an OP_SERVER/OP_CLIENT names one
  * (control::Transport) and the agent dlopens + confirms it (fss_transport_name)
- * on first use.  Construction of every node goes through `loader` (via the
+ * on first use.  `frames` must be positive. Construction of every node goes through `loader` (via the
  * placement facility).  Returns 0 on success.
  * `inproc_plugin` is accepted but unused (kept for launcher compatibility). */
 int fss_agent_run(const fss_model_loader_t *loader,
                   const char *inproc_plugin, const char *xport_dir,
                   const char *model_dir,
                   const char *zrole, const char *zrv,
-                  const char *breadcrumb, int frames, int period_us);
+                   const char *breadcrumb, int frames, int period_us,
+                    int status_fd, int release_fd, uint64_t barrier_nonce);
 
 /* ── in-proc agent lifecycle (the orchestrator's own process-0 agent) ─────────
  * The SAME agent, driven WITHOUT a home control channel: the orchestrator hosts
@@ -98,7 +100,12 @@ fss_agent_t    *fss_agent_open(const fss_model_loader_t *loader,
 int             fss_agent_ctrl(fss_agent_t *A, fss_ctrl_instr *in);  /* interpret one instruction */
 int             fss_agent_run_plan(fss_agent_t *A, const char *plan_json); /* run a JSON plan (R5): all steps via agent_do_instr */
 fss_endpoint_t *fss_agent_endpoint(fss_agent_t *A, const char *node, const char *ep);
-void            fss_agent_arm(fss_agent_t *A);            /* local config + SIM_BOUND, sink-first */
+void            fss_agent_prepare(fss_agent_t *A);        /* install local config responders */
+/* Wait for all transport peers that this agent attached.  This is separate from
+ * Bound so a network edge is known ready before any model can send on it. */
+int             fss_agent_transport_ready(fss_agent_t *A);
+void            fss_agent_bound(fss_agent_t *A);          /* send SIM_BOUND, sink-first */
+void            fss_agent_arm(fss_agent_t *A);            /* compatibility: prepare + bound */
 int             fss_agent_is_counting(fss_agent_t *A);    /* hosts the counting data sink? */
 int             fss_agent_wait_delivery(fss_agent_t *A);  /* block until frames land / OP_STOP; 1 = ok */
 void            fss_agent_stop_and_close(fss_agent_t *A); /* SIM_STOPPED + teardown + free */

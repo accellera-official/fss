@@ -57,10 +57,49 @@ static void log_cb(fmi3InstanceEnvironment env, fmi3Status status,
     fprintf(stderr, "  [fss-fmi] %s\n", message ? message : "");
 }
 
-static void update_discrete(struct fss_fmi *h)
+static fss_fmi_status_t normalize_status(fmi3Status status)
+{
+    switch (status) {
+    case fmi3OK:      return FSS_FMI_STATUS_OK;
+    case fmi3Warning: return FSS_FMI_STATUS_WARNING;
+    case fmi3Discard: return FSS_FMI_STATUS_DISCARD;
+    case fmi3Error:   return FSS_FMI_STATUS_ERROR;
+    case fmi3Fatal:   return FSS_FMI_STATUS_FATAL;
+    default:          return FSS_FMI_STATUS_ERROR;
+    }
+}
+
+static int status_is_error(fss_fmi_status_t status)
+{
+    return status == FSS_FMI_STATUS_ERROR || status == FSS_FMI_STATUS_FATAL;
+}
+
+static int status_can_continue(fss_fmi_status_t status)
+{
+    return status == FSS_FMI_STATUS_OK || status == FSS_FMI_STATUS_WARNING;
+}
+
+/* Legacy accessors report both FMI success statuses as zero. */
+static int legacy_status(fss_fmi_status_t status)
+{
+    return status_can_continue(status) ? 0 : (int)status;
+}
+
+static fss_fmi_step_result_t step_result(fss_fmi_status_t status)
+{
+    fss_fmi_step_result_t result;
+    result.status = status;
+    result.event_handling_needed = 0;
+    result.terminate_simulation = 0;
+    result.early_return = 0;
+    result.last_successful_time = 0.0;
+    return result;
+}
+
+static fss_fmi_status_t update_discrete(struct fss_fmi *h)
 {
     fmi3Boolean a, b, c, d, e; fmi3Float64 t;
-    h->UpdateDiscrete(h->inst, &a, &b, &c, &d, &e, &t);
+    return normalize_status(h->UpdateDiscrete(h->inst, &a, &b, &c, &d, &e, &t));
 }
 
 /* ------------------------------------------------------------------ */
@@ -68,6 +107,8 @@ static void update_discrete(struct fss_fmi *h)
 /* ------------------------------------------------------------------ */
 fss_fmi_t *fss_fmi_open(const char *fmu_path)
 {
+    if (!fmu_path) return NULL;
+
     fss_fmi_t *h = (fss_fmi_t *)calloc(1, sizeof(*h));
     if (!h) return NULL;
 
@@ -121,15 +162,19 @@ fss_fmi_t *fss_fmi_open(const char *fmu_path)
         dlclose(h->lib); free(h); return NULL;
     }
 
-    if (h->EnterInit(h->inst, fmi3False, 0.0, 0.0, fmi3False, 0.0) != fmi3OK) {
+    if (!status_can_continue(normalize_status(
+            h->EnterInit(h->inst, fmi3False, 0.0, 0.0, fmi3False, 0.0)))) {
         fprintf(stderr, "fss-fmi: EnterInitializationMode failed\n");
         h->FreeInstance(h->inst); dlclose(h->lib); free(h); return NULL;
     }
-    if (h->ExitInit(h->inst) != fmi3OK) {
+    if (!status_can_continue(normalize_status(h->ExitInit(h->inst)))) {
         fprintf(stderr, "fss-fmi: ExitInitializationMode failed\n");
         h->FreeInstance(h->inst); dlclose(h->lib); free(h); return NULL;
     }
-    h->EnterStep(h->inst);
+    if (!status_can_continue(normalize_status(h->EnterStep(h->inst)))) {
+        fprintf(stderr, "fss-fmi: EnterStepMode failed\n");
+        h->FreeInstance(h->inst); dlclose(h->lib); free(h); return NULL;
+    }
 
     return h;
 }
@@ -154,83 +199,168 @@ void fss_fmi_close(fss_fmi_t *h)
 int fss_fmi_set_binary(fss_fmi_t *h, unsigned vr,
                        const void *bytes, size_t len)
 {
-    if (!h->SetBinary) return -1;
+    if (!h || !h->SetBinary) return -1;
     const fmi3ValueReference ref = (fmi3ValueReference)vr;
     const fmi3Binary         val = (fmi3Binary)bytes;
-    h->SetBinary(h->inst, &ref, 1, &len, &val, 1);
-    return 0;
+    return legacy_status(normalize_status(
+        h->SetBinary(h->inst, &ref, 1, &len, &val, 1)));
 }
 
 int fss_fmi_set_clock(fss_fmi_t *h, unsigned vr)
 {
-    if (!h->SetClock) return -1;
+    if (!h || !h->SetClock) return -1;
     const fmi3ValueReference ref = (fmi3ValueReference)vr;
     const fmi3Clock          clk = fmi3ClockActive;
-    h->SetClock(h->inst, &ref, 1, &clk);
-    return 0;
+    return legacy_status(normalize_status(h->SetClock(h->inst, &ref, 1, &clk)));
+}
+
+fss_fmi_status_t fss_fmi_get_u32_status(fss_fmi_t *h, unsigned vr,
+                                         uint32_t *value)
+{
+    if (value) *value = 0u;
+    if (!h || !h->GetUInt32) return FSS_FMI_STATUS_ERROR;
+    const fmi3ValueReference ref = (fmi3ValueReference)vr;
+    fmi3UInt32 val = 0;
+    fss_fmi_status_t status =
+        normalize_status(h->GetUInt32(h->inst, &ref, 1, &val, 1));
+    if (status_can_continue(status) && value) *value = (uint32_t)val;
+    return status;
+}
+
+fss_fmi_status_t fss_fmi_get_u64_status(fss_fmi_t *h, unsigned vr,
+                                         uint64_t *value)
+{
+    if (value) *value = 0u;
+    if (!h || !h->GetUInt64) return FSS_FMI_STATUS_ERROR;
+    const fmi3ValueReference ref = (fmi3ValueReference)vr;
+    fmi3UInt64 val = 0;
+    fss_fmi_status_t status =
+        normalize_status(h->GetUInt64(h->inst, &ref, 1, &val, 1));
+    if (status_can_continue(status) && value) *value = (uint64_t)val;
+    return status;
+}
+
+fss_fmi_status_t fss_fmi_get_clock_status(fss_fmi_t *h, unsigned vr,
+                                           int *active)
+{
+    if (active) *active = 0;
+    if (!h || !h->GetClock) return FSS_FMI_STATUS_ERROR;
+    const fmi3ValueReference ref = (fmi3ValueReference)vr;
+    fmi3Clock val = fmi3ClockInactive;
+    fss_fmi_status_t status = normalize_status(h->GetClock(h->inst, &ref, 1, &val));
+    if (status_can_continue(status) && active)
+        *active = val == fmi3ClockActive ? 1 : 0;
+    return status;
+}
+
+fss_fmi_status_t fss_fmi_get_binary_status(fss_fmi_t *h, unsigned vr,
+                                            const void **bytes, size_t *len)
+{
+    if (bytes) *bytes = NULL;
+    if (len) *len = 0;
+    if (!h || !h->GetBinary) return FSS_FMI_STATUS_ERROR;
+    const fmi3ValueReference ref = (fmi3ValueReference)vr;
+    size_t      sz  = 0;
+    fmi3Binary  val = NULL;
+    fss_fmi_status_t status =
+        normalize_status(h->GetBinary(h->inst, &ref, 1, &sz, &val, 1));
+    if (!status_can_continue(status)) return status;
+    if (bytes) *bytes = (const void *)val;
+    if (len)   *len   = sz;
+    return status;
 }
 
 uint32_t fss_fmi_get_u32(fss_fmi_t *h, unsigned vr)
 {
-    if (!h->GetUInt32) return 0u;
-    const fmi3ValueReference ref = (fmi3ValueReference)vr;
-    fmi3UInt32 val = 0;
-    h->GetUInt32(h->inst, &ref, 1, &val, 1);
-    return (uint32_t)val;
+    uint32_t value = 0;
+    (void)fss_fmi_get_u32_status(h, vr, &value);
+    return value;
 }
 
 uint64_t fss_fmi_get_u64(fss_fmi_t *h, unsigned vr)
 {
-    if (!h->GetUInt64) return 0u;
-    const fmi3ValueReference ref = (fmi3ValueReference)vr;
-    fmi3UInt64 val = 0;
-    h->GetUInt64(h->inst, &ref, 1, &val, 1);
-    return (uint64_t)val;
+    uint64_t value = 0;
+    (void)fss_fmi_get_u64_status(h, vr, &value);
+    return value;
 }
 
 int fss_fmi_get_clock(fss_fmi_t *h, unsigned vr)
 {
-    if (!h->GetClock) return 0;
-    const fmi3ValueReference ref = (fmi3ValueReference)vr;
-    fmi3Clock val = fmi3ClockInactive;
-    h->GetClock(h->inst, &ref, 1, &val);
-    return val == fmi3ClockActive ? 1 : 0;
+    int active = 0;
+    (void)fss_fmi_get_clock_status(h, vr, &active);
+    return active;
 }
 
 int fss_fmi_get_binary(fss_fmi_t *h, unsigned vr, const void **bytes, size_t *len)
 {
-    if (!h->GetBinary) return -1;
-    const fmi3ValueReference ref = (fmi3ValueReference)vr;
-    size_t      sz  = 0;
-    fmi3Binary  val = NULL;
-    h->GetBinary(h->inst, &ref, 1, &sz, &val, 1);
-    if (bytes) *bytes = (const void *)val;
-    if (len)   *len   = sz;
-    return 0;
+    if (!h || !h->GetBinary) {
+        if (bytes) *bytes = NULL;
+        if (len) *len = 0;
+        return -1;
+    }
+    return legacy_status(fss_fmi_get_binary_status(h, vr, bytes, len));
 }
 
 /* ------------------------------------------------------------------ */
 /* Step helpers                                                       */
 /* ------------------------------------------------------------------ */
 
+fss_fmi_status_t fss_fmi_enter_event_status(fss_fmi_t *h)
+{
+    if (!h || !h->EnterEvent) return FSS_FMI_STATUS_ERROR;
+    return normalize_status(h->EnterEvent(h->inst));
+}
+
 void fss_fmi_enter_event(fss_fmi_t *h)
 {
-    h->EnterEvent(h->inst);
+    (void)fss_fmi_enter_event_status(h);
+}
+
+fss_fmi_step_result_t fss_fmi_advance_status(fss_fmi_t *h, double t, double dt)
+{
+    fss_fmi_step_result_t result = step_result(FSS_FMI_STATUS_ERROR);
+    fss_fmi_status_t status;
+
+    if (!h || !h->UpdateDiscrete || !h->EnterStep || !h->DoStep)
+        return result;
+
+    status = update_discrete(h);
+    result.status = status;
+    if (!status_can_continue(status)) return result;
+
+    status = normalize_status(h->EnterStep(h->inst));
+    if (status != FSS_FMI_STATUS_OK) result.status = status;
+    if (!status_can_continue(status)) return result;
+
+    fmi3Boolean evt = fmi3False, term = fmi3False, early = fmi3False;
+    fmi3Float64 last = 0.0;
+    status = normalize_status(h->DoStep(h->inst, (fmi3Float64)t, (fmi3Float64)dt,
+                                        fmi3True, &evt, &term, &early, &last));
+    if (status != FSS_FMI_STATUS_OK) result.status = status;
+    result.event_handling_needed = evt == fmi3True;
+    result.terminate_simulation = term == fmi3True;
+    result.early_return = early == fmi3True;
+    result.last_successful_time = (double)last;
+    return result;
+}
+
+fss_fmi_step_result_t fss_fmi_step_status(fss_fmi_t *h, double t, double dt)
+{
+    fss_fmi_step_result_t result =
+        step_result(fss_fmi_enter_event_status(h));
+    if (!status_can_continue(result.status)) return result;
+    fss_fmi_step_result_t advance = fss_fmi_advance_status(h, t, dt);
+    if (advance.status == FSS_FMI_STATUS_OK)
+        advance.status = result.status;
+    return advance;
 }
 
 int fss_fmi_advance(fss_fmi_t *h, double t, double dt)
 {
-    update_discrete(h);
-    h->EnterStep(h->inst);
-    fmi3Boolean evt = fmi3False, term = fmi3False, early = fmi3False;
-    fmi3Float64 last = 0.0;
-    h->DoStep(h->inst, (fmi3Float64)t, (fmi3Float64)dt,
-              fmi3True, &evt, &term, &early, &last);
-    return 0;
+    return status_is_error(fss_fmi_advance_status(h, t, dt).status) ? -1 : 0;
 }
 
 int fss_fmi_step(fss_fmi_t *h, double t, double dt)
 {
-    fss_fmi_enter_event(h);
-    return fss_fmi_advance(h, t, dt);
+    return status_is_error(fss_fmi_step_status(h, t, dt).status) ? -1 : 0;
 }

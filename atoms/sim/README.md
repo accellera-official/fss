@@ -18,7 +18,7 @@ Minimal viable for individual phase-transition request/response
 carriers.  Multi-message phase choreography — cross-carrier ordering,
 time-grant negotiation, and barrier synchronisation — is
 design-pending.  Tracked in
-[docs/design/open-issues.md](../../../docs/design/open-issues.md)
+[docs/design/open-issues.md](../../docs/design/open-issues.md)
 under the simulation-lifecycle issue.
 
 ## Future atoms

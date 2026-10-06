@@ -29,9 +29,12 @@
  *     `canbus` — never a carrier name; a channel may carry many carriers, D3).
  *     A channel is the unit of connection; endpoints then `attach` to it in a
  *     role.  `round_trip` provisions the medium's write-back shape (a shm reply
- *     ring, a zenoh queryable vs subscriber): a round-trip channel carries the
- *     carrier back to its originator with `mutable_by:'target'` bytes mutated in
- *     place; a one-way channel does not.  `owner` says whether THIS endpoint
+ *     ring, a zenoh queryable vs subscriber).  The caller derives it from the
+ *     channel's carrier definitions: use 1 when bytes are marked
+ *     `mutable_by:'target'`, otherwise use 0.  It remains a channel() argument,
+ *     not a field of fss_carrier_t.  A round-trip channel carries the carrier
+ *     back to its originator with those bytes mutated in place; a one-way channel
+ *     does not.  `owner` says whether THIS endpoint
  *     anchors a 1:1 medium (owner=1 creates it; owner=0 attaches, retrying until
  *     the owner is up).  Which side owns is the caller's rendezvous fact, not the
  *     orchestrator's dialect; what "own" MEANS (create a segment, ignore it for a
@@ -102,6 +105,7 @@
 
 #include "fss/carrier.h"
 #include "fss/endpoint.h"
+#include "fss/abi_guard.h"
 #include <stddef.h>   /* size_t (channel() hint count) */
 #include <stdint.h>   /* uint64_t (carrier id hints)   */
 
@@ -114,6 +118,44 @@ extern "C" {
 #else
 #  define FSS_EXPORT __attribute__((visibility("default")))
 #endif
+
+/* Transport plugin negotiation.  These queries are deliberately separate from
+ * fss_transport_t: extending the object would make an old host read a changed
+ * vtable.  A host must resolve and validate both queries before it calls a
+ * factory or dereferences a transport object.
+ *
+ * Compatibility is same major and a plugin minor no older than the host's
+ * required minor.  A later minor can add query symbols or capability bits, but
+ * cannot change fss_transport_t. */
+#define FSS_TRANSPORT_ABI_VERSION_MAJOR 1u
+#define FSS_TRANSPORT_ABI_VERSION_MINOR 0u
+#define FSS_TRANSPORT_ABI_VERSION \
+    (((uint32_t)FSS_TRANSPORT_ABI_VERSION_MAJOR << 16) | \
+     (uint32_t)FSS_TRANSPORT_ABI_VERSION_MINOR)
+#define FSS_TRANSPORT_ABI_VERSION_MAJOR_OF(version) ((uint32_t)(version) >> 16)
+#define FSS_TRANSPORT_ABI_VERSION_MINOR_OF(version) ((uint32_t)(version) & UINT32_C(0xffff))
+
+#define FSS_TRANSPORT_CAP_CHANNEL UINT64_C(1)
+#define FSS_TRANSPORT_CAP_ATTACH  UINT64_C(2)
+#define FSS_TRANSPORT_CAP_SEND_TO UINT64_C(4)
+/* The plugin exports an optional, transport-specific remote-ready barrier.
+ * It does not extend fss_transport_t. */
+#define FSS_TRANSPORT_CAP_REMOTE_READY UINT64_C(8)
+#define FSS_TRANSPORT_CAP_CHANNEL_ABI \
+    (FSS_TRANSPORT_CAP_CHANNEL | FSS_TRANSPORT_CAP_ATTACH | FSS_TRANSPORT_CAP_SEND_TO)
+
+typedef uint32_t (*fss_transport_abi_version_fn_t)(void);
+typedef uint64_t (*fss_transport_capabilities_fn_t)(void);
+
+static inline int fss_transport_abi_compatible(uint32_t version, uint64_t capabilities)
+{
+    return FSS_TRANSPORT_ABI_VERSION_MAJOR_OF(version) ==
+               FSS_TRANSPORT_ABI_VERSION_MAJOR &&
+           FSS_TRANSPORT_ABI_VERSION_MINOR_OF(version) >=
+               FSS_TRANSPORT_ABI_VERSION_MINOR &&
+           (capabilities & FSS_TRANSPORT_CAP_CHANNEL_ABI) ==
+               FSS_TRANSPORT_CAP_CHANNEL_ABI;
+}
 
 /* Return codes.  POSIX-shaped (0 = OK, non-zero = reason).  Carriers are
  * atomic messages — byte-count semantics don't apply, so this is the
@@ -148,9 +190,12 @@ struct fss_transport {
     void *self;
     /* channel(name, round_trip, owner, carrier_hints, n): create or find the
      * channel `name` (an arbitrary opaque token, never a carrier name — a channel
-     * may carry many carriers, D3) on this transport.  `round_trip` provisions
-     * the write-back medium shape (1 = a round-trip channel that carries the
-     * carrier back to its originator with mutated bytes in place; 0 = one-way).
+     * may carry many carriers, D3) on this transport.  Derive `round_trip` from
+     * the channel's carrier definitions (1 if `mutable_by:'target'` requires
+     * write-back; 0 otherwise).  It provisions the write-back medium shape and
+     * remains an argument, not a fss_carrier_t field (1 = a round-trip channel
+     * that carries the carrier back to its originator with mutated bytes in
+     * place; 0 = one-way).
      * `owner` = 1 anchors/creates the 1:1 medium, `owner` = 0 attaches to an
      * existing one (retry until the owner is up).  What "own" means is
      * transport-private (create a shm segment; a no-op for a symmetric keyed
@@ -181,12 +226,31 @@ struct fss_transport {
                                     fss_carrier_t *carrier);
 };
 
+/* Keep this historic vtable fixed.  Negotiation is symbol based so these
+ * size/offset guards remain true for all ABI minor revisions. */
+FSS_ABI_STATIC_ASSERT(sizeof(fss_transport_t) == 32,
+                       "FSS ABI unsupported layout: fss_transport_t must be 32 bytes");
+FSS_ABI_STATIC_ASSERT(offsetof(fss_transport_t, self) == 0,
+                       "FSS ABI unsupported layout: fss_transport_t.self offset must be 0");
+FSS_ABI_STATIC_ASSERT(offsetof(fss_transport_t, channel) == 8,
+                       "FSS ABI unsupported layout: fss_transport_t.channel offset must be 8");
+FSS_ABI_STATIC_ASSERT(offsetof(fss_transport_t, attach) == 16,
+                       "FSS ABI unsupported layout: fss_transport_t.attach offset must be 16");
+FSS_ABI_STATIC_ASSERT(offsetof(fss_transport_t, send_to) == 24,
+                       "FSS ABI unsupported layout: fss_transport_t.send_to offset must be 24");
+
 /* Transport-plugin factory symbols.  A transport `.so`/`.dylib` MUST export
  * these; the host dlopens the plugin and resolves them by name.  `config` is
  * a transport-defined opaque string (may be NULL).  `destroy` tears the
  * transport down (closing any nodes it opened). */
 FSS_EXPORT fss_transport_t *fss_transport_create (const char *config);
 FSS_EXPORT void             fss_transport_destroy(fss_transport_t *transport);
+
+/* Required for plugins using this channel/attach/send_to ABI.  They are
+ * resolved dynamically, so their declarations also serve hosts that only know
+ * the function typedefs above. */
+FSS_EXPORT uint32_t         fss_transport_abi_version (void);
+FSS_EXPORT uint64_t         fss_transport_capabilities(void);
 
 /* fss_transport_name(): the transport's own short, stable name — the token by
  * which a deployment selects it (a `control::Transport` field in the topology

@@ -1,6 +1,6 @@
 [package]
 name = "fss_can_target_paced_rust"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "FSS artefact: time-synced Rust CAN device (cdylib loaded by a transport)"
 publish = false

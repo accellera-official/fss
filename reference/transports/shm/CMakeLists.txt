@@ -47,4 +47,22 @@ add_dependencies(test_shm_multipoint fss_shm)
 add_test(NAME shm_multipoint_fanout
          COMMAND test_shm_multipoint $<TARGET_FILE:fss_shm> fanout)
 add_test(NAME shm_multipoint_fanin
-         COMMAND test_shm_multipoint $<TARGET_FILE:fss_shm> fanin)
+          COMMAND test_shm_multipoint $<TARGET_FILE:fss_shm> fanin)
+
+add_executable(test_shm_hardening test_shm_hardening.c)
+target_link_libraries(test_shm_hardening PRIVATE ${CMAKE_DL_LIBS} fss-abi)
+set_target_properties(test_shm_hardening PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+add_dependencies(test_shm_hardening fss_shm)
+add_test(NAME shm_hardening
+          COMMAND test_shm_hardening $<TARGET_FILE:fss_shm>)
+
+add_executable(test_shm_regressions test_shm_regressions.c)
+target_link_libraries(test_shm_regressions PRIVATE ${CMAKE_DL_LIBS} fss-abi)
+if(NOT APPLE)
+    find_package(Threads REQUIRED)
+    target_link_libraries(test_shm_regressions PRIVATE Threads::Threads)
+endif()
+set_target_properties(test_shm_regressions PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+add_dependencies(test_shm_regressions fss_shm)
+add_test(NAME shm_regressions
+         COMMAND test_shm_regressions $<TARGET_FILE:fss_shm>)

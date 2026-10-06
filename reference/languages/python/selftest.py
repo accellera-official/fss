@@ -32,7 +32,12 @@ import fss  # noqa: E402
 def check_layout():
     assert C.sizeof(fss.Carrier) == 40, C.sizeof(fss.Carrier)
     assert C.sizeof(fss.Endpoint) == 32, C.sizeof(fss.Endpoint)
-    print("[ok] ABI layout: Carrier=40 Endpoint=32")
+    assert C.sizeof(fss._Transport) == 32, C.sizeof(fss._Transport)
+    assert fss._Transport.self.offset == 0
+    assert fss._Transport.channel.offset == 8
+    assert fss._Transport.attach.offset == 16
+    assert fss._Transport.send_to.offset == 24
+    print("[ok] ABI layout: Carrier=40 Endpoint=32 Transport=32")
 
 
 def check_interop(inproc_path, echo_path):

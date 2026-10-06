@@ -2,7 +2,7 @@
 
 FSS — Federated Simulation Standard — defines a minimal mechanism for
 inter-simulator communication: a carrier (the data envelope), a
-flat-layout profile over CDDL for typing fields, an atom registry
+flat-layout profile over CDDL for typing fields, an atom-definition
 mechanism for naming reusable semantic field shapes, and conventions
 for composing atoms into protocols.  This document set is the
 normative spec.
@@ -15,7 +15,7 @@ The FSS repository is organised in three tiers.  See
 | Tier | What | Directories |
 |------|------|-------------|
 | **1 — Fundamental interoperability layer (normative)** | The carrier mechanism: carrier struct, canonical-CBOR meta, closed CDDL flat-layout profile, atom definition shape, identity computation, the identify-before-consume rule, conformance MUSTs 1–7. The C ABIs. | `docs/spec/`, `abi/` |
-| **2 — Standard vocabulary (FSS Working Group; intended normative)** | The concrete atom set beyond `core::`, protocol compositions, known-carrier packagings, and the topology language. Versioned and curated by the FSS WG; evolves through the WG process. | `atoms/`, `protocols/`, `known_carriers/`, `topology/` |
+| **2 — Reference vocabulary and examples** | Concrete atoms, protocol compositions, known-carrier packagings, and topology examples. They evolve independently of the Tier-1 mechanism. | `atoms/`, `protocols/`, `known_carriers/`, `topology/` |
 | **3 — Reference implementation** | Tools, language bindings, transports, runtime/orchestrator, examples. Implements the standard; other implementations may differ and still interoperate at the carrier level. | `reference/` |
 
 The data layer has two halves.  **Logical** — atoms (`atoms/`, see
@@ -42,11 +42,13 @@ registry and no negotiation. Your data stays a plain flat struct.
 
 An **endpoint** is a named carrier sink/source owned by an **artefact**
 (a loadable simulation component). A **transport** — in-process, shared
-memory, or zenoh — resolves endpoints by name and `bind`s them,
-installing a direct `send` callback, after which the transport is off
-the hot path. An **orchestrator** loads the artefacts as **nodes**,
-binds them into a topology, and drives lifecycle and configuration as
-ordinary carriers over the reserved `fss/` control ports.
+memory, or zenoh — finds or creates a named **channel**, then `attach`es each
+endpoint to it as an initiator or target. An initiator attach installs a direct
+`send` callback, after which the transport is off the hot path. An
+**orchestrator** coordinates artefacts, which construct and own their own
+**nodes**; it creates channels and attaches those nodes into a topology, then
+drives lifecycle and configuration as ordinary carriers over the reserved
+`fss/` control ports.
 
 That is the whole mechanism: typed data envelopes flowing between named
 endpoints over interchangeable transports. Everything else — atoms,

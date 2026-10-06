@@ -78,14 +78,14 @@ field from the meta alone.
 The atom's **documentation** — its prose `description` and its intrinsic
 role/phase annotations (`mutable_by`, `read_by`, `phase`; see
 [03-atoms.md](03-atoms.md)) — is NOT part of the meta and is never
-transmitted.  It lives in the atom registry and is resolved by `qname`.
-This holds even for an atom defined inline in a composition: only the
+transmitted.  It may live in a reference or independently agreed vocabulary
+and be associated by `qname`.  This holds even for an atom defined inline in a composition: only the
 field's physical description travels, not its prose.  Keeping the meta to
 the physical essentials is what stops a carrier description from expanding
 into the full atom records it references.
 
-A data-field entry's `byte_size` is always present; the compiler (e.g.
-`fss_compile.py`) resolves it from the source-side declaration — from
+A transmitted data-field entry's `byte_size` is always present; the compiler
+(e.g. `fss_compile.py`) resolves it from the source-side declaration — from
 the `wire` type's width for fixed-size CDDL (`uint .size N`, `float64`,
 `bool`, …), or as the implicit 8 for `fss:local-ptr` / `fss:local-ptr-nul`
 (= sizeof(void*) on 64-bit).  `bstr` and `tstr` are variable-width and
@@ -93,9 +93,10 @@ MUST carry an explicit `byte_size`.  (Sub-meta entries carry no
 `byte_size` — they are not data fields.)
 
 Protocol authors typically write a more compact **source-side
-declaration** (a Jsonnet composition under `protocols/<name>/`) that
-references atoms by qname.  A meta-builder expands this declaration
-using the atom registry (see [03-atoms.md](03-atoms.md)) to produce
+declaration** (a Jsonnet composition under `protocols/<name>/`) that uses
+atom records from a reference or independently agreed vocabulary, or inline
+records.  A meta-builder expands this declaration using those records (see
+[03-atoms.md](03-atoms.md)) to produce
 the wire-format meta described here.  The expansion is deterministic:
 both ends of a binding produce byte-identical wire-format metas from
 the same composition + registry, and therefore compute the same id.
@@ -116,26 +117,25 @@ The carrier id is a 64-bit hash of the canonical CBOR meta_bytes:
 id = hash(canonicalize(meta_bytes))
 ```
 
-The hash function is to be standardised; **FNV-1a-64 is the working
-candidate**.  All FSS implementations MUST use the same hash function
-once selected, and MUST treat the id as opaque except for equality
-comparison.
+The hash function is not fixed by this draft.  **FNV-1a-64 is a working
+candidate** for the reference profile.  Parties that exchange ids must agree
+on a hash profile and MUST treat an id as opaque except for equality comparison.
 
-### Sub-meta exclusion (NORMATIVE)
+### Sub-meta contents exclusion (NORMATIVE)
 
-When hashing a meta, any **sub-meta entry** (`layout` = `"sub-meta"`)
-contributes its `qname`, `version`, and `layout` to the hash, but its
-`submeta` value is **excluded** — treated as absent.  The rule applies
-at every level (a sub-meta nested inside a sub-meta is excluded from its
-own parent's hash in turn).
+When hashing a meta, a sub-meta entry participates in the hash as its
+ordinary entry fields (`qname`, `layout`, and any other applicable entry
+attributes), but its `submeta` value is **excluded**. The rule applies at
+every nesting level. This includes `core::Extensions`.
 
-This stabilises the id under extension activity: the `core::Extensions`
-sub-meta (see [04-protocols.md](04-protocols.md)) holds variable
-extension content but does not perturb the parent's id.  An extensible
-protocol (which carries the bare `core::Extensions` marker) still hashes
-differently from a sealed one (which omits it).  Without the exclusion,
-attaching extensions would change the id and break content-addressed
-dispatch.
+Thus, the bare `core::Extensions` marker is part of the base carrier
+identity: a carrier composition with the marker has a different id from one
+without it. Its nested extension contents (see
+[04-protocols.md](04-protocols.md)) do not perturb that id. An extensible
+protocol therefore hashes the same before and after nested extension content
+is added, but not before and after the marker is added. Without the contents
+exclusion, extension activity would change the id and break
+content-addressed dispatch.
 
 ### `in_hash` exclusion (NORMATIVE)
 
@@ -146,12 +146,10 @@ transmitted in the meta.  This is the per-atom generalisation of the
 sub-meta rule: it lets an atom be carried without making it
 identity-defining (e.g. an extension field whose presence must not change
 the carrier id).  So the id is the hash of the meta with every
-`in_hash: false` entry dropped *and* every sub-meta `submeta` value
-dropped.
+`in_hash: false` entry dropped and every remaining sub-meta value removed.
 
-(Conversely, a `serializable: false` atom — e.g. `core::TypeId` — is *not*
-excluded: it is identity-defining, so the live form and the flat form a
-transport derives from it have distinct ids.  See
+(A `serializable: false` atom — e.g. `core::TypeId` — remains
+identity-defining unless its `in_hash` attribute excludes it.  See
 [02-encodings.md](02-encodings.md) §core::TypeId.)
 
 ## Bind / send
@@ -171,8 +169,8 @@ transport leaves the steady-state path entirely.
 Thereafter a model delivers one carrier with the installed callback —
 `local->send(local->send_ctx, carrier)` — a single indirect call, no
 destination argument and no per-send lookup.  Carriers are mutable:
-a receiver MAY write a field whose atom role permits it (`mutable_by`;
-resolved by qname from the registry).  For round-trip protocols
+a receiver MAY write a field whose atom role permits it (`mutable_by`; as
+documented by the applicable atom record).  For round-trip protocols
 the same carrier returns to the sender with mutated bytes; for one-way
 protocols the sender does not observe the carrier after dispatch.  A
 `send` of `NULL` means the endpoint is unbound (`FSS_SEND_UNBOUND`).

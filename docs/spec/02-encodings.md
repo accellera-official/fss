@@ -40,8 +40,9 @@ when the width is an intrinsic property of the field, not of the protocol.
 `.size N` constrains an integer's value range in CDDL (RFC 8610 §3.8.1);
 FSS additionally fixes `N` as the field's exact width in the data region
 (the idiom of RFC 8610's own `audio_sample = uint .size 3` example).
-`bstr`, `tstr`, `uint`, and `int` are variable-width — the meta entry MUST
-carry an explicit `byte_size`.
+Every transmitted data-field meta entry MUST carry an explicit `byte_size`.
+For fixed-width types, a source composition may omit it and the compiler emits
+the derived value.
 
 ## Deferred enum encoding
 
@@ -81,8 +82,13 @@ shape), never in `wire`.
 whose value is a nested meta — a "sub-meta": a complete meta whose
 entries describe further bytes in the carrier's **single** data region.
 A sub-meta entry occupies no data-region bytes of its own; it has no
-`wire`, `byte_offset`, or `byte_size`, and it is **excluded from the
-parent meta's id** (see [01-carrier.md](01-carrier.md) §Identity).
+`wire`, `byte_offset`, or `byte_size`.  The bare sub-meta marker (for
+example, `core::Extensions`) participates in the parent meta's base
+identity; only its nested `submeta` content is excluded from that identity
+(see [01-carrier.md](01-carrier.md) §Identity).  Therefore, metas with the
+marker absent and present have different base ids, while metas with the same
+marker but different nested content share a base id (unless other
+identity-defining content differs).
 `core::Extensions` is the canonical sub-meta; see
 [04-protocols.md](04-protocols.md) §Extensions.
 
@@ -94,7 +100,7 @@ type is `bstr` / `tstr`.
 
 | `layout`             | bytes | wire   | interpretation                                                                  |
 |----------------------|-------|--------|---------------------------------------------------------------------------------|
-| `sub-meta`           | —     | (none) | nested meta describing more of the one data region; carries no data bytes; excluded from id. |
+| `sub-meta`           | —     | (none) | nested meta describing more of the one data region; carries no data bytes; the marker is identity-defining, but its nested content is excluded. |
 | `fss:local-ptr`      | 8     | `bstr` | pointer to bytes outside the data region; the companion atom named by `attrs.length_at` holds the length. |
 | `fss:local-ptr-nul`  | 8     | `tstr` | as `fss:local-ptr`, but the pointed-to bytes are NUL-terminated.                |
 
@@ -116,8 +122,8 @@ unaffected.
 
 | attribute | default | meaning when **false** |
 |-----------|---------|------------------------|
-| `serializable` | `true` | A wire transport **drops this atom** when it serialises the carrier, then **re-hashes the reduced meta** to obtain the carrier's flat id.  Used for atoms that cannot cross an address-space boundary — `core::TypeId`, and (when a live object is carried) its vtable / native-handle slots.  A non-serialisable atom is still identity-defining (it is in the hash) unless also `in_hash: false`. |
-| `in_hash`      | `true` | The atom is **excluded from the carrier-id hash** — transmitted, but its presence/value does not change the id.  Used for atoms whose runtime presence must not alter identity, e.g. a TLM extension.  This is the attribute-based generalisation of the `sub-meta` identity-stability rule. |
+| `serializable` | `true` | A wire transport **drops this atom** when it serialises the carrier, then re-hashes the reduced meta.  Used for process-local atoms such as `core::TypeId` and native-handle slots.  A non-serialisable atom remains identity-defining unless also `in_hash: false`. |
+| `in_hash`      | `true` | The atom is **excluded from the carrier-id hash** — transmitted, but its presence/value does not change the id. Used for nested or other non-identity runtime content, e.g. a TLM extension within `core::Extensions`. It does not apply to the bare `core::Extensions` marker: that marker remains identity-defining, while its nested `submeta` contents do not. |
 
 The two are orthogonal:
 
@@ -132,7 +138,7 @@ The two are orthogonal:
 
 #### Atom definition
 
-`core::TypeId` is a `core::` atom with:
+`core::TypeId` is a process-local `core::` atom with:
 
 | field | value |
 |---|---|
@@ -173,8 +179,8 @@ live_id  = hash(meta_with_TypeId)
 flat_id  = hash(meta_without_TypeId)   ≠ live_id
 ```
 
-These are two distinct, stable identifiers for the two forms of the same
-protocol.  A receiver checking `carrier->id == known_live_id` is therefore
+These are distinct identifiers for the two forms under the selected hash
+profile.  A receiver checking `carrier->id == known_live_id` is therefore
 asking "is this the live form of the protocol I know?" — without touching
 `data_ptr`.  The id check alone is the discrimination gate; it requires no
 dereference and no meta parse.

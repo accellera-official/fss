@@ -13,7 +13,7 @@ reference/tools/fss_compile.py known_carriers/tlm/transaction.jsonnet
 
 Outputs the carrier id (FNV-1a-64 of the canonical CBOR meta, with
 the sub-meta exclusion rule applied per
-[docs/spec/01-carrier.md](../docs/spec/01-carrier.md) §Identity), the
+[docs/spec/01-carrier.md](../../docs/spec/01-carrier.md) §Identity), the
 atom layout summary, and a hex dump of the canonical CBOR meta bytes.
 
 Dependencies: `jsonnet` on PATH (the tool resolves the input via

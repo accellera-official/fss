@@ -19,3 +19,8 @@ endif()
 if(TARGET fss-control-id)
     target_link_libraries(fss-orchestrator INTERFACE fss-control-id)
 endif()
+
+add_executable(fss_transport_abi_test test_transport_abi.c)
+target_link_libraries(fss_transport_abi_test PRIVATE fss-abi)
+set_target_properties(fss_transport_abi_test PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+add_test(NAME transport_abi_negotiation COMMAND fss_transport_abi_test)

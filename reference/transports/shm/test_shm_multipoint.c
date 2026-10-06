@@ -330,6 +330,15 @@ int main(int argc, char *argv[])
 
     void *dl = dlopen(module, RTLD_NOW | RTLD_LOCAL);
     if (!dl) { fprintf(stderr, "[FAIL] dlopen: %s\n", dlerror()); return 1; }
+    fss_transport_abi_version_fn_t version =
+        (fss_transport_abi_version_fn_t)dlsym(dl, "fss_transport_abi_version");
+    fss_transport_capabilities_fn_t capabilities =
+        (fss_transport_capabilities_fn_t)dlsym(dl, "fss_transport_capabilities");
+    if (!version || !capabilities || !fss_transport_abi_compatible(version(), capabilities())) {
+        fprintf(stderr, "[FAIL] transport ABI query/capability check\n");
+        dlclose(dl);
+        return 1;
+    }
     create_fn_t  create  = (create_fn_t) dlsym(dl, "fss_transport_create");
     destroy_fn_t destroy = (destroy_fn_t)dlsym(dl, "fss_transport_destroy");
     if (!create || !destroy) { fprintf(stderr, "[FAIL] dlsym: %s\n", dlerror()); return 1; }

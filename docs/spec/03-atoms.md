@@ -17,17 +17,13 @@ a TLM carrier and a CAN frame share one vocabulary and be bridged.
 
 The **normative mechanism** here is the atom *definition shape* (the
 object literal structure defined below in §Atom definition) and the
-*qname discipline*: use registered qnames consistently; never redefine
-a registered atom with a different wire type or width; a qname appears
-at most once per carrier meta.
+*qname discipline*: use shared qnames consistently; a qname appears at most
+once per carrier meta.
 
-The **atom set** — the concrete entries under [`atoms/`](../../atoms/),
-one subdirectory per namespace — is the standard vocabulary developed
-and ratified by the FSS Working Group.  Entries are versioned; this
-repo carries the WG's current set.  The vocabulary is intended normative
-and evolves through the WG process; it is not frozen, and it is not
-merely a candidate.  Implementations MUST use qnames exactly as
-registered in `atoms/` when constructing carrier metas.
+The **atom set** under [`atoms/`](../../atoms/) is a versioned reference
+vocabulary.  It aids reuse, but Tier-1 does not mandate a global registry,
+qname namespace, or registry lookup.  Interoperating parties must preserve the
+qnames they agree to place in a meta.
 
 ## Atom definition
 
@@ -38,7 +34,7 @@ language with imports and value references; running
 `jsonnet <file>` resolves all imports and emits standard JSON
 for downstream tooling (validators, code generators).
 
-Each atom is registered as an instance of the following shape:
+Each atom record is an instance of the following shape:
 
 ```jsonnet
 {
@@ -62,14 +58,16 @@ these values; they are not specified per-protocol unless a protocol
 genuinely needs to override (which is rare and indicates the atom may be
 misused).
 
-- `qname` is the atom's globally unique identifier.  Receivers
-  consult the registry to interpret a meta entry's `qname` field.
+- `qname` identifies the atom within the vocabulary or composition that
+  defines it.  Parties using qname-based field resolution agree on its
+  meaning; the transmitted meta remains sufficient to locate and decode the
+  field physically.
 - `version` is bumped when semantics change incompatibly.  Type
   (`wire`) changes and width changes are always incompatible.
 - `wire` is the atom's type, authored as a CDDL fragment from the
   closed flat-layout profile in [02-encodings.md](02-encodings.md):
-  `'uint'` (width-agnostic unsigned; `byte_size` REQUIRED in the
-  composition), `'uint .size 8'` (fixed 64-bit), `'bstr'` (variable bytes),
+   `'uint'` (width-agnostic unsigned; `byte_size` REQUIRED in the transmitted
+   meta), `'uint .size 8'` (fixed 64-bit), `'bstr'` (variable bytes),
   `'tstr'` (UTF-8 string), and so on.  It is the single authored source of the
   field's type; the compiler derives byte width and wire-meta type
   from it.  FSS adds no parallel type vocabulary.
@@ -106,10 +104,8 @@ Qnames use the form `namespace::Name`:
   atoms (`uint`/`int`), not part of the name.
 - The separator is `::` (C++/Rust namespace style).
 
-Qname strings are the normative identifier in carrier metas.  Two
-implementations communicating MUST produce byte-identical qnames in
-the canonical CBOR meta or they will not compute the same protocol
-id.
+Qname strings identify fields in carrier metas.  Parties that use qname-based
+field resolution must produce the same strings in the canonical meta.
 
 ### Multiple fields of the same role
 
@@ -126,9 +122,9 @@ documentation of *which* one it is.  This needs no new mechanism — each
 qualified qname is a distinct, unique identifier, resolved exactly like any
 other.
 
-## Registry layout
+## Reference vocabulary layout
 
-Canonical definitions live under [`atoms/`](../../atoms/):
+The reference vocabulary is published under [`atoms/`](../../atoms/):
 
 ```
 atoms/
@@ -164,7 +160,7 @@ per atom** (file name matches the atom's leaf name).  The namespace barrel
 `<namespace>.libsonnet` at the `atoms/` level imports every
 per-atom file in the namespace.
 
-## Adding an atom
+## Adding a reference atom
 
 1. Pick a namespace (or create one).
 2. Choose qname, `wire` type, version (start at 1).
@@ -174,7 +170,13 @@ per-atom file in the namespace.
    `atoms/<namespace>.libsonnet`:
    `LeafName: import '<namespace>/<LeafName>.libsonnet',`.
 5. Add a row to the namespace's `README.md` catalogue with a link to
-   the new file.
+    the new file.
+
+These steps apply only when contributing to the reference vocabulary.  A
+composition MAY instead use an atom record from a vocabulary independently
+agreed by its parties, or define the record inline.  Tier-1 requires the
+record shape and the resulting carrier meta; it does not require publication
+in `atoms/`.
 
 ## Sharing principle
 
@@ -192,15 +194,15 @@ composition, not the atom definition.
 
 **When to define inline:** a field that is genuinely protocol-specific and
 not a reusable semantic concept MUST be defined **inline** in its carrier
-composition (the `atom:` value is an object literal), NOT as a registry
-atom.  Examples:
+composition (the `atom:` value is an object literal), rather than added to
+the reference vocabulary.  Examples:
 
 - `tlm::GpOption` — a TLM memory-management artefact with no meaning on
   `b_transport`; defined inline in `known_carriers/tlm/transaction.jsonnet`.
 - `can::Ide` — the CAN identifier-extension flag (Standard/Extended); defined
   inline in `known_carriers/can/frame.jsonnet`.
 
-Consequently, the CAN frame composition adds **no** shared registry atoms:
+Consequently, the CAN frame composition adds **no** shared reference-vocabulary atoms:
 its semantic fields are `bus::{Locator, Operation, Length, Data}` plus inline
 `can::Ide` and `core::Extensions`.
 

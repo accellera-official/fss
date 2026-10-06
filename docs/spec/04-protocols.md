@@ -1,8 +1,8 @@
 # 04 — Protocols
 
-A **protocol** is an ordered composition of atoms with a **magic id**
+A **protocol** is an ordered composition of atoms with an **id**
 (the canonical-meta hash) and a behavioural specification.  Endpoints
-bound by a transport's `bind()` exchange carriers matching one or
+attached to a transport channel exchange carriers matching one or
 more protocols; receivers dispatch on the carrier's `id` field.
 
 ## Composition
@@ -11,7 +11,8 @@ A protocol's Jsonnet composition is the **source-side declaration**.  It
 lists the atoms in the carrier with any protocol-specific layout
 decisions; it does NOT duplicate the atom's intrinsic properties
 (wire type, default size, mutability/role/phase) — those come from the
-atom registry (see [03-atoms.md](03-atoms.md)).  The `atom` field in
+atom record, whether imported from a reference or independently agreed
+vocabulary or defined inline (see [03-atoms.md](03-atoms.md)).  The `atom` field in
 each entry is the full imported atom record; intrinsic data resolves at
 Jsonnet compile time, so no separate registry lookup is needed by
 downstream tools.
@@ -27,12 +28,12 @@ A composition entry MAY contain:
 
 | key         | when to include                                                                                   |
 |-------------|---------------------------------------------------------------------------------------------------|
-| `byte_size` | REQUIRED for `bstr`, `tstr`, `uint`, and `int` (no implicit size; see [02-encodings.md](02-encodings.md) §CDDL profile).  MUST NOT be present for fixed-width CDDL types (`uint .size N`, `int .size N`, `float32`/`float64`, `bool`) — the `wire` width is authoritative.  MAY be omitted for `fss:local-ptr` / `fss:local-ptr-nul` (implicit 8 = sizeof(void*) on 64-bit); an explicit value overrides.  MUST NOT be present on a `sub-meta` entry (it carries no data bytes). |
-| `layout`    | In-process flat-layout override (e.g. `bus::Data` is a plain `bstr` in the registry but `fss:local-ptr` in the in-process TLM composition), or `sub-meta` for an extension slot.  See [02-encodings.md](02-encodings.md) §FSS layout constructs. |
+| `byte_size` | REQUIRED for `bstr`, `tstr`, `uint`, and `int` (no implicit size; see [02-encodings.md](02-encodings.md) §CDDL profile).  A source declaration MAY omit it for fixed-width CDDL types or pointer layouts when the compiler can derive it; every transmitted data-field meta entry carries the resolved value.  MUST NOT be present on a `sub-meta` entry (it carries no data bytes). |
+| `layout`    | In-process flat-layout override (e.g. `bus::Data` is a plain `bstr` in the reference vocabulary but `fss:local-ptr` in the in-process TLM composition), or `sub-meta` for an extension slot.  See [02-encodings.md](02-encodings.md) §FSS layout constructs. |
 | `attrs`     | Layout-specific parameters (`length_at` for `fss:local-ptr`, etc.).                               |
 | `encoding`  | Override the atom's `default_encoding` for this carrier's wire values, while retaining the shared meaning names.  The effective encoding (this field if present, else `default_encoding`) is recorded in the carrier meta and contributes to the carrier id (see [02-encodings.md](02-encodings.md) §Deferred enum encoding). |
 
-The wire-format meta (defined in [01-carrier.md](01-carrier.md) §Entry shape) is the EXPANSION of the composition.  Each wire-format entry carries only the **physical** subset of the atom record — `qname`, `version`, `wire`, `byte_offset`, `byte_size`, and (where applicable) `encoding` / `layout` / `attrs` — layered with the per-protocol fields above.  The atom's documentation (`description`, `mutable_by`, `read_by`, `phase`) is dropped: it stays in the registry, resolved by `qname` (see [01-carrier.md](01-carrier.md) §What the meta carries).  A meta-builder (the reference one is `reference/tools/fss_compile.py`) performs this expansion; both ends of a binding expand identically and therefore compute the same id.
+The wire-format meta (defined in [01-carrier.md](01-carrier.md) §Entry shape) is the EXPANSION of the composition.  Each wire-format entry carries only the **physical** subset of the atom record — `qname`, `version`, `wire`, `byte_offset`, `byte_size`, and (where applicable) `encoding` / `layout` / `attrs` — layered with the per-protocol fields above.  The atom's documentation (`description`, `mutable_by`, `read_by`, `phase`) is dropped: it remains with the source atom record or vocabulary and may be associated by `qname` (see [01-carrier.md](01-carrier.md) §What the meta carries).  A meta-builder (the reference one is `reference/tools/fss_compile.py`) performs this expansion; both ends of a binding expand identically and therefore compute the same id.
 
 ```jsonnet
 // known_carriers/tlm/transaction.jsonnet — the COMPLETE (live) carrier: the
@@ -81,7 +82,7 @@ local core = import '../../atoms/core.libsonnet';
 
 ## Magic id
 
-A protocol's magic id is the carrier id (see [01-carrier.md](01-carrier.md))
+A protocol's id is the carrier id (see [01-carrier.md](01-carrier.md))
 computed from the canonical CBOR meta of the protocol's composition.
 Both ends of a binding compute the same id independently from the
 same composition: no registry, no negotiation.
@@ -98,8 +99,7 @@ A protocol's behaviour is specified at two scales:
   to atoms (defined in [03-atoms.md](03-atoms.md)) — they describe
   single-carrier semantics: who writes what, when in a request/response
   cycle.  Protocols using these atoms inherit the annotations; they appear
-  in carrier metas as a property of the included atom, not a per-protocol
-  override.
+   with their source atom records, not in carrier metas or a per-protocol override.
 - **Cross-carrier**, in protocol prose with Mermaid sequence diagrams.
   Multi-message phase ordering, conditional flows, and choreography
   live in each protocol's `README.md` rather than the meta.
@@ -120,14 +120,20 @@ A protocol is **round-trip** iff its composition contains a
 `mutable_by:'target'` atom — the target writes a value the initiator
 reads back, which is precisely what requires a return path.  Otherwise
 it is **one-way** (send-only).  This is a derived property of the
-carrier, computed from the atom registry, **not** a per-channel
-configuration flag: a transport selects request/reply vs send-only by
-inspecting the protocol, never by hand.  It is the same predicate that
-forbids fan-out of write-back protocols (see
-[00-object-model.md](00-object-model.md) §Fan-in and fan-out).  By this
+carrier.  The composition compiler or binder computes it from the atom
+information when it plans the channel; it is not a per-channel semantic
+configuration flag.  The ABI `round_trip` argument is the resulting
+compatibility/provisioning hint: it can select a reply-capable medium, but the
+transport receives neither atom semantics nor a semantic proof and MUST NOT
+try to infer directionality from carrier ids, hints, or traffic.  It is not
+semantic authority. The same predicate permits fan-out for one-way
+protocols and forbids it for write-back protocols (see
+[00-object-model.md](00-object-model.md) §Fan-in and fan-out). By this
 rule the register-write carriers that carry `bus::Status`
 (`tlm::transaction`, `fmireg::write`, `rustreg::write`), `config::param_request`
-(`config::Status`), `control::instr` (`control::Status`), and `sim::event` (`sim::Status`) are round-trip,
+(`config::Status`), the bootstrap `control::plan` (`control::Status`), the
+individual-step representation `control::instr` (`control::Status`), and
+`sim::event` (`sim::Status`) are round-trip,
 while the CAN frames (`sccan::frame`, `fmican::frame`, `rustcan::frame`,
 `pycan::frame`), a `bus::Status`-less register-write (`pyreg::write`), and
 `time::window` are one-way.
@@ -156,12 +162,12 @@ per-carrier choice with a clear convention:
   struct) MAY omit it: there is no spare room in the foreign layout to
   carry an FSS extension, and the wrapper takes the bytes as given.
 
-Including the slot never affects identity: the bare `core::Extensions`
-marker is excluded from the id hash (§Identity in
-[01-carrier.md](01-carrier.md)), so a carrier that carries the marker but
-no attached extensions hashes the same as if the entry described no
-extension content — and adding the slot to an existing carrier changes
-its id only via the marker's qname, not its (absent) contents.
+The bare `core::Extensions` marker affects identity: it is part of the base
+composition and is included in the id hash (§Identity in
+[01-carrier.md](01-carrier.md)). Its nested extension contents are excluded.
+Therefore, a carrier hashes the same before or after extension content is
+added to its existing marker, but a composition with the marker has a
+different id from one without it.
 
 ### Adding an extension
 
@@ -175,7 +181,9 @@ information by:
    with `byte_offset` into the *shared* region).
 
 The sub-meta entries describe `71..100`; the core meta still describes
-`0..70`.  Both are metas; each hashes to its own id.
+`0..70`. Extension content does not alter the carrier id, because the
+already-present `core::Extensions` marker, rather than its nested contents,
+defines the extensible base identity.
 
 ### Wrapping
 
@@ -204,8 +212,9 @@ deliberate choice for any FSS-native carrier that must not grow.
 
 ### Receiver behaviour
 
-Dispatch is on the protocol id, which is computed without extension
-content (see [01-carrier.md](01-carrier.md) §Identity).  After
+Dispatch is on the protocol id, which includes the bare extension marker but
+is computed without its nested extension contents (see
+[01-carrier.md](01-carrier.md) §Identity). After
 dispatch, a receiver MAY walk the `core::Extensions` sub-meta (if
 present) and recursively inspect inner extensions, reading their bytes
 from the one data region.  Unknown extension atoms are skipped safely;
@@ -218,10 +227,15 @@ per-namespace barrel files from `atoms/` and referencing atoms
 by field access (e.g. `bus.Locator`).  The `atom` field in each entry
 holds the full atom record; intrinsic data resolves at compile time.
 
-The atom registry at `atoms/` is shared by two kinds of carrier composition:
+The reference vocabulary at `atoms/` is used by two kinds of carrier composition:
 
 - **`protocols/`** — FSS-owned protocols where FSS defines both the carrier
-  shape and the behavioural specification.  Current protocols: `config/` (`config::param_request`, round-trip), `sim-events/` (`sim::event`, round-trip), `time-sync/` (`time::window`, one-way), and `control/` (`control::instr`, round-trip — the topology-control instruction carrier; `control::Status` is `mutable_by:'target'`).
+  shape and the behavioural specification. Current protocols: `config/`
+  (`config::param_request`, round-trip), `sim-events/` (`sim::event`,
+  round-trip), `time-sync/` (`time::window`, one-way), and `control/`
+  (`control::plan`, the round-trip bootstrap protocol that returns a build and
+  wire plan; `control::instr`, the round-trip representation of one plan step;
+  `control::Status` is `mutable_by:'target'`).
 - **`known_carriers/`** — carriers for externally-defined protocols (IEEE, OSCI,
   vendor) where FSS provides only the atom composition and magic id.
 

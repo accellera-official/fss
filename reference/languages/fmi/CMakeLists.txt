@@ -24,3 +24,9 @@ target_link_libraries(fss-fmi PUBLIC
     fss-abi
     ${CMAKE_DL_LIBS}
 )
+
+# This test does not require an FMU.  It verifies that NULL cannot make dlopen
+# select the main program as an FMU library.
+add_executable(fss_fmi_test test_fmi.c)
+target_link_libraries(fss_fmi_test PRIVATE fss-fmi)
+add_test(NAME fmi_null_path COMMAND fss_fmi_test)

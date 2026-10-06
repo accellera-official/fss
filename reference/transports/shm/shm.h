@@ -11,20 +11,19 @@
  *
  * A loadable transport PLUGIN: exports the well-known factory symbols
  * `fss_transport_create` / `fss_transport_destroy` (fss/transport_abi.h),
- * which a host resolves after dlopening this module.  Like every transport it
- * can instantiate an artefact via open() — the universal "instantiate + connect
- * a node here" verb — hosting it in THIS (the receiver's) process; across the
- * boundary it bridges to a PEER PROCESS over a POSIX shared-memory segment +
- * named-semaphore doorbell.  Per frame it moves the carrier id + flat data
- * bytes; the carrier META (per-type, keyed by id) is published ONCE into a
- * shared table in the segment and reused, so a conformant carrier (id + meta +
- * data) is delivered at no per-frame meta cost (docs/design/shm-transport.md §1).
- * (The in-proc transport instead loads both peers in one process.)
+ * which a host resolves after dlopening this module.  It bridges two processes
+ * with a POSIX shared-memory segment and named-semaphore doorbells.  A frame
+ * carries an id, flat data bytes, and an index into a shared table of exact
+ * flattened metadata.  Metadata is published once per distinct meta byte
+ * sequence; an id alone is not a metadata cache key.
  *
- * v0.1 scope (docs/design/shm-transport.md §6): INLINE carriers only (e.g.
- * can::frame, 16 bytes), SPSC, one directed channel per transport instance,
- * named POSIX semaphores (the only process-shared doorbell that works on both
- * macOS and Linux — sem_init(pshared) is ENOSYS on macOS).
+ * The reference implementation is SPSC, with one directed channel per
+ * transport instance.  It supports self-contained carriers and pointer
+ * carriers: the latter are flattened and serialized by the generic C wire
+ * helpers.  Each ring has 256 slots; each slot has a 4096-byte data capacity.
+ * The metadata table has eight 2048-byte entries.  These are implementation
+ * capacities, not transport-ABI limits.  Named POSIX semaphores are used
+ * because process-shared sem_init is unavailable on macOS.
  *
  * `config` selects role + channel + mode:
  *   "create:<channel>"     — creator, ONE-WAY (fire-and-forget SPSC ring):
@@ -41,27 +40,24 @@
  *                            one-way is valid only for carriers with no write-
  *                            back (can::frame, sim::event broadcast).
  *   "attach-rr:<channel>"  — attacher, round-trip.
- * The reader thread starts lazily when a sink is installed (fss_shm_set_sink).
+ * The reader thread starts lazily when a target endpoint is attached.
+ * `round_trip` is stored in the fixed shared header and both peers must supply
+ * the same value: it validates the shared-memory ABI layout (one ring versus
+ * request + reply rings).  It does not infer carrier directionality or
+ * semantics, which are unavailable to this transport at channel setup time.
  *
  * vtable (fss/transport_abi.h):
- *   open(name)               — "<node>=<path>[@<ep>]": dlopen + fss_create the
- *                              artefact here and (if @<ep>) wire that inbound
- *                              endpoint as the receive sink; returns the real
- *                              node.  A name with no '=' is the legacy form:
- *                              register a delivery target, return a non-null
- *                              sentinel, and let the host wire the receive side
- *                              via fss_shm_set_sink().
- *   close(node)              — destroy a hosted artefact (else no-op).
- *   get_endpoint(node, name) — resolve a hosted artefact's endpoint (e.g. a
- *                              bridge's outbound socket); NULL with no artefact.
- *   bind(local, "<ch>/<ep>") — install local->send: the round-trip request/
- *                              reply fn on an -rr channel, else the one-way
- *                              slot writer.
- *   send_to("<ch>/<ep>", c)  — one-shot (round-trip or one-way, per mode).
+ *   channel(name, round_trip, owner, hints, n) — create or attach the shared
+ *     medium.  `owner` creates it; a non-owner retries until it exists.
+ *   attach(channel, local, INITIATOR) — installs local->send for the request
+ *     ring (and reply ring when round_trip is true).
+ *   attach(channel, local, TARGET) — installs the receive sink and starts the
+ *     reader thread.
+ *   send_to(channel, c) — one-shot delivery using the same framing.
  *
- * A receiver that does NOT host its artefact via open() (e.g. a bare C sink, or
- * a Python process that can't be dlopen'd) wires the receive side explicitly
- * via the extra exported function below.
+ * Artefact construction and endpoint lookup are placement work.  The exported
+ * function below remains a compatibility helper for hosts that need to install
+ * a SHM receive sink directly.
  */
 #ifndef FSS_SHM_H
 #define FSS_SHM_H
@@ -75,9 +71,10 @@ extern "C" {
 
 /* Register the local endpoint that received carriers are delivered to.  The
  * reader thread calls sink->receive(sink->self, &carrier) for every slot it
- * pulls off the ring.  `sink` must outlive the transport.  Exported for the
- * host to wire the SHM receive side (SHM does not dlopen artefacts, so it has
- * no get_endpoint to resolve a sink from). */
+ * pulls off the ring.  `sink` must outlive the transport.  The first successful
+ * sink remains installed; a repeat with the same pointer is idempotent and a
+ * different pointer is ignored by this void compatibility entry point. Exported for the
+ * host to wire the SHM receive side. */
 FSS_EXPORT void fss_shm_set_sink(fss_transport_t *transport, fss_endpoint_t *sink);
 
 #ifdef __cplusplus

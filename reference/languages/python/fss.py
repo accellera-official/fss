@@ -34,6 +34,17 @@ FSS_SEND_OK = 0
 FSS_SEND_UNBOUND = 1
 FSS_SEND_NO_RECEIVER = 2
 
+# Transport plugin negotiation (abi/include/fss/transport_abi.h).  The vtable is
+# fixed; a plugin must declare the channel ABI before Python reads it.
+FSS_TRANSPORT_ABI_VERSION_MAJOR = 1
+FSS_TRANSPORT_ABI_VERSION_MINOR = 0
+FSS_TRANSPORT_CAP_CHANNEL = 1
+FSS_TRANSPORT_CAP_ATTACH = 2
+FSS_TRANSPORT_CAP_SEND_TO = 4
+FSS_TRANSPORT_CAP_CHANNEL_ABI = (FSS_TRANSPORT_CAP_CHANNEL |
+                                 FSS_TRANSPORT_CAP_ATTACH |
+                                 FSS_TRANSPORT_CAP_SEND_TO)
+
 # The role an endpoint takes when it attaches to a channel (fss_role, D2).
 FSS_ROLE_INITIATOR = 0   # sends into the channel (installs local->send)
 FSS_ROLE_TARGET = 1      # receives from the channel (installed as its sink)
@@ -142,6 +153,24 @@ class Transport:
 
     def __init__(self, plugin_path, config=None):
         self._lib = C.CDLL(plugin_path)
+        try:
+            version = self._lib.fss_transport_abi_version
+            capabilities = self._lib.fss_transport_capabilities
+        except AttributeError as exc:
+            raise RuntimeError("transport lacks required ABI query symbols") from exc
+        version.restype = C.c_uint32
+        version.argtypes = []
+        capabilities.restype = C.c_uint64
+        capabilities.argtypes = []
+        got_version = version()
+        got_capabilities = capabilities()
+        got_major = got_version >> 16
+        got_minor = got_version & 0xffff
+        if (got_major != FSS_TRANSPORT_ABI_VERSION_MAJOR or
+                got_minor < FSS_TRANSPORT_ABI_VERSION_MINOR or
+                (got_capabilities & FSS_TRANSPORT_CAP_CHANNEL_ABI) !=
+                FSS_TRANSPORT_CAP_CHANNEL_ABI):
+            raise RuntimeError("transport has incompatible ABI or lacks channel capabilities")
         self._lib.fss_transport_create.restype = C.POINTER(_Transport)
         self._lib.fss_transport_create.argtypes = [C.c_char_p]
         self._lib.fss_transport_destroy.restype = None

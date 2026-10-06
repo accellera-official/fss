@@ -180,14 +180,14 @@ struct fss_emitter {
 struct fss_model_hooks {
     /* Called once, after construction, before elaboration: declare outbounds. */
     virtual void fss_attach(fss_emitter & /*binding*/) {}
-    /* Called on the KERNEL thread when a timing peer has DETACHED (opened its
-     * window — it has finished and will send no more bounds).  `port_index` is the
-     * fss/time port that detached (0 = "fss/time", 1.. = "fss/time/<tag>" in
-     * allocation order).  Return true to STOP this node too — the policy that
-     * cascades teardown sink→source through fss/time: a relay whose consumer is
-     * gone, or a source whose only sink is gone, has nothing left to do.  Default
-     * false (ignore — keep running).  A node that self-terminates (e.g. a sink
-     * that has received everything) just calls sc_stop() itself. */
+    /* Called on the KERNEL thread after ALL known downstream timing peers have
+     * DETACHED (opened their windows).  `port_index` is the fss/time port whose
+     * first detach completed that quorum (0 = "fss/time", 1.. =
+     * "fss/time/<tag>" in allocation order).  An upstream peer detach does not
+     * call this hook.  Return true to stop this node too — the policy that
+     * cascades teardown sink→source through fss/time.  Default false (ignore —
+     * keep running).  A node that self-terminates (for example a sink that has
+     * received everything) just calls sc_stop() itself. */
     virtual bool fss_peer_detached(int /*port_index*/) { return false; }
     /* Called when a config::param_request carries a JSON ParamValue (the CAN
      * platform's config form: a flat object of integer values, e.g.
@@ -501,17 +501,37 @@ public:
     }
 
 private:
-    /* Fix this node's n_downstream from its SIM wiring: ready_sim_down_port()
-     * allocated one "fss/sim/<tag>" sink per downstream peer, so n_sim_down_ IS the
-     * number of downstream peers whose Elaborated the run gate must await.  The sim
-     * topology describes the chain; the time peers are symmetric and directionless,
-     * so there is no head to detect and no time-peer to classify.  A node reports UP
-     * on fss/sim regardless of whether its upstream is a peer or the orchestrator.
-     * Called under mu_ once binding is complete. */
+    /* Fix this node's downstream set from its SIM wiring.  A downstream child has a
+     * named fss/sim/<tag> sink.  Its matching timing peer is fss/time/<tag>; this
+     * gives the otherwise directionless time links an endpoint identity.  The
+     * untagged fss/time form remains the single-peer shorthand, but only when there
+     * is exactly one downstream child and one timing peer.  Called under mu_ once
+     * binding is complete. */
     void classify_chain_locked()
     {
         if (chain_classified_) return;
         n_downstream_     = n_sim_down_;
+        n_downstream_time_ = 0;
+        for (int i = 0; i < n_time_ports_; ++i)
+            time_ports_[i].downstream = false;
+
+        for (int child = 0; child < n_sim_down_; ++child) {
+            const std::string time_name =
+                std::string("fss/time/") + sim_down_[child].name.substr(8);
+            for (int i = 0; i < n_time_ports_; ++i) {
+                if (time_ports_[i].name == time_name) {
+                    time_ports_[i].downstream = true;
+                    ++n_downstream_time_;
+                    break;
+                }
+            }
+        }
+        /* Old single-sink configurations commonly use fss/time rather than a
+         * tagged peer port.  Preserve that form without guessing in fanout cases. */
+        if (n_sim_down_ == 1 && n_time_ports_ == 1 && n_downstream_time_ == 0) {
+            time_ports_[0].downstream = true;
+            n_downstream_time_ = 1;
+        }
         chain_classified_ = true;
     }
 
@@ -532,14 +552,20 @@ private:
                up->send(up->send_ctx, &c) != FSS_SEND_OK)
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
-    /* One request pushed by the host thread, drained by dispatch_thread. */
-    struct request {
-        tlm::tlm_fw_transport_if<> *fw_if;
-        tlm::tlm_generic_payload   *gp;
-        std::mutex                 *mu;
-        std::condition_variable    *cv;
-        bool                       *done;
+    /* A request is shared by its caller, the dispatch queue, and the owner-wide
+     * outstanding registry.  This keeps its completion objects alive when stop or
+     * an exception races the dispatch thread. */
+    struct request_state {
+        enum class phase { queued, running, completed };
+
+        tlm::tlm_fw_transport_if<> *fw_if = nullptr;
+        tlm::tlm_generic_payload   *gp = nullptr;
+        std::mutex                  mu;
+        std::condition_variable     cv;
+        phase                       state = phase::queued;
+        bool                        cancel = false;
     };
+    using request_ptr = std::shared_ptr<request_state>;
 
     /* Outbound bridge for an INITIATOR socket.  Implements the TLM forward
      * interface; the model's initiator socket binds to it (get_endpoint does
@@ -564,10 +590,8 @@ private:
             c.data_size = sizeof(tlm::tlm_generic_payload);
             c.meta_ptr  = (void *)FSS_TLM_META;
             c.meta_size = FSS_TLM_META_LEN;
-            if (ep && ep->send)
-                ep->send(ep->send_ctx, &c);    /* out to the bound peer */
-            else
-                gp.set_response_status(tlm::TLM_GENERIC_ERROR_RESPONSE);  /* unbound */
+            if (!ep || !ep->send || ep->send(ep->send_ctx, &c) != FSS_SEND_OK)
+                gp.set_response_status(tlm::TLM_GENERIC_ERROR_RESPONSE);
         }
 
         /* b_transport-only bridge; the rest of the fw interface is stubbed. */
@@ -772,35 +796,38 @@ private:
          * under lock), we could skip the queue+doorbell entirely and call
          * b_transport directly here — the PASSIVE/zero-handoff path.  For v0.1
          * we always spawn, so we always take the doorbell. */
-        std::mutex              cm;
-        std::condition_variable cv;
-        bool                    done = false;
-
-        request r{ entry->fw_if, gp, &cm, &cv, &done };
+        auto request = std::make_shared<request_state>();
+        request->fw_if = entry->fw_if;
+        request->gp = gp;
         {
             std::lock_guard<std::mutex> lk(art->queue_mu_);
             /* Do NOT enqueue once the kernel is tearing down.  dispatch_thread's
              * stop path drains the queue and wakes every waiter ONCE, then exits;
-             * a request pushed after that would reference this thread's stack cv
-             * with nobody left to notify it — the b_transport-vs-time teardown
-             * hang seen at high N.  The check is under queue_mu_, the same lock
+             * a request pushed after that would have no kernel thread to finish its
+             * shared request state — the b_transport-vs-time teardown hang seen at
+             * high N.  The check is under queue_mu_, the same lock
              * dispatch_thread's stop-drain holds, so it is exact: we either
              * enqueue before that drain (and it wakes us) or observe the flag and
              * bail.  A null doorbell means the kernel already stopped — same
              * bail (reject rather than block on a reply that will never come). */
             if (art->stop_flag_.load(std::memory_order_acquire) || !art->doorbell_)
                 return FSS_SEND_NO_RECEIVER;
-            art->queue_.push_back(r);
+            /* Admission is atomic: every accepted request is in both the queue
+             * and the owner-wide registry before the kernel can be woken. */
+            art->outstanding_.push_back(request);
+            art->queue_.push_back(request);
+            /* queue_mu_ also protects doorbell_.  Set the durable wake level and
+             * schedule its update before releasing it: teardown cannot destroy the
+             * channel between this check and ring(), and the consumer cannot clear
+             * a wake for work which is now in the queue. */
+            art->doorbell_->ring();
         }
-        /* Ring the doorbell: async_request_update is the one thread-safe way to
-         * poke the kernel from this (host) thread.  It wakes the OS-blocked
-         * kernel, whose doorbell::update() delta-notifies the dispatch
-         * SC_THREAD, which drains the queue. */
-        art->doorbell_->async_request_update();
 
         {
-            std::unique_lock<std::mutex> lk(cm);
-            cv.wait(lk, [&done] { return done; });
+            std::unique_lock<std::mutex> lk(request->mu);
+            request->cv.wait(lk, [&request] {
+                return request->state == request_state::phase::completed;
+            });
         }
 
         if (write_back_stat) {
@@ -893,6 +920,7 @@ private:
         sync_window_t   *sync = nullptr;       /* this peer's driver (run-local) */
         bool             seen = false;         /* peer has sent a real window */
         bool             detached = false;     /* peer opened its window (done) */
+        bool             downstream = false;   /* matched fss/sim/<tag> child at Bound */
         sc_core::sc_time last_from{};          /* its last-reported clock (skew) */
         fss_meta_cache_t *cache = nullptr;     /* (id,qname)→offset for time::window */
     };
@@ -950,6 +978,7 @@ private:
     void set_time_window(int idx, int32_t unit, uint64_t lower, uint64_t upper)
     {
         bool open;
+        bool first_detach = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
             auto &p = time_ports_[idx];
@@ -960,7 +989,10 @@ private:
             sc_core::sc_time lo = time_from(unit, lower);
             sc_core::sc_time hi = open ? sc_core::sc_max_time() : time_from(unit, upper);
             if (!open) { p.seen = true; p.last_from = lo; }
-            else       { p.detached = true; }
+            else if (!p.detached) {
+                p.detached = true;
+                first_detach = true;
+            }
             if (trace_on())
                 std::cerr << "[ts] " << name_ << " recv peer#" << idx << " {"
                           << lo / sc_core::sc_time(1, sc_core::SC_NS) << ","
@@ -971,13 +1003,14 @@ private:
         /* A peer DETACH must reach the model on the KERNEL thread (it may sc_stop):
          * queue it and ring the doorbell, the same cross-thread path b_transport
          * uses.  dispatch_thread drains detach_queue_ and calls fss_peer_detached. */
-        if (open) {
+        if (open && first_detach) {
             {
                 std::lock_guard<std::mutex> lk(queue_mu_);
                 detach_queue_.push_back(idx);
+                /* Keep the enqueue and durable wake atomic with respect to the
+                 * dispatch thread's empty check and wrapper_hub teardown. */
+                if (doorbell_) doorbell_->ring();
             }
-            std::lock_guard<std::mutex> lk(mu_);
-            if (doorbell_) doorbell_->async_request_update();
         }
     }
 
@@ -1106,19 +1139,89 @@ private:
         return FSS_SEND_OK;
     }
 
-    /* Signal the kernel to stop, without destroying.  Idempotent:
-     * stop_flag_ is atomic; calling twice is harmless.  Also unblocks
-     * run() if it is still parked in the bind window. */
+    /* Complete one request exactly once.  Do not hold request->mu while taking
+     * queue_mu_: release each lock before taking the next one.  The registry
+     * removal happens after the state transition, so stop can always find requests
+     * that dispatch has removed from queue_ but has not yet completed. */
+    void finish_request(const request_ptr &request, bool generic_error)
+    {
+        {
+            std::lock_guard<std::mutex> lk(request->mu);
+            if (request->state == request_state::phase::completed) return;
+            if (generic_error || request->cancel)
+                request->gp->set_response_status(tlm::TLM_GENERIC_ERROR_RESPONSE);
+            request->state = request_state::phase::completed;
+        }
+        {
+            std::lock_guard<std::mutex> lk(queue_mu_);
+            for (auto it = outstanding_.begin(); it != outstanding_.end(); ++it) {
+                if (it->get() == request.get()) {
+                    outstanding_.erase(it);
+                    break;
+                }
+            }
+        }
+        request->cv.notify_all();
+    }
+
+    /* Stop admission and cancel all outstanding work.  Queued work completes now;
+     * dispatch-local work remains registered, is marked cancelled, and completes
+     * on the dispatch thread.  Never notify a caller while holding queue_mu_. */
+    void stop_and_cancel_pending(bool ring_doorbell, bool finish_running = false)
+    {
+        std::deque<request_ptr> queued;
+        std::deque<request_ptr> outstanding;
+        std::deque<request_ptr> finish_now;
+        {
+            std::lock_guard<std::mutex> lk(queue_mu_);
+            stop_flag_.store(true, std::memory_order_release);
+            queued.swap(queue_);
+            outstanding = outstanding_;
+            /* Admission puts a request in both collections.  Retain queue-only
+             * entries too, so this stop snapshot is complete even if that invariant
+             * changes in a later admission path. */
+            for (const auto &request : queued) {
+                bool present = false;
+                for (const auto &saved : outstanding)
+                    if (saved.get() == request.get()) { present = true; break; }
+                if (!present) outstanding.push_back(request);
+            }
+            /* doorbell_ is protected by queue_mu_.  Ring only while its owner is
+             * known to retain it; wrapper_hub teardown passes false. */
+            if (ring_doorbell && doorbell_)
+                doorbell_->ring();
+        }
+
+        start_cv_.notify_all();   /* unblock run() if still parked in the bind window */
+        /* Dispatch may have already swapped a request into its local batch.  It is
+         * still in outstanding, so decide from its state rather than from queue_
+         * membership.  This is deliberately after queue_mu_ is released: queue_mu_
+         * never nests request_state::mu. */
+        for (const auto &request : outstanding) {
+            std::lock_guard<std::mutex> lk(request->mu);
+            if (request->state == request_state::phase::completed)
+                continue;
+            request->cancel = true;
+            if (request->state == request_state::phase::queued || finish_running)
+                finish_now.push_back(request);
+        }
+        for (const auto &request : finish_now)
+            finish_request(request, true);
+        /* A hub destructor can run while an exception unwinds dispatch_thread.
+         * In that case no dispatcher remains to observe cancel, so finish the
+         * dispatch-local states here as well. */
+        if (finish_running)
+            for (const auto &request : outstanding) {
+                /* finish_request is idempotent.  This covers a request that moved
+                 * from queued to running after the snapshot above. */
+                finish_request(request, true);
+            }
+    }
+
+    /* Signal the kernel to stop, without destroying. */
     void signal_stop()
     {
-        /* Hold mu_ across the doorbell ring: ~wrapper_hub clears doorbell_ under
-         * the same lock immediately before the channel is destroyed, so this
-         * can never ring a dangling doorbell. */
-        std::lock_guard<std::mutex> lk(mu_);
-        stop_flag_.store(true, std::memory_order_release);   /* gate also checks this */
-        start_cv_.notify_all();   /* unblock run() if still parked in the bind window */
-        if (doorbell_)
-            doorbell_->async_request_update();
+        stop_and_cancel_pending(true);
     }
 
     /* --- kernel thread ---------------------------------------------------- */
@@ -1137,13 +1240,28 @@ private:
      * alive spin — the host's ring is what advances it. */
     struct doorbell : sc_core::sc_prim_channel {
         sc_core::sc_event *evt;   /* the dispatch thread's work_event */
+        /* async_request_update() coalesces requests.  Keep a separate level so
+         * an update/event consumed in an unlucky delta cannot lose queued work. */
+        std::atomic<bool> pending{false};
         explicit doorbell(sc_core::sc_event *e)
             : sc_core::sc_prim_channel("_fss_doorbell"), evt(e)
         {
             async_attach_suspending();   /* OS-block on starvation; wake on ring */
         }
+        void ring()
+        {
+            /* Call only while the owner's queue_mu_ is held.  Set the durable
+             * level before scheduling the kernel update. */
+            pending.store(true, std::memory_order_release);
+            async_request_update();
+        }
         void update() override          /* kernel thread, update phase */
-        { evt->notify(sc_core::SC_ZERO_TIME); }
+        {
+            /* Do not consume pending here.  The dispatch thread consumes it only
+             * after it has drained both queues and is ready to wait again. */
+            if (pending.load(std::memory_order_acquire))
+                evt->notify(sc_core::SC_ZERO_TIME);
+        }
     };
 
     /* Small sc_module that owns the dispatch SC_THREAD, its work_event, and the
@@ -1162,59 +1280,53 @@ private:
         /* owner->doorbell_ aliases &bell, which lives on the kernel thread's
          * stack (run()).  When the kernel thread leaves run() — normal stop or
          * exception unwind — the hub (and bell) are destroyed.  Clear the alias
-         * under owner->mu_ before that, so a concurrent signal_stop() (e.g. from
-         * fss_destroy after the kernel has already stopped) can never ring a
-         * destroyed doorbell. */
+         * under owner->queue_mu_ before that, so a concurrent producer or
+         * signal_stop() can never ring a destroyed doorbell. */
         ~wrapper_hub() override
         {
-            std::lock_guard<std::mutex> lk(owner->mu_);
+            /* This also covers exception unwind and natural kernel completion.
+             * Do it before clearing the alias so no request waiter can outlive the
+             * hub.  Do not ring during destruction: an async update could outlive
+             * bell itself. */
+            owner->stop_and_cancel_pending(false, true);
+            /* A producer checks doorbell_, makes work durable, and rings while it
+             * holds queue_mu_.  Clearing the alias under that same lock keeps bell
+             * alive until all such critical sections have exited. */
+            std::lock_guard<std::mutex> lk(owner->queue_mu_);
             owner->doorbell_ = nullptr;
         }
-
-        /* Wake every host/reader thread blocked in endpoint_receive (cv.wait) so
-         * none hangs when we stop.  stop_flag_ is already set before this runs, so
-         * endpoint_receive refuses to enqueue anything new (checked under
-         * queue_mu_) — this drain is therefore final. */
-        void wake_pending()
-        {
-            std::deque<request> leftover;
-            {
-                std::lock_guard<std::mutex> lk(owner->queue_mu_);
-                leftover.swap(owner->queue_);
-            }
-            for (auto &r : leftover) {
-                { std::lock_guard<std::mutex> lk(*r.mu); *r.done = true; }
-                r.cv->notify_all();
-            }
-        }
-        static void wake_batch(std::deque<request> &batch)
-        {
-            for (auto &r : batch) {
-                { std::lock_guard<std::mutex> lk(*r.mu); *r.done = true; }
-                r.cv->notify_all();
-            }
-        }
-
         void dispatch_thread()
         {
             while (true) {
-                /* Drain-before-wait.  The cross-thread doorbell can queue work in
-                 * the window BEFORE this SC_THREAD first reaches wait(work_event) —
-                 * e.g. an upstream node's b_transport arriving while this kernel is
-                 * still completing elaboration (a downstream-first startup where the
-                 * upstream races ahead).  Waiting unconditionally would sleep through
-                 * an already-queued request, and the upstream would block forever on
-                 * a reply this kernel never dispatches (an intermittent startup
-                 * deadlock).  So only block when there is genuinely nothing pending;
-                 * async_request_update guarantees a wake for anything queued after
-                 * this check. */
-                bool pending;
+                /* Drain before waiting.  The doorbell level is cleared only after
+                 * both queues are drained.  A producer that arrives after the clear
+                 * sets the level before it requests an update; once wait() yields,
+                 * the kernel runs that update and wakes this thread. */
+                std::deque<request_ptr> local;
+                std::deque<int>     detached;
+                bool queues_empty = false;
                 {
                     std::lock_guard<std::mutex> lk(owner->queue_mu_);
-                    pending = !owner->queue_.empty() || !owner->detach_queue_.empty();
+                    local.swap(owner->queue_);
+                    detached.swap(owner->detach_queue_);
+                    /* Clear only after observing BOTH shared queues empty while
+                     * holding their producer lock.  In particular, never clear a
+                     * producer wake after swapping nonempty work into local. */
+                    if (local.empty() && detached.empty()) {
+                        bell.pending.store(false, std::memory_order_release);
+                        queues_empty = true;
+                    }
                 }
-                if (!pending && !owner->stop_flag_.load(std::memory_order_acquire))
-                    wait(work_event);
+
+                /* Do not take a request lock under queue_mu_.  A concurrent stop
+                 * snapshots outstanding after the swap, then may complete one of
+                 * these states before we get here.  In that case leave it completed
+                 * rather than reviving it as running. */
+                for (const auto &request : local) {
+                    std::lock_guard<std::mutex> request_lk(request->mu);
+                    if (request->state == request_state::phase::queued)
+                        request->state = request_state::phase::running;
+                }
 
                 if (owner->stop_flag_.load(std::memory_order_acquire)) {
                     /* Release every time-sync peer (each driver's detach() sends
@@ -1222,52 +1334,79 @@ private:
                      * we will never send again. */
                     for (int i = 0; i < owner->n_time_ports_; ++i)
                         if (owner->time_ports_[i].sync) owner->time_ports_[i].sync->detach();
-                    wake_pending();   /* unblock any endpoint_receive waiter before we go */
+                    /* local was removed from queue_ before observing stop.  Complete
+                     * it here; stop_and_cancel_pending() only owns requests still in
+                     * the shared queue. */
+                    for (const auto &request : local)
+                        owner->finish_request(request, true);
                     sc_core::sc_stop();
                     return;
                 }
 
-                std::deque<request> local;
-                std::deque<int>     detached;
-                {
-                    std::lock_guard<std::mutex> lk(owner->queue_mu_);
-                    local.swap(owner->queue_);
-                    detached.swap(owner->detach_queue_);
+                if (queues_empty) {
+                    /* No std::mutex is held across wait().  Keep the predicate
+                     * loop: a stale event can wake us without new work.  A producer
+                     * sets pending under queue_mu_ before it schedules the update,
+                     * so an update that arrives before wait() is still observed. */
+                    while (!owner->stop_flag_.load(std::memory_order_acquire) &&
+                           !bell.pending.load(std::memory_order_acquire))
+                        wait(work_event);
+                    continue;
                 }
 
-                /* Peer detaches (kernel thread): tell the model; if it says it is
-                 * done (its consumer/producer is gone), stop — this is what
-                 * cascades teardown sink→source through fss/time. */
+                /* A time link has no inherent direction.  At Bound we matched each
+                 * downstream fss/sim/<tag> sink to its fss/time/<tag> peer.  Count
+                 * only those peers, and only their first detach (set_time_window
+                 * filters repeats), so an upstream detach cannot tear down a relay
+                 * while one of its consumers is still live. */
+                bool downstream_quorum = false;
+                int quorum_port_index = -1;
                 for (int idx : detached) {
-                    if (owner->hooks_ && owner->hooks_->fss_peer_detached(idx)) {
-                        owner->stop_flag_.store(true, std::memory_order_release);
-                        for (int i = 0; i < owner->n_time_ports_; ++i)
-                            if (owner->time_ports_[i].sync) owner->time_ports_[i].sync->detach();
-                        /* This batch was swapped out of queue_ above but not yet
-                         * run; wake those waiters too, then anything still queued. */
-                        wake_batch(local);
-                        wake_pending();
-                        sc_core::sc_stop();
-                        return;
+                    std::lock_guard<std::mutex> lk(owner->mu_);
+                    if (idx >= 0 && idx < owner->n_time_ports_ &&
+                        owner->time_ports_[idx].downstream) {
+                        ++owner->downstream_detached_;
+                        if (!owner->detach_hook_called_ &&
+                            owner->n_downstream_time_ != 0 &&
+                            owner->downstream_detached_ >= owner->n_downstream_time_) {
+                            owner->detach_hook_called_ = true;
+                            downstream_quorum = true;
+                            quorum_port_index = idx;
+                        }
                     }
                 }
-                for (auto &r : local) {
-                    sc_core::sc_time delay = sc_core::SC_ZERO_TIME;
-                    /* A b_transport may wait() (loosely-timed models annotate
-                     * delay, but some consume real sim time).  Bracket it in
-                     * sc_unsuspendable/sc_suspendable so that if the kernel is
-                     * otherwise suspended (e.g. a peer holding it under
-                     * sc_suspend_all), this in-flight transaction's waits still
-                     * advance time to completion rather than deadlocking.  Same
-                     * idiom as qbox's runonsysc around its run_on_sysc job. */
-                    sc_core::sc_unsuspendable();
-                    r.fw_if->b_transport(*r.gp, delay);
-                    sc_core::sc_suspendable();
+
+                /* Finish the batch already accepted by the binding.  This is a
+                 * transaction boundary: after it, the model hook may stop safely.
+                 * Requests arriving after stop_flag_ is set are rejected, and any
+                 * race already in queue_ is completed below with an explicit error. */
+                for (const auto &request : local) {
+                    bool cancelled;
                     {
-                        std::lock_guard<std::mutex> lk(*r.mu);
-                        *r.done = true;
+                        std::lock_guard<std::mutex> lk(request->mu);
+                        cancelled = request->cancel;
                     }
-                    r.cv->notify_all();
+                    bool failed = cancelled;
+                    if (!cancelled) {
+                        sc_core::sc_time delay = sc_core::SC_ZERO_TIME;
+                        sc_core::sc_unsuspendable();
+                        try {
+                            request->fw_if->b_transport(*request->gp, delay);
+                        } catch (...) {
+                            failed = true;
+                        }
+                        sc_core::sc_suspendable();
+                    }
+                    owner->finish_request(request, failed);
+                }
+
+                if (downstream_quorum && owner->hooks_ &&
+                    owner->hooks_->fss_peer_detached(quorum_port_index)) {
+                        owner->stop_and_cancel_pending(false);
+                        for (int i = 0; i < owner->n_time_ports_; ++i)
+                            if (owner->time_ports_[i].sync) owner->time_ports_[i].sync->detach();
+                        sc_core::sc_stop();
+                        return;
                 }
             }
         }
@@ -1328,12 +1467,15 @@ private:
             wrapper_hub hub("_fss_hub", this);
 
             /* Bind window: publish top_ and the doorbell, signal host.  Do NOT
-             * elaborate yet.  doorbell_ is set under mu_ so signal_stop() and
-             * ~wrapper_hub serialise against it. */
+             * elaborate yet.  queue_mu_ serialises producer check/ring operations
+             * with wrapper_hub teardown. */
+            {
+                std::lock_guard<std::mutex> qlk(queue_mu_);
+                doorbell_ = &hub.bell;
+            }
             {
                 std::lock_guard<std::mutex> lk(mu_);
-                top_         = &top;
-                doorbell_    = &hub.bell;
+                top_ = &top;
                 constructed_ = true;
             }
             construct_cv_.notify_all();
@@ -1447,14 +1589,17 @@ private:
 
     std::string                 name_;
 
-    /* Set in run() before constructed_ is set; cleared by ~wrapper_hub. */
+    /* Set in run() before constructed_ is set; cleared by ~wrapper_hub.
+     * queue_mu_ protects this alias and every check/ring operation. */
     Module                     *top_        = nullptr;
     doorbell                   *doorbell_   = nullptr;   /* cross-thread kernel poke */
     cci::cci_broker_if         *broker_if_  = nullptr;   /* for fss/config */
     fss_model_hooks            *hooks_      = nullptr;   /* model hooks (peer-detach) */
 
-    /* Shared dispatch queue (host thread pushes, kernel thread drains). */
-    std::deque<request>         queue_;
+    /* Shared dispatch queue and owner-wide registry.  The registry retains both
+     * queued and dispatch-local requests until finish_request() completes them. */
+    std::deque<request_ptr>     queue_;
+    std::deque<request_ptr>     outstanding_;
     std::deque<int>             detach_queue_;   /* fss/time ports that peer-detached */
     std::mutex                  queue_mu_;
     std::atomic<bool>           stop_flag_{false};
@@ -1481,9 +1626,13 @@ private:
     int                         n_time_ports_ = 0;
     bool                        time_port_ready_ = false;
 
-    /* Chain role (START BARRIER): n_downstream_ = count of fss/sim/<tag> sinks. */
+    /* Chain role.  The tagged sim sinks identify downstream children.  The matched
+     * time ports are the subset that can report a timing detach. */
     bool                        chain_classified_ = false;
     int                         n_downstream_   = 0;        /* fss/sim/<tag> peers */
+    int                         n_downstream_time_ = 0;     /* matched fss/time peers */
+    int                         downstream_detached_ = 0;  /* unique matched detaches */
+    bool                        detach_hook_called_ = false;
     bool                        wired_            = false;   /* sim::event{Bound} seen */
     int                         downstream_ready_ = 0;       /* downstream Elaborated count */
 
