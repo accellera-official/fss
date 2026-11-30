@@ -1,0 +1,21 @@
+{
+  "participant_id": "cpu0",
+  "participant_type": "cpu",
+  "attributes": {},
+  "priority": 1,
+  "interfaces": [
+    {
+      "name": "ahb0",
+      "type": "fss/porttype/initiator",
+      "data_type": "tlm/datatype/tlm-generic-payload",
+      "medium": "zenoh0",
+      "quantum_sec": 1
+    },
+    {
+      "name": "irq",
+      "type": "fss/porttype/target",
+      "data_type": "bool",
+      "medium": "zenoh0"
+    }
+  ]
+}

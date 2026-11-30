@@ -1,0 +1,34 @@
+{
+  "participant_id": "bus0",
+  "participant_type": "bus",
+  "attributes": {},
+  "priority": 1,
+  "interfaces": [
+    {
+      "name": "ahb0",
+      "type": "fss/porttype/target",
+      "data_type": "tlm/datatype/tlm-generic-payload",
+      "medium": "zenoh0"
+    },
+    {
+      "name": "ahb1",
+      "type": "fss/porttype/target",
+      "data_type": "tlm/datatype/tlm-generic-payload",
+      "medium": "zenoh0"
+    },
+    {
+      "name": "ahb2",
+      "type": "fss/porttype/initiator",
+      "data_type": "tlm/datatype/tlm-generic-payload",
+      "medium": "zenoh0",
+      "quantum_sec": 1
+    },
+    {
+      "name": "ahb3",
+      "type": "fss/porttype/initiator",
+      "data_type": "tlm/datatype/tlm-generic-payload",
+      "medium": "zenoh0",
+      "quantum_sec": 1
+    }
+  ]
+}
