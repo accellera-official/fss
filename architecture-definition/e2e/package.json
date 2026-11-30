@@ -1,0 +1,14 @@
+{
+  "name": "fss-poc-e2e",
+  "private": true,
+  "version": "1.0.0",
+  "license": "BSD-3-Clause",
+  "description": "FSS proof-of-concept: browser-driven end-to-end tests against the running frontend",
+  "type": "module",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.61.1"
+  }
+}

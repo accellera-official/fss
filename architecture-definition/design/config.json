@@ -1,0 +1,11 @@
+{
+  "scope": "poc",
+  "policyKey": "fss/poc",
+  "livelinessKey": "fss/poc/liveliness",
+  "capabilityQueryKey": "fss/poc/query/capability",
+  "media": {
+    "zenoh0": { "locator": "ws/127.0.0.1:10000" }
+  },
+  "transactionEncoding": "cbor",
+  "showTransactionsOnEdges": false
+}

@@ -1,0 +1,22 @@
+{
+  "name": "fss-poc-backend",
+  "version": "1.0.0",
+  "description": "FSS proof-of-concept mock participant (capability-driven instance assignment)",
+  "type": "module",
+  "main": "participant.ts",
+  "scripts": {
+    "start": "tsx participant.ts",
+    "check": "tsc",
+    "test": "tsx smoke-test.ts"
+  },
+  "license": "BSD-3-Clause",
+  "dependencies": {
+    "@eclipse-zenoh/zenoh-ts": "1.9.0",
+    "cbor-x": "^1.6.4"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.8.0"
+  }
+}

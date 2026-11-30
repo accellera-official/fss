@@ -1,0 +1,47 @@
+{
+  "id": "design-default",
+  "nodes": [
+    { "id": "n1",
+      "type": "cpu",
+      "instance": "cpu0"
+    },
+    { "id": "n2",
+      "type": "bus",
+      "instance": null
+    },
+    { "id": "n3",
+      "type": "modem",
+      "instance": "auto"
+    },
+    { "id": "n4",
+      "type": "modem",
+      "instance": "auto"
+    }
+  ],
+  "edges": [
+    {
+      "id": "e1",
+      "initiator": "n1",
+      "initiatorHandle": "ahb0",
+      "target": "n2",
+      "targetHandle": "ahb0",
+      "instance": "auto"
+    },
+    {
+      "id": "e2",
+      "initiator": "n2",
+      "initiatorHandle": "ahb2",
+      "target": "n3",
+      "targetHandle": "ahb",
+      "instance": "auto"
+    },
+    {
+      "id": "e3",
+      "initiator": "n2",
+      "initiatorHandle": "ahb3",
+      "target": "n4",
+      "targetHandle": "ahb",
+      "instance": "auto"
+    }
+  ]
+}

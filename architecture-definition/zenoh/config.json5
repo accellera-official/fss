@@ -1,0 +1,14 @@
+// Zenoh router config for the FSS proof-of-concept (Part B, chapter 15).
+// Loads the remote-api plugin so a browser-based zenoh-ts client (Svelte Flow UI)
+// can reach this router over WebSocket, since browsers cannot open native Zenoh transport.
+{
+  plugins_loading: {
+    enabled: true,
+    search_dirs: ["/usr/lib"],
+  },
+  plugins: {
+    remote_api: {
+      websocket_port: "10000",
+    },
+  },
+}

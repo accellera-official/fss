@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+dist-ssr/
+
+# Playwright (e2e/)
+test-results/
+playwright-report/
+blob-report/
+
+# Logs
+*.log
+npm-debug.log*
+
+# Editor
+.vscode/*
+.idea/
+*.suo
+*.sw?
+
+# allowed extensions
+!.vscode/extensions.json
+
+# OS
+.DS_Store

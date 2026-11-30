@@ -1,0 +1,20 @@
+{
+  "participant_id": "modem1",
+  "participant_type": "modem",
+  "attributes": {},
+  "priority": 1,
+  "interfaces": [
+    {
+      "name": "ahb",
+      "type": "fss/porttype/target",
+      "data_type": "tlm/datatype/tlm-generic-payload",
+      "medium": "zenoh0"
+    },
+    {
+      "name": "irq",
+      "type": "fss/porttype/initiator",
+      "data_type": "bool",
+      "medium": "zenoh0"
+    }
+  ]
+}

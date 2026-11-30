@@ -1,0 +1,21 @@
+{
+  "name": "fss-poc",
+  "private": true,
+  "version": "1.0.0",
+  "license": "BSD-3-Clause",
+  "description": "FSS architecture definition proof-of-concept",
+  "scripts": {
+    "poc:init": "(cd backend && npm install) && (cd frontend && npm install) && (cd e2e && npm install && npx playwright install)",
+    "poc:start": "pm2 start ecosystem.config.cjs",
+    "poc:stop": "pm2 stop ecosystem.config.cjs",
+    "poc:restart": "pm2 restart ecosystem.config.cjs",
+    "poc:delete": "pm2 delete ecosystem.config.cjs",
+    "poc:status": "pm2 status",
+    "poc:logs": "pm2 logs",
+    "poc:test-backend": "cd backend && npm run test",
+    "poc:test-e2e": "cd e2e && npm install && npm test"
+  },
+  "devDependencies": {
+    "pm2": "^7.0.3"
+  }
+}
